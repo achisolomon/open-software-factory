@@ -1,0 +1,185 @@
+"""Phrase pins for the Team Lead rules (approvals, decisions, mistakes, effort, cadence, checkpoint).
+
+Each rule is pinned as a whole line: an anchor finds the line, then every fragment
+(including the negation or the qualifier) must sit on that same line.
+"""
+
+from pathlib import Path
+import re
+import unittest
+
+AGENT = Path(__file__).resolve().parents[1] / "plugin" / "agents" / "team-lead.md"
+LINES_BEFORE_THIS_CHANGE = 262
+MAX_GROWTH = 25
+
+
+class TeamLeadRulesTests(unittest.TestCase):
+    def setUp(self):
+        self.text = AGENT.read_text(encoding="utf-8")
+        self.lines = self.text.splitlines()
+
+    def line_with(self, anchor):
+        matches = [line for line in self.lines if anchor in line]
+        self.assertEqual(len(matches), 1, f"anchor {anchor!r} must match exactly one line")
+        return matches[0]
+
+    def assert_on_line(self, anchor, fragments):
+        line = self.line_with(anchor)
+        for fragment in fragments:
+            self.assertIn(fragment, line)
+
+    def test_prod_only_lists_what_is_done_and_what_still_asks(self):
+        self.assert_on_line("**Approvals: prod-only.**", [
+            "do without asking: merge to a non-prod branch when CI is green and reviews passed",
+            "push task branches", "open PRs", "non-prod deploy",
+            "remove your own worktrees (a branch delete still asks)",
+            "Still ask for: requirements", "anything that reaches prod", "promote, prod apply, store publish",
+            "spending money", "contacting people", "deleting data",
+        ])
+
+    def test_missing_facts_mean_all_prod_and_gates_stay(self):
+        self.assert_on_line("**Approvals: prod-only.**", [
+            "`Approvals: all`, missing facts or an unparseable `Prod targets` line mean everything is prod",
+            "every gate above asks as before",
+        ])
+        guardian = self.line_with("**You are the guardian of the gates**")
+        self.assertIn("Never let an agent push to a shared branch", guardian)
+        self.assertIn("without the user's explicit approval for that specific action, except the non-prod steps", guardian)
+
+    def test_resume_sets_prod_only_only_when_approvals_line_missing(self):
+        self.assert_on_line("Migrate the approvals facts", [
+            "Set `Approvals: prod-only` only when the `Approvals` line is missing",
+            "never change an explicit value, `Approvals: all` included",
+            "first task-branch commit", "no separate push",
+        ])
+
+    def test_resume_repairs_bad_targets_without_touching_approvals(self):
+        self.assert_on_line("Migrate the approvals facts", [
+            "repair a missing or unparseable `Prod targets` line by writing `Prod targets:` and `Non-prod targets:`",
+            "never by changing `Approvals`",
+        ])
+
+    def test_resume_default_targets_cover_common_prod_branches(self):
+        self.assert_on_line("Migrate the approvals facts", [
+            "`Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, "
+            "branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*`",
+            "`Non-prod targets: branch:*`",
+            "image promote", "`workspace:dev` as non-prod",
+        ])
+
+    def test_default_branch_is_a_literal_prod_entry(self):
+        self.assert_on_line("Migrate the approvals facts", [
+            "plus the repo's default branch as a literal `branch:<name>` entry",
+            "`gh repo view --json defaultBranchRef`", "a default branch named `stable` is prod",
+        ])
+
+    def test_nonprod_apply_needs_saved_plan_that_deletes_nothing(self):
+        self.assert_on_line("**Approvals: prod-only.**", ["non-prod infra apply from a saved plan that deletes nothing"])
+
+    def test_migration_is_marked_and_announced_once(self):
+        self.assert_on_line("Migrate the approvals facts", [
+            "mark the migrated lines with a comment `by: migration` so they are not mistaken for owner words",
+            "tell the owner once in the next status, with the facts line to change for `Approvals: all`",
+        ])
+
+    def test_facts_read_from_default_branch_never_unmerged_edit(self):
+        self.assert_on_line("**Approvals: prod-only.**", [
+            "as they are on the default branch (`git show origin/<default>:docs/architecture/project-facts.md`)",
+            "never from an unmerged edit", "if the two copies differ, treat the target as prod",
+        ])
+
+    def test_prod_match_wins_and_no_match_is_prod(self):
+        self.assert_on_line("**Approvals: prod-only.**", [
+            "non-prod only if it matches `Non-prod targets` and no `Prod targets` entry",
+            "a target that matches a Prod entry is prod even when a Non-prod entry also matches",
+            "a target that matches no entry, or any target under a missing or invalid Non-prod line, is prod",
+        ])
+
+    def test_approvals_facts_lines_changed_only_to_write_owner_words(self):
+        self.assert_on_line("**You do not do the specialists' work.**", [
+            "never change the `Approvals`, `Prod targets` or `Non-prod targets` lines except to write what the owner said",
+            "quote the words in the next status",
+        ])
+
+    def test_merge_head_pin(self):
+        self.assert_on_line("**Approvals: prod-only.**", [
+            "`gh pr merge <n> --squash --match-head-commit <sha>`",
+            "`gh pr view <n> --json headRefOid --jq .headRefOid` just before",
+            "a merge without the pin, an `--auto` merge or a base edit asks",
+            "you do not retry around the ask",
+        ])
+
+    def test_paid_apply_asks_and_delegation_quotes_facts_line(self):
+        self.assert_on_line("**Approvals: prod-only.**", ["a non-prod apply that creates paid resources asks"])
+        self.assert_on_line("- **Approvals**:", ["quote the facts line (\"Approvals: prod-only; target X is non-prod\")"])
+
+    def test_model_table_has_effort_column(self):
+        header = self.line_with("| Work | Model | Effort |")
+        self.assertTrue(header.startswith("|"))
+        rows = [line for line in self.lines if re.search(r"\| `(haiku|sonnet|opus)` \|", line)]
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(rows[0].rstrip().endswith("| low |"))
+        self.assertTrue(rows[1].rstrip().endswith("| default |"))
+        self.assertIn("root-cause debugging, threat modeling", rows[2])
+        self.assertIn("high for root-cause debugging, Architecture design, the Security final gate and Fix round 3", rows[2])
+
+    def test_effort_parameter_and_developer_test_floor(self):
+        self.assert_on_line("Set the `effort` parameter", [
+            "`default` means leave it out", "Developer and Test never go below default", "v2.1.292",
+        ])
+
+    def test_status_cadence_event_driven_timer_off(self):
+        self.assert_on_line("Event-driven by default", [
+            "with the timer off", "when a row changes state and at each gate",
+            "Only a `Status cadence` preference with an interval",
+        ])
+        self.assertNotIn("On by default, every 15 minutes", self.text)
+
+    def test_checkpoint_at_30_percent_never_asks_for_compact(self):
+        self.assert_on_line("Write this checkpoint yourself", [
+            "at about 30% context used", "without being asked",
+            "Never ask the user for a compact message or to type `/compact`",
+        ])
+
+    def test_mistakes_rule_corrections_section_and_brief_lines(self):
+        self.assert_on_line("**Log every owner correction.**", [
+            "Append one line to `docs/factory/mistakes.md`", "the moment the owner corrects",
+            "`## <date> <topic>`", "`## Corrections this session` in `status.md`",
+            "Put only that role's lines in its brief next to the overlay lines",
+            "never load either log whole", "fill `promoted:`",
+        ])
+        self.assert_on_line("**Overlay**:", ["plus that role's lines from `## Corrections this session`"])
+
+    def test_decisions_logged_and_grepped_before_any_question(self):
+        self.assert_on_line("**Decide small choices yourself.**", [
+            "append it to `docs/factory/decisions.md` (`by: team-lead (recommended)`)",
+            "Before a non-gate question, grep `docs/factory/decisions.md` for its topic words",
+            "skip the question only for a `by: owner` line",
+            "Always ask gate, prod, cost, contact, delete and requirement questions", "a file is never approval",
+            "Still ask at the approval gates",
+        ])
+
+    def test_owner_answers_are_appended(self):
+        self.assert_on_line("**Decide small choices yourself.**", [
+            "When the owner answers a question, append it the same way (`Q: ... | A: ... | by: owner`)",
+        ])
+
+    def test_build_loop_step_4_mobile_hotfix_and_prod_bundle(self):
+        self.assert_on_line("4. **Check the evidence, not the claim.**", [
+            "both the iOS simulator and the Android emulator checks passed",
+            "A hotfix or an owner force-merge skips the wait for CI or reviews, never the local checks",
+            "one prod bundle per release", "plan, apply, promote and cache purge in one yes",
+            "one list of checks for the owner to walk per batch",
+        ])
+
+    def test_status_cadence_off_value(self):
+        self.assert_on_line("Event-driven by default", [
+            "`Status cadence: off` means no timer and no event reports, only `/software-factory:status` on request",
+        ])
+
+    def test_line_growth_within_budget(self):
+        self.assertLessEqual(len(self.lines) - LINES_BEFORE_THIS_CHANGE, MAX_GROWTH)
+
+
+if __name__ == "__main__":
+    unittest.main()
