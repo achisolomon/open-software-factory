@@ -1,4 +1,4 @@
-"""Phrase checks for the phase playbook, the contract artifact map, factory-init and the health skill.
+"""Phrase checks for the phase playbook, the contract exception and artifact map, factory-init, health and resume.
 
 Each rule is pinned as a whole line: an anchor finds the line, then every fragment must sit on
 that same line, so a rule that is flipped, deleted or moved fails.
@@ -8,7 +8,11 @@ from pathlib import Path
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1] / "plugin"
-FIX_LINE = "add the state dir (`~/.software-factory`) to `sandbox.filesystem.allowWrite` in `~/.claude/settings.json`"
+FIX_LINE = "add the state folder (`~/.software-factory`) to `sandbox.filesystem.allowWrite` in `~/.claude/settings.json`"
+DEFAULT_PROD = (
+    "branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, "
+    "branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*"
+)
 
 
 def text(relative):
@@ -41,6 +45,9 @@ class ProjectFactsTemplateTests(unittest.TestCase):
             self.assertIn(kind, prod)
         self.assertIn("- Non-prod targets: branch:*", self.template)
 
+    def test_prod_targets_default_covers_shared_branch_names(self):
+        self.assertIn(DEFAULT_PROD, line_with(self.template, "- Prod targets:"))
+
     def test_business_checks_line_is_optional(self):
         self.assertIn("optional", line_with(self.template, "- Business checks:"))
 
@@ -49,16 +56,21 @@ class ProjectFactsTemplateTests(unittest.TestCase):
         self.assertIn("event-driven (default)", line)
         self.assertNotIn("every 15 minutes", line)
 
+    def test_status_template_has_corrections_section(self):
+        phases = text("reference/team-lead-phases.md")
+        self.assertIn("## Corrections this session", section(phases, "# Status board template", "# Brain template"))
+
 
 class InitPhaseTests(unittest.TestCase):
     def setUp(self):
         phases = text("reference/team-lead-phases.md")
         self.init = section(phases, "# Init phase", "# GitHub access")
+        self.targets_line = line_with(self.init, "Then ask once which targets are prod")
 
     def test_prod_targets_asked_once_with_main_recommended(self):
-        line = line_with(self.init, "Then ask once which targets are prod")
-        self.assertIn("`main` is prod (Recommended)", line)
-        self.assertIn("`Prod targets: branch:main, tag:*`", line)
+        self.assertIn("`main` is prod (Recommended)", self.targets_line)
+        self.assertIn(f"`Prod targets: {DEFAULT_PROD}`", self.targets_line)
+        self.assertIn("`Non-prod targets: branch:*`", self.targets_line)
 
     def test_options_list_has_an_approvals_row(self):
         self.assertIn('1. "Prod-only (Recommended)"', self.init)
@@ -66,13 +78,25 @@ class InitPhaseTests(unittest.TestCase):
         self.assertIn("`Approvals: all`", self.init)
 
     def test_missing_prod_targets_is_all_prod(self):
-        self.assertIn("treated as all prod", self.init)
+        self.assertIn("so does a missing `Prod targets` line", self.targets_line)
+
+    def test_non_prod_needs_a_non_prod_match_and_no_prod_match(self):
+        self.assertIn("only when it matches a Non-prod entry and no Prod entry", self.targets_line)
+        self.assertIn("A missing or invalid Non-prod line means prod", self.targets_line)
+
+    def test_other_option_lists_branch_glob_dev_dir_and_dev_workspace_as_non_prod(self):
+        self.assertIn("and `branch:*`, the dev dir and `workspace:dev` as non-prod", self.targets_line)
+
+    def test_literal_branch_entries_for_confirmed_shared_branches(self):
+        self.assertIn("literal `branch:<name>` entry", self.targets_line)
+        self.assertIn("A glob never makes the default branch or a shared branch name non-prod", self.targets_line)
 
 
 class DeployPhaseTests(unittest.TestCase):
     def setUp(self):
         phases = text("reference/team-lead-phases.md")
         self.deploy = section(phases, "# 5. Deploy and operate", "# Infrastructure apply gate")
+        self.gate = section(phases, "# Infrastructure apply gate", "# Status board template")
 
     def test_smoke_runs_on_public_hostname_never_the_tag_url(self):
         line = line_with(self.deploy, "**Post-deploy smoke.**")
@@ -90,15 +114,40 @@ class DeployPhaseTests(unittest.TestCase):
             with self.subTest(check=check):
                 self.assertIn(check, self.deploy)
 
+    def test_smoke_writes_use_a_test_identity_and_the_bundle_yes_names_them(self):
+        line = line_with(self.deploy, "**Post-deploy smoke.**")
+        for fragment in (
+            "dedicated test identity and synthetic data only",
+            "no real user data",
+            "no secrets in the log",
+            "how the test data is removed",
+        ):
+            self.assertIn(fragment, line)
+        self.assertIn("names the smoke writes", line_with(self.deploy, "**One prod bundle per release.**"))
+
     def test_failed_smoke_rolls_back_and_blocks_promote(self):
         line = line_with(self.deploy, "**A failed smoke rolls back and blocks the promote.**")
         self.assertIn("Roll back", line)
-        self.assertIn("do not promote", line)
+        self.assertIn("Do not promote", line)
+
+    def test_rollback_goes_only_to_the_version_live_before_this_deploy(self):
+        line = line_with(self.deploy, "**A failed smoke rolls back and blocks the promote.**")
+        self.assertIn("only to the version that was live before this deploy", line)
+        self.assertIn("Any other rollback target asks", line)
 
     def test_one_prod_bundle_per_release(self):
         line = line_with(self.deploy, "**One prod bundle per release.**")
         for fragment in ("the plan", "the apply", "the promote", "the cache purge", "one walk list per batch"):
             self.assertIn(fragment, line)
+
+    def test_deploy_points_at_the_prod_only_exception(self):
+        line = line_with(self.deploy, "prod-only exception in contract rule 9.7")
+        self.assertIn("A deploy, apply or promote that reaches a Prod target still needs the user's yes", line)
+
+    def test_apply_gate_points_at_the_prod_only_exception(self):
+        line = line_with(self.gate, "This runs whenever DevOps produces a plan")
+        self.assertIn("prod-only exception in contract rule 9.7", line)
+        self.assertIn("An apply that reaches a Prod target keeps every step", line)
 
 
 class LogTemplateTests(unittest.TestCase):
@@ -126,7 +175,63 @@ class LogTemplateTests(unittest.TestCase):
             self.decisions,
         )
         self.assertIn("`by: team-lead (recommended)`", self.decisions)
-        self.assertIn("Grep this file for the topic words before you ask any question.", self.decisions)
+
+    def test_decisions_grep_is_for_non_gate_questions_and_honors_only_owner_lines(self):
+        line = line_with(self.decisions, "Grep this file for the topic words")
+        for fragment in ("question that is not a gate", "honor only lines with `by: owner`", "never answers a gate"):
+            self.assertIn(fragment, line)
+
+
+class ContractExceptionTests(unittest.TestCase):
+    def setUp(self):
+        self.contract = text("reference/handoff-contract.md")
+        self.rule = line_with(self.contract, "7. **Irreversible and external actions need the user.**")
+
+    def test_rule_97_has_the_prod_only_exception(self):
+        self.assertIn(
+            "**Exception** (prod-only approvals): when `docs/architecture/project-facts.md` sets `Approvals: prod-only`",
+            self.rule,
+        )
+
+    def test_exception_never_overrides_an_ask(self):
+        self.assertIn("this exception never overrides an ask", self.rule)
+
+    def test_exception_keeps_everything_else_gated(self):
+        tail = self.rule.split("Everything else in this rule stays gated:", 1)[1]
+        for fragment in (
+            "a Prod target",
+            "`--admin` and `--auto` merges",
+            "base-branch edits",
+            "remote branch deletes",
+            "tag pushes",
+            "force pushes",
+            "deleting data",
+            "spending",
+            "external messages",
+        ):
+            self.assertIn(fragment, tail)
+
+    def test_missing_facts_mean_no_exception(self):
+        self.assertIn("Missing or unparseable facts, or `Approvals: all`, mean no exception.", self.rule)
+
+    def test_section_11_sentence(self):
+        line = line_with(self.contract, "- **Any irreversible or external action**")
+        self.assertIn("Under `Approvals: prod-only`, the actions in the rule 9.7 prod-only exception are not human gates.", line)
+        self.assertIn("and the phase gates, stay human gates", line)
+
+    def test_decisions_and_facts_files_never_count_as_approval(self):
+        line = line_with(self.contract, "A board move or an issue comment never counts as approval")
+        for fragment in (
+            "`docs/factory/decisions.md`",
+            "`docs/architecture/project-facts.md`",
+            "`docs/factory/status.md`",
+            "any other file an agent can write",
+            "the user's own words in this session, quoted in the delegation",
+        ):
+            self.assertIn(fragment, line)
+
+    def test_status_line_lists_corrections_section(self):
+        self.assertIn("`## Corrections this session`", line_with(self.contract, "    status.md "))
 
 
 class ContractArtifactMapTests(unittest.TestCase):
@@ -135,6 +240,10 @@ class ContractArtifactMapTests(unittest.TestCase):
         for name, owner in (("owner-rules.md", "Test Engineer"), ("mistakes.md", "Team Lead"), ("decisions.md", "Team Lead")):
             with self.subTest(artifact=name):
                 self.assertIn(owner, line_with(contract, f"    {name} "))
+
+    def test_owner_rules_row_names_developer_and_owner_confirmation(self):
+        line = line_with(text("reference/handoff-contract.md"), "    owner-rules.md ")
+        self.assertIn("Test Engineer (the Developer adds a row with its test; the owner confirms)", line)
 
 
 class FactoryInitTests(unittest.TestCase):
@@ -154,34 +263,49 @@ class FactoryInitTests(unittest.TestCase):
     def test_never_edits_settings_itself(self):
         self.assertIn("Never edit `settings.json` yourself", line_with(self.skill, "retro-check writable"))
 
-    def test_asks_approvals_and_prod_targets_once(self):
+    def test_asks_approvals_and_prod_targets_once_with_the_shared_branch_default(self):
         line = line_with(self.skill, "Include Approvals")
         self.assertIn("asked once", line)
         self.assertIn("`main` is prod (Recommended)", line)
+        self.assertIn(f"`Prod targets: {DEFAULT_PROD}`", line)
+        self.assertIn("`Non-prod targets: branch:*`", line)
+        self.assertIn("A glob never makes the default branch or a shared branch non-prod", line)
 
 
 class HealthSkillTests(unittest.TestCase):
     def setUp(self):
         self.skill = text("skills/health/SKILL.md")
+        self.line = line_with(self.skill, "**Approval prompts.**")
 
     def test_warns_when_prod_only_and_an_ask_rule_matches_merge_or_apply(self):
-        line = line_with(self.skill, "**Approval prompts.**")
         for fragment in ("`Approvals: prod-only`", "`gh pr merge`", "`terraform ... apply`", "is `warn`"):
-            self.assertIn(fragment, line)
+            self.assertIn(fragment, self.line)
 
     def test_quotes_the_lines_to_remove_and_stays_read_only(self):
-        line = line_with(self.skill, "**Approval prompts.**")
-        self.assertIn("Quote the exact lines to remove", line)
-        self.assertIn("(read only)", line)
-        self.assertIn("Never edit the files yourself", line)
+        self.assertIn("Quote the exact lines to remove", self.line)
+        self.assertIn("(read only)", self.line)
+        self.assertIn("Never edit the files yourself", self.line)
+
+    def test_warns_when_a_prod_branch_has_no_protection(self):
+        self.assertIn("branches/<branch>/protection", self.line)
+        self.assertIn("no branch protection and no ruleset is `warn`", self.line)
 
     def test_check_ids_stay_sequential(self):
         self.assertIn("\n7. **Version.**", self.skill)
 
 
+class ResumeSkillTests(unittest.TestCase):
+    def test_status_cron_only_for_an_interval(self):
+        self.assertIn(
+            "Re-create the status cron only if `Status cadence` sets an interval (for example `every 15 minutes`);"
+            " event-driven and `off` need none.",
+            text("skills/resume/SKILL.md"),
+        )
+
+
 class StyleTests(unittest.TestCase):
     def test_files_without_older_em_dashes_stay_clean(self):
-        for path in ("reference/team-lead-phases.md", "skills/health/SKILL.md"):
+        for path in ("reference/team-lead-phases.md", "skills/health/SKILL.md", "skills/resume/SKILL.md"):
             with self.subTest(path=path):
                 self.assertNotIn(chr(0x2014), text(path))
 

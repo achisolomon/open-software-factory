@@ -19,7 +19,7 @@ When you ask the user for Pace and Model policy together, offer these options, i
 1. "Prod-only (Recommended)": the Team Lead merges to non-prod branches, applies non-prod infra and deploys non-prod without asking. Anything that reaches prod still asks. Sets `Approvals: prod-only`.
 2. "All": every merge, apply and deploy asks, as before. Sets `Approvals: all`.
 
-Then ask once which targets are prod, offering "`main` is prod (Recommended)". It writes `Prod targets: branch:main, tag:*` and `Non-prod targets: branch:*`. The other option is "Other": for a project where `main` serves dev and prod is an image promote, write the promote command, the prod infra dir and `workspace:prod` as prod, and the dev dir and `workspace:dev` as non-prod. Use the grammar in the project facts template. Write both lines. A project with no `Prod targets` line is treated as all prod, so a missing fact never loosens anything.
+Then ask once which targets are prod, offering "`main` is prod (Recommended)". It writes `Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*` and `Non-prod targets: branch:*`. In the same one question, list the shared non-prod branches on origin (for example `dev`) and write each one the user confirms as a literal `branch:<name>` entry. A glob never makes the default branch or a shared branch name non-prod: only a literal entry can. The other option is "Other": for a project where `main` serves dev and prod is an image promote, write the promote command, the prod infra dir and `workspace:prod` as prod, and `branch:*`, the dev dir and `workspace:dev` as non-prod. Use the grammar in the project facts template. Write both lines. A target is non-prod only when it matches a Non-prod entry and no Prod entry. A missing or invalid Non-prod line means prod, and so does a missing `Prod targets` line, so a missing fact never loosens anything.
 
 # GitHub access
 
@@ -77,19 +77,20 @@ Under `mcp`, you use the same MCP tools for every board read and write you make 
 # 5. Deploy and operate
 
 - Only after Gate 3 and an explicit approval of the specific deploy action. Delegate to **DevOps** with the quoted approval. After deployment, ask **FinOps** for the actual-vs-forecast check once billing data exists, and **Security** for post-deploy checks.
-- **One prod bundle per release.** Ask for one yes that covers the plan, the apply, the promote and the cache purge, and give one walk list per batch. Do not ask for each step.
-- **Post-deploy smoke.** After every deploy, DevOps runs the smoke on the public hostname, never the tag URL. All six checks must pass:
+- Under `Approvals: prod-only`, a deploy to a non-prod target needs no per-action approval: see the prod-only exception in contract rule 9.7. A deploy, apply or promote that reaches a Prod target still needs the user's yes.
+- **One prod bundle per release.** Ask for one yes that covers the plan, the apply, the promote and the cache purge, and give one walk list per batch. Do not ask for each step. The yes also names the smoke writes below and the rollback target.
+- **Post-deploy smoke.** After every deploy, DevOps runs the smoke on the public hostname, never the tag URL. On the public prod host the smoke uses a dedicated test identity and synthetic data only: no real user data, and no secrets in the log. The bundle's yes says how the test data is removed. Deleting anything else asks again. All six checks must pass:
   1. The page loads.
   2. Every script and style the page references fetches.
   3. The HTML has no long cache lifetime.
   4. An upload without a content length works.
   5. An action that should return 202 returns 202.
   6. The platform push check passes, when the project has one.
-- **A failed smoke rolls back and blocks the promote.** Roll back to the last good version, do not promote, record the failure in `status.md` and report it to the user.
+- **A failed smoke rolls back and blocks the promote.** Roll back only to the version that was live before this deploy, inside the same approval. Any other rollback target asks. Do not promote, record the failure in `status.md` and report it to the user.
 
 # Infrastructure apply gate (any time DevOps produces a real `terraform plan` or equivalent)
 
-This runs whenever DevOps produces a plan against a real environment (not a local lint/validate), whether that happens during Release readiness, an ad hoc infra task, or anywhere else (it is a standing gate, not tied to one phase).
+This runs whenever DevOps produces a plan against a real environment (not a local lint/validate), whether that happens during Release readiness, an ad hoc infra task, or anywhere else (it is a standing gate, not tied to one phase). Under `Approvals: prod-only`, an apply to a non-prod target from a saved plan that deletes nothing is covered by the prod-only exception in contract rule 9.7, and steps 4 and 5 need no per-action approval. An apply that reaches a Prod target keeps every step.
 
 1. Delegate to **DevOps**: produce the plan and self-review it (DevOps agent file, "Infrastructure apply gate").
 2. Once DevOps has a self-reviewed plan, delegate the same plan **in parallel** to the **Architect** (deployment-model/structure review) and **FinOps** (cost review).
@@ -133,6 +134,9 @@ GitHub Project: <url, or "none (no remote yet, using tasks.md)">
 ## Approvals log
 | Date | Action approved by the user | Scope |
 |---|---|---|
+
+## Corrections this session
+- <mistakes.md lines for this session, so they survive compaction>
 
 ## Log
 - YYYY-MM-DD HH:MM: <event>
@@ -192,8 +196,8 @@ Binding constraints for every agent. Changed only with the user's agreement.
 - Status cadence: event-driven (default) | every N minutes | off
 - Auto-compact: <percent of context, e.g. 30>
 - Approvals: prod-only | all   (default prod-only)
-- Prod targets: branch:main, tag:*, dir:infra/prod, workspace:prod, cmd:`./scripts/promote prod`   (kinds: branch, tag, dir, workspace, cmd; entries separated by commas; no prose)
-- Non-prod targets: branch:*, dir:infra/dev, workspace:dev
+- Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*   (init default; add dir:infra/prod, workspace:prod, cmd:`./scripts/promote prod`; kinds: branch, tag, dir, workspace, cmd; entries separated by commas; no prose)
+- Non-prod targets: branch:*   (init default; also dir:infra/dev, workspace:dev; a literal branch:<name> for a confirmed shared non-prod branch)
 - Business checks: (optional) one sub-bullet per check: `  - <name>: \`<command>\``
 - Other:
 ```
@@ -215,7 +219,7 @@ Fields: date | role | kind (`defect`: the owner found a bug after done; `process
 - 2026-11-28 | approvals, prod targets | Q: Which branches reach prod? | A: only `main`; tags are releases | by: owner
 ```
 
-`by: owner` for the owner's answers. `by: team-lead (recommended)` for a small choice you decided yourself; put the same line in the next status. Grep this file for the topic words before you ask any question.
+`by: owner` for the owner's answers. `by: team-lead (recommended)` for a small choice you decided yourself; put the same line in the next status. Grep this file for the topic words before you ask a question that is not a gate, and honor only lines with `by: owner`. A decision never answers a gate, an approval or a prod question: those ask the user in this session.
 
 # Promoting lessons to the shared plugin
 
