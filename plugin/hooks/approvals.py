@@ -10,15 +10,20 @@ parse error, an exception or a timeout all mean prod, which means silence here a
 
 from collections import namedtuple
 import fnmatch
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import quote
 import zipfile
@@ -404,11 +409,83 @@ def workspace_of(directory, env):
         return "default"
 
 
-def open_plan(plan_path):
+MAX_PLAN_FILE_BYTES = 64 << 20  # the whole saved plan file, and the lock file
+MAX_MANIFEST_BYTES = 1 << 20
+MANIFEST = "tfconfig/modules.json"
+MODULE_PREFIX = "tfconfig/m-"  # tfconfig/m-<module key>/<file>; the root module's key is ""
+CONFIG_SUFFIXES = (".tf", ".tf.json")
+LOCK_FILE = ".terraform.lock.hcl"
+OTHER_CONFIG = "the plan was made from other configuration than the folder holds now"
+# Zip records (APPNOTE 4.3): end of central directory, central directory header, local file header.
+ZIP_END = struct.Struct("<4s4H2LH")  # signature, disk, directory disk, entries here, entries, size, offset, comment
+ZIP_DIRECTORY = struct.Struct("<4s6H3L5H2L")  # ... flags 3, method 4, crc 7, sizes 8 and 9, name/extra/comment
+ZIP_LOCAL = struct.Struct("<4s5H3L2H")  # ... flags 2, method 3, name length 9, extra length 10
+ZIP_LAYOUT = "the plan file is not a readable zip in the layout Terraform writes"
+
+
+def read_once(path, limit, what):
+    """The bytes of a regular file of at most limit bytes, opened once without following a symlink."""
+    try:
+        handle = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb")
+    except OSError:
+        raise Prod(f"the {what} cannot be opened as a regular file")
+    with handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise Prod(f"the {what} is not a regular file of at most {limit} bytes")
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise Prod(f"the {what} is above {limit} bytes")
+    return data
+
+
+def check_zip_layout(data):
+    """Prod unless data is a zip that CPython's zipfile and Go's archive/zip read the same way: no bytes before the
+    first entry or after the end record, one end record with no comment and no zip64 record, a directory that ends
+    at the end record, and stored or deflated entries packed back to back with their optional data descriptors."""
+    end = len(data) - ZIP_END.size
+    if end < 0 or not data.startswith(b"PK\x03\x04"):
+        raise Prod(ZIP_LAYOUT)
+    signature, disk, directory_disk, here, total, size, offset, comment = ZIP_END.unpack_from(data, end)
+    if (signature != b"PK\x05\x06" or disk or directory_disk or here != total or comment or total == 0xFFFF
+            or 0xFFFFFFFF in (size, offset) or data.count(b"PK\x05\x06") != 1 or b"PK\x06\x06" in data
+            or b"PK\x06\x07" in data or offset + size != end):
+        raise Prod(ZIP_LAYOUT)
+    entries, at = [], offset
+    for _ in range(total):
+        if at + ZIP_DIRECTORY.size > end:
+            raise Prod(ZIP_LAYOUT)
+        field = ZIP_DIRECTORY.unpack_from(data, at)
+        if (field[0] != b"PK\x01\x02" or field[4] not in (0, 8) or field[3] & 1 or field[13]
+                or 0xFFFFFFFF in (field[8], field[9], field[16])):
+            raise Prod(ZIP_LAYOUT)
+        name = data[at + ZIP_DIRECTORY.size:at + ZIP_DIRECTORY.size + field[10]]
+        entries.append((field[16], name, field[4], field[3], field[7:10]))
+        at += ZIP_DIRECTORY.size + field[10] + field[11] + field[12]
+    if at != end:
+        raise Prod(ZIP_LAYOUT)
+    position = 0
+    for header, name, method, flags, (crc, compressed, plain) in sorted(entries):
+        if header != position or header + ZIP_LOCAL.size > offset:
+            raise Prod(ZIP_LAYOUT)  # a gap or an overlap
+        local = ZIP_LOCAL.unpack_from(data, header)
+        body = header + ZIP_LOCAL.size
+        if local[0] != b"PK\x03\x04" or local[3] != method or data[body:body + local[9]] != name:
+            raise Prod(ZIP_LAYOUT)
+        position = body + local[9] + local[10] + compressed
+        if flags & 8:  # a data descriptor follows the body
+            if data[position:position + 16] != b"PK\x07\x08" + struct.pack("<3L", crc, compressed, plain):
+                raise Prod(ZIP_LAYOUT)
+            position += 16
+    if position != offset:
+        raise Prod(ZIP_LAYOUT)
+
+
+def open_plan(plan_bytes):
     """The saved plan as a zip with no duplicate entry names (stdlib zipfile would return the last duplicate)."""
     try:
-        archive = zipfile.ZipFile(plan_path)
-    except (zipfile.BadZipFile, OSError):
+        archive = zipfile.ZipFile(io.BytesIO(plan_bytes))
+    except zipfile.BadZipFile:
         raise Prod("the plan file is not a readable zip")
     names = archive.namelist()
     if len(names) != len(set(names)):
@@ -417,31 +494,122 @@ def open_plan(plan_path):
     return archive
 
 
-def verify_plan(plan_path, directory, program):
-    """The plan must carry the configuration that sits in DIR now, so DIR's checks also bind the plan.
+def verify_plan(plan_bytes, directory, program):
+    """{name: bytes} of the plan's root module snapshot, which must equal the configuration in DIR now, so DIR's
+    checks also bind the plan.
 
     A saved plan holds a snapshot of its root module at `tfconfig/m-/<file>` plus the manifest `tfconfig/modules.json`
-    (Terraform and OpenTofu internal/plans/planfile/config_snapshot.go). The snapshot files must equal, by name and
-    bytes, the .tf and .tf.json files directly in DIR (for tofu also .tofu and .tofu.json). Anything the hook cannot
-    read or verify is prod. The plan's own backend and workspace are checked apart, by read_backend and verify_backend.
+    (Terraform and OpenTofu internal/plans/planfile/config_snapshot.go). The snapshot files must equal, by name, then
+    by declared size, then by bytes, the .tf and .tf.json files directly in DIR (for tofu also .tofu and .tofu.json).
+    Sizes are compared before any entry is read, so a huge declared entry is never decompressed.
     """
-    suffixes = (".tf", ".tf.json") + ((".tofu", ".tofu.json") if program == "tofu" else ())
-    with open_plan(plan_path) as archive:
-        names = archive.namelist()
-        if "tfconfig/modules.json" not in names:
+    suffixes = CONFIG_SUFFIXES + ((".tofu", ".tofu.json") if program == "tofu" else ())
+    local = {entry.name: entry.stat(follow_symlinks=False).st_size for entry in os.scandir(directory)
+             if entry.is_file(follow_symlinks=False) and entry.name.endswith(suffixes)}
+    with open_plan(plan_bytes) as archive:
+        infos = {info.filename: info for info in archive.infolist()}
+        if MANIFEST not in infos:
             raise Prod("the plan has no configuration manifest")
-        prefix = "tfconfig/m-/"
-        snapshot = {}
-        for name in names:
-            if name.startswith(prefix) and not name.endswith("/"):
-                base = name[len(prefix):]
+        root = {}
+        for name, info in infos.items():
+            if name.startswith(MODULE_PREFIX + "/") and not name.endswith("/"):
+                base = name[len(MODULE_PREFIX) + 1:]
                 if "/" in base:
                     raise Prod("the plan holds a nested file in its root module")
-                snapshot[base] = archive.read(name)
-    local = {entry.name: Path(entry.path).read_bytes() for entry in os.scandir(directory)
-             if entry.is_file(follow_symlinks=False) and entry.name.endswith(suffixes)}
-    if not snapshot or snapshot != local:
-        raise Prod("the plan was made from other configuration than the folder holds now")
+                root[base] = info
+        if not root or set(root) != set(local) or any(root[name].file_size != local[name] for name in root):
+            raise Prod(OTHER_CONFIG)
+        snapshot = {name: archive.read(info.filename) for name, info in root.items()}
+    if any(data != Path(directory, name).read_bytes() for name, data in snapshot.items()):
+        raise Prod(OTHER_CONFIG)
+    return snapshot
+
+
+def plan_modules(archive):
+    """[(key, Dir, {file name: ZipInfo})] for each module in the plan's manifest (Terraform
+    internal/plans/planfile/config_snapshot.go readConfigSnapshot; `Dir` decides which files Terraform loads)."""
+    if archive.getinfo(MANIFEST).file_size > MAX_MANIFEST_BYTES:
+        raise Prod("the plan's module manifest is too big to read")
+    try:
+        records = json.loads(archive.read(MANIFEST))
+    except ValueError:
+        raise Prod("the plan's module manifest is not JSON")
+    if not isinstance(records, list) or not all(
+            isinstance(record, dict) and {"Key", "Dir"} <= set(record) <= {"Key", "Source", "Version", "Dir"}
+            and all(isinstance(value, str) for value in record.values()) for record in records):
+        raise Prod("the plan's module manifest is not a list of module records")
+    keys = [record["Key"] for record in records]
+    roots = [record for record in records if record["Key"] == ""]
+    if len(set(keys)) != len(keys) or len(roots) != 1 or roots[0]["Dir"] != ".":
+        raise Prod("the plan's module manifest needs unique keys and one root module in `.`")
+    files = {key: {} for key in keys}
+    for info in archive.infolist():
+        if not info.filename.startswith(MODULE_PREFIX):
+            continue
+        key, slash, name = info.filename[len(MODULE_PREFIX):].partition("/")
+        if not slash or key not in files or "/" in name or not name.endswith(CONFIG_SUFFIXES):
+            raise Prod(f"the plan holds `{info.filename}`, which is no file of a recorded module")
+        files[key][name] = info
+    return [(record["Key"], record["Dir"], files[record["Key"]]) for record in records]
+
+
+def blob_id(data):
+    """The git blob id of data, as GitHub's contents listing reports it in `sha`."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def github_listing(tool, slug, path, default, cwd, env, deadline):
+    """GitHub's listing of the folder path (repo-relative, "." for the top) on the default branch."""
+    folder = "" if path == "." else "/" + quote(path, safe="/")
+    try:
+        listing = json.loads(github_api(tool, [f"repos/{slug}/contents{folder}?ref={quote(default, safe='')}"], cwd,
+                                        env, deadline))
+    except ValueError:
+        listing = None
+    if not isinstance(listing, list):
+        raise Prod(f"the GitHub listing of `{path}` is not a folder listing")
+    return listing
+
+
+def reviewed_code(plan_bytes, relative, slug, default, tool, cwd, env, deadline):
+    """GitHub's listing of the root module folder, after proving that every module in the plan (the root and each
+    local child) is, file for file, the code on the default branch, which only a gated merge changes. A remote module
+    (under .terraform), a folder outside the repo or two modules in one folder is prod."""
+    not_reviewed = f"the plan's configuration is not the reviewed code on `{default}`"
+    with open_plan(plan_bytes) as archive:
+        modules, paths = plan_modules(archive), {}
+        for key, folder, _ in modules:
+            path = posixpath.normpath(posixpath.join(relative or ".", folder))
+            parts = path.split("/")
+            if path.startswith("/") or parts[0] == ".." or ".terraform" in parts or path in paths.values():
+                raise Prod(f"the plan uses a module that is not a folder of its own in the repo (`{folder}`)")
+            paths[key] = path
+        listings = {}
+        for key, _, entries in modules:
+            listing = github_listing(tool, slug, paths[key], default, cwd, env, deadline)
+            listed = {item.get("name"): item for item in listing if isinstance(item, dict)
+                      and item.get("type") == "file" and str(item.get("name")).endswith(CONFIG_SUFFIXES)}
+            if set(listed) != set(entries) or any(listed[name].get("size") != entries[name].file_size
+                                                  for name in entries):
+                raise Prod(not_reviewed)
+            if any(listed[name].get("sha") != blob_id(archive.read(info.filename)) for name, info in entries.items()):
+                raise Prod(not_reviewed)
+            listings[key] = listing
+    return listings[""]
+
+
+def reviewed_lock(directory, root_listing):
+    """DIR's provider lock file, which must be a regular file equal to the root folder's copy on GitHub. Terraform
+    checks every cached provider against it before it starts one (internal/command/meta_providers.go)."""
+    reviewed = [item.get("sha") for item in root_listing
+                if isinstance(item, dict) and item.get("type") == "file" and item.get("name") == LOCK_FILE]
+    try:
+        data = read_once(os.path.join(directory, LOCK_FILE), MAX_PLAN_FILE_BYTES, "provider lock file")
+    except Prod:
+        data = None
+    if data is None or reviewed != [blob_id(data)]:
+        raise Prod("the provider lock file is not the reviewed copy")
+    return data
 
 
 # The plan's own record of its backend and workspace, read with stdlib only (item 27). Terraform source paths:
@@ -540,10 +708,10 @@ def msgpack_value(data, i=0, depth=0):
     return dict(zip(keys, items[1::2])), i
 
 
-def read_backend(plan_path):
+def read_backend(plan_bytes):
     """(type, config, workspace) the plan recorded for its backend. Plans from Terraform and OpenTofu share the
     `Backend backend = 13` message; a plan of any other shape (state store, other version, extra fields) is prod."""
-    with open_plan(plan_path) as archive:
+    with open_plan(plan_bytes) as archive:
         if archive.namelist().count("tfplan") != 1:
             raise Prod("the plan has no single `tfplan` entry")
         if archive.getinfo("tfplan").file_size > MAX_PLAN_BYTES:
@@ -634,6 +802,158 @@ def verify_backend(plan, directory, workspace):
         raise Prod(f"the plan's workspace `{plan_workspace}` is not the folder's workspace `{workspace}`")
 
 
+# The one backend block of the reviewed root module, read strictly (item 38): any form this reader does not know
+# is prod, so a wrong guess only adds asks. HCL native syntax per line; JSON per Terraform's .tf.json mapping.
+OVERRIDE_FILE = re.compile(r"(?:.*_)?override\.tf(?:\.json)?")
+BACKEND_WORD = re.compile(r'backend\s*"')
+BACKEND_START = re.compile(r'^\s*backend\s+"([A-Za-z0-9_-]+)"\s*\{\s*$')
+BACKEND_EMPTY = re.compile(r'^\s*backend\s+"([A-Za-z0-9_-]+)"\s*\{\s*\}\s*$')
+BLOCK_END = re.compile(r"^\s*\}\s*$")
+CLOUD_BLOCK = re.compile(r"^\s*cloud\s*\{")
+HCL_ATTRIBUTE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(.*?)\s*$")
+HCL_STRING = re.compile(r'"[^"\\]*"')
+HCL_LITERALS = {"true": True, "false": False, "null": None}
+NOT_CODE = "the folder's init record is not the backend in the reviewed code"
+
+
+def unreadable_backend(detail):
+    return Prod(f"the backend block in the reviewed code is not one the hook reads ({detail})")
+
+
+def plain_string(value):
+    return isinstance(value, str) and "${" not in value and "%{" not in value  # no template the hook would evaluate
+
+
+def hcl_value(text):
+    """A backend attribute value: a plain quoted string, a decimal integer, true, false, null or a one-line list
+    of plain strings."""
+    if HCL_STRING.fullmatch(text) and plain_string(text):
+        return text[1:-1]
+    if re.fullmatch(r"-?[0-9]+", text):
+        return int(text)
+    if text in HCL_LITERALS:
+        return HCL_LITERALS[text]
+    if text.startswith("[") and text.endswith("]"):
+        items = [item.strip() for item in text[1:-1].split(",")]
+        items = items[:-1] if items[-1] == "" else items  # "[]" and a trailing comma
+        values = [hcl_value(item) for item in items]
+        if all(isinstance(value, str) for value in values):
+            return values
+    raise unreadable_backend(f"the value `{text}`")
+
+
+def tf_backends(text):
+    """[(type, attributes)] of the backend blocks in one .tf file."""
+    blocks, lines, i = [], text.splitlines(), 0
+    while i < len(lines):
+        line, i = lines[i], i + 1
+        if CLOUD_BLOCK.match(line):
+            raise unreadable_backend("a cloud block")
+        if not BACKEND_WORD.search(line):
+            continue
+        empty, start = BACKEND_EMPTY.match(line), BACKEND_START.match(line)
+        if not (empty or start):
+            raise unreadable_backend(f"the line `{line.strip()}`")
+        attributes = {}
+        while start:
+            if i >= len(lines):
+                raise unreadable_backend("an unclosed block")
+            body, i = lines[i], i + 1
+            if BLOCK_END.match(body):
+                break
+            if not body.strip() or body.strip().startswith(("#", "//")):
+                continue
+            attribute = HCL_ATTRIBUTE.match(body)
+            if not attribute or attribute.group(1) in attributes:
+                raise unreadable_backend(f"the line `{body.strip()}`")
+            attributes[attribute.group(1)] = hcl_value(attribute.group(2))
+        blocks.append(((empty or start).group(1), attributes))
+    return blocks
+
+
+def json_value(value):
+    return (plain_string(value) or value is None or type(value) in (bool, int)
+            or (isinstance(value, list) and all(plain_string(item) for item in value)))
+
+
+def json_backends(text):
+    """[(type, attributes)] of the backend blocks in one .tf.json file."""
+    try:
+        document = json.loads(text)
+    except ValueError:
+        raise unreadable_backend("a .tf.json file that is not JSON")
+    terraform = document.get("terraform") if isinstance(document, dict) else None
+    if not isinstance(document, dict):
+        raise unreadable_backend("a .tf.json file that is not an object")
+    blocks = []
+    for item in terraform if isinstance(terraform, list) else ([] if terraform is None else [terraform]):
+        if not isinstance(item, dict) or "cloud" in item:
+            raise unreadable_backend("a terraform block that is not an object, or a cloud block")
+        if "backend" not in item:
+            continue
+        backend = item["backend"]
+        if not (isinstance(backend, dict) and len(backend) == 1):
+            raise unreadable_backend("a backend that is not one {type: settings} object")
+        (kind, attributes), = backend.items()
+        if not isinstance(attributes, dict) or not all(json_value(value) for value in attributes.values()):
+            raise unreadable_backend("a backend setting of a form the hook does not read")
+        blocks.append((kind, attributes))
+    return blocks
+
+
+def code_backend(root_files):
+    """(type, attributes) of the one backend block in the root module files {name: bytes}, or None for none."""
+    blocks = []
+    for name, data in root_files.items():
+        if OVERRIDE_FILE.fullmatch(name):
+            raise unreadable_backend(f"the override file `{name}`")
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise unreadable_backend(f"`{name}` is not UTF-8")
+        blocks += json_backends(text) if name.endswith(".tf.json") else tf_backends(text)
+    if len(blocks) > 1:
+        raise unreadable_backend("more than one backend block")
+    return blocks[0] if blocks else None
+
+
+def verify_record_is_code(root_files, directory):
+    """DIR's init record must be the backend block of the reviewed code, so a record rewritten by hand (even with a
+    matching hash) cannot pick the state an apply writes. No block means no record (the implicit local backend)."""
+    code, record = code_backend(root_files), init_record(directory)
+    if code is None:
+        if record is not None:
+            raise Prod(NOT_CODE)
+        return
+    kind, attributes = code
+    config = record[1] if record else None
+    if (record is None or record[0] != kind or not isinstance(config, dict) or not set(attributes) <= set(config)
+            or not all(same_value(config[key], attributes.get(key)) for key in config)):
+        raise Prod(NOT_CODE)
+
+
+def show_private_copy(tool, directory, plan_bytes, cwd, env, deadline):
+    """`terraform show -json` of the checked plan bytes, from a private copy in a fresh 0700 temp folder, so a
+    swap of the folder's plan file during the check changes nothing that show reads. The copy is always removed."""
+    folder = tempfile.mkdtemp(prefix="sf-plan-")
+    try:
+        copy = os.path.join(folder, "tfplan")
+        with open(copy, "xb") as handle:
+            handle.write(plan_bytes)
+        return json.loads(run([tool, f"-chdir={directory}", "show", "-json", copy], cwd, env, deadline))
+    finally:
+        shutil.rmtree(folder)
+
+
+def unchanged(path, checked, what):
+    """True when the file at path still holds the checked bytes (compared by sha256)."""
+    try:
+        now = read_once(path, MAX_PLAN_FILE_BYTES, what)
+    except Prod:
+        return False
+    return hashlib.sha256(now).digest() == hashlib.sha256(checked).digest()
+
+
 def apply_verdict(program, args, tool, cwd, env, working, root, deadline):
     chdir, plan = parse_apply(args)
     directory = os.path.realpath(os.path.join(cwd, chdir))
@@ -644,7 +964,8 @@ def apply_verdict(program, args, tool, cwd, env, working, root, deadline):
         raise Prod("the Terraform folder is in another repo")
     gh = resolve_program("gh", env, root, deadline)
     check_gh_transport(gh, root, cwd, env, deadline)
-    _, facts = all_facts(gh, origin_slug(root, env, deadline), working, cwd, env, deadline)
+    slug = origin_slug(root, env, deadline)
+    default, facts = all_facts(gh, slug, working, cwd, env, deadline)
     relative = "" if directory == str(top) else os.path.relpath(directory, top).replace(os.sep, "/")
     for copy in facts:
         for kind, value in copy.prod:
@@ -655,19 +976,30 @@ def apply_verdict(program, args, tool, cwd, env, working, root, deadline):
     plan_path = os.path.realpath(os.path.join(directory, plan))
     if not os.path.isfile(plan_path) or os.path.commonpath([directory, plan_path]) != directory:
         raise Prod("the plan is not a file inside the Terraform folder")
-    verify_plan(plan_path, directory, program)
+    plan_bytes = read_once(plan_path, MAX_PLAN_FILE_BYTES, "plan file")  # the only read of the plan path until the end
+    check_zip_layout(plan_bytes)
+    root_files = verify_plan(plan_bytes, directory, program)
     workspace = workspace_of(directory, env)
-    verify_backend(read_backend(plan_path), directory, workspace)
+    verify_backend(read_backend(plan_bytes), directory, workspace)
     if workspace != "default" and not all(is_non_prod(f, "workspace", workspace) for f in facts):
         raise Prod(f"the workspace `{workspace}` is not listed as non-prod (or is also prod)")
     # shortcut: OpenTofu backend blocks may use variables and its plans may be encrypted, so a tofu apply is never
     # allowed; upgrade when an owner needs non-prod tofu applies.
     if program == "tofu":
         raise Prod("an OpenTofu apply of a saved plan is always prod: its backend can come from -var, its plan encrypted")
-    shown = json.loads(run([tool, f"-chdir={directory}", "show", "-json", plan_path], cwd, env, deadline))
+    root_listing = reviewed_code(plan_bytes, relative, slug, default, gh, cwd, env, deadline)
+    lock_bytes = reviewed_lock(directory, root_listing)
+    verify_record_is_code(root_files, directory)
+    shown = show_private_copy(tool, directory, plan_bytes, cwd, env, deadline)
     for change in shown.get("resource_changes") or []:
         if "delete" in change["change"]["actions"]:
             raise Prod("the plan deletes or replaces a resource")
+    # shortcut: the gap between this last hash and Terraform's own read of the plan and lock file stays open (note
+    # §3.6 R8, accepted by the owner). Closing it needs Terraform to read the checked bytes, which only an
+    # `updatedInput` rewrite could do, and Claude Code does not merge `updatedInput` reliably across sibling hooks.
+    if not (unchanged(plan_path, plan_bytes, "plan file")
+            and unchanged(os.path.join(directory, LOCK_FILE), lock_bytes, "provider lock file")):
+        raise Prod("the plan or lock file changed while the hook checked it")
     return f"apply of a saved plan in `{relative or '.'}` that deletes nothing"
 
 
