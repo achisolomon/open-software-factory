@@ -8,7 +8,8 @@ Usage:
 
 Ledger rows: | ID | Rule | Files | Test | Added | Status |
   Files   comma-separated globs from the repo top (`*` also matches `/`)
-  Test    comma-separated `path` or `path::name` refs; name must occur in the file as a word
+  Test    comma-separated `path` or `path::name` refs; name must occur in the file as a word (a word search, so
+          a name that appears only in a comment or string still passes: a known limit, design D-4)
   Status  active | retired (owner yes YYYY-MM-DD) | changed (owner yes YYYY-MM-DD)
 
 Exit codes: 0 ok (no ledger gives rows 0), 1 a row is malformed or names a missing test,
@@ -65,12 +66,22 @@ def split_cells(text):
     return [part.strip().strip("`").strip() for part in text.split(",") if part.strip().strip("`").strip()]
 
 
+def normalize_glob(glob):
+    """`./lib/*` means `lib/*` and `src/` means everything under `src/` (paths from git never start with ./)."""
+    while glob.startswith("./"):
+        glob = glob[2:]
+    return glob + "*" if glob.endswith("/") else glob
+
+
 def parse_rows(text):
-    """Return one dict per table row (header and separator skipped). A row with the wrong cell count keeps `bad`."""
+    """Return one dict per table row (header and separator skipped). A row that cannot be read keeps `bad`."""
     rows = []
     for line in text.splitlines():
         line = line.strip()
         if not line.startswith("|"):
+            # A line with a row's worth of pipes but no leading one is a row, not prose: report it, never drop it.
+            if line.count("|") >= len(COLUMNS) - 1 and not re.fullmatch(r"[-:| ]+", line):
+                rows.append({"id": line.split("|")[0].strip(), "bad": "has no leading pipe"})
             continue
         cells = [c.strip() for c in line.strip("|").split("|")]
         if cells[0].lower() == "id" or re.fullmatch(r"[-: ]+", cells[0]):
@@ -79,7 +90,8 @@ def parse_rows(text):
             rows.append({"id": cells[0], "bad": f"has {len(cells)} columns, expected {len(COLUMNS)}"})
             continue
         row = dict(zip(COLUMNS, cells))
-        row["globs"], row["tests"] = split_cells(row["files"]), split_cells(row["test"])
+        row["globs"] = [normalize_glob(g) for g in split_cells(row["files"])]
+        row["tests"] = split_cells(row["test"])
         rows.append(row)
     return rows
 
@@ -101,19 +113,25 @@ def verify_ref(top, ref):
         raise Failure(f"unknown ref {ref}")
 
 
-def base_rows(top, ref, rel):
+def merge_base(top, ref):
+    """The commit both ledgers are compared at: what the branch started from, not where `ref` has moved to."""
     verify_ref(top, ref)
-    try:
-        text = subprocess.run(["git", "show", f"{ref}:{rel}"], cwd=top, capture_output=True, text=True,
-                              errors="replace", check=True).stdout
-    except (OSError, subprocess.CalledProcessError):
+    return git(["merge-base", ref, "HEAD"], top).strip()
+
+
+def base_rows(top, sha, rel):
+    # ls-tree tells "no ledger at the base" (empty output) from a git failure, which must fail closed.
+    if not git(["ls-tree", "--name-only", sha, "--", rel], top).strip():
         return []  # the base has no ledger yet: nothing to weaken
-    return [r for r in parse_rows(text) if "bad" not in r]
+    return [r for r in parse_rows(git(["show", f"{sha}:{rel}"], top)) if "bad" not in r]
 
 
 def test_problem(top, ref):
     path, _, name = ref.partition("::")
-    full = os.path.join(top, path)
+    full = os.path.realpath(os.path.join(top, path))
+    real_top = os.path.realpath(top)
+    if os.path.isabs(path) or os.path.commonpath([real_top, full]) != real_top:
+        return f"test file {path} is outside the repository"
     if not os.path.isfile(full):
         return f"test file {path} does not exist"
     if not name:
@@ -135,7 +153,7 @@ def row_problems(top, row, seen):
     problems = [f"{rid}: {label} is empty" for label, value in
                 (("ID", row["id"]), ("Rule", row["rule"]), ("Files", row["globs"]), ("Test", row["tests"]))
                 if not value]
-    if row["id"] in seen:
+    if row["id"].lower() in seen:
         problems.append(f"{rid}: ID repeats")
     if not STATUS.match(row["status"]):
         problems.append(f"{rid}: Status must be active, retired (owner yes DATE) or changed (owner yes DATE)")
@@ -170,22 +188,20 @@ def check(args):
     problems, seen = [], set()
     for row in rows:
         problems += row_problems(top, row, seen)
-        seen.add(row["id"])
+        seen.add(row["id"].lower())
     weakened = []
     if args.base:
         current = {r["id"]: r for r in rows if "bad" not in r}
-        for old in base_rows(top, args.base, rel):
+        for old in base_rows(top, merge_base(top, args.base), rel):
             weakened += weakened_by(old, current.get(old["id"]))
     print(json.dumps({"rows": len(rows), "problems": problems, "weakened": weakened}))
     # Weakening ranks above malformed rows: a bare `retired` is both, and the owner's yes is what it lacks.
     return 3 if weakened else 1 if problems else 0
 
 
-def changed_paths(top, base):
-    verify_ref(top, base)
-    merge_base = git(["merge-base", base, "HEAD"], top).strip()
+def changed_paths(top, sha):
     # --no-renames lists both the old and the new path of a rename, so leaving a glob counts as touching it.
-    tracked = git(["diff", "--name-only", "--no-renames", "-z", merge_base], top)
+    tracked = git(["diff", "--name-only", "--no-renames", "-z", sha], top)
     others = git(["ls-files", "--others", "--exclude-standard", "-z"], top)
     return {p for p in (tracked + "\0" + others).split("\0") if p}
 
@@ -194,9 +210,10 @@ def affected(args):
     top = repo_top()
     rel = ledger_relpath(top, args.ledger)
     text = read_text(os.path.join(top, rel))
-    paths = changed_paths(top, args.base)
+    base = merge_base(top, args.base)
+    paths = changed_paths(top, base)
     rows = [r for r in (parse_rows(text) if text is not None else []) if "bad" not in r]
-    before = {r["id"]: r for r in base_rows(top, args.base, rel)}
+    before = {r["id"]: r for r in base_rows(top, base, rel)}
     rules, tests = [], set()
     for row in rows:
         if row["status"].startswith("retired"):

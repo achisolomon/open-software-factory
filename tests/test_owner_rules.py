@@ -246,6 +246,95 @@ class AffectedTests(RepoTestCase):
         self.assertEqual(self.affected()["rules"], [])
 
 
+class MergeBaseTests(RepoTestCase):
+    def test_check_ignores_rows_added_to_base_after_the_branch_point(self):
+        self.base_with(row())
+        self.git("checkout", "-q", "main")
+        self.ledger(row(), row(rid="OR-02"))
+        self.commit("main gains a row")
+        self.git("checkout", "-q", "work")
+        self.assertEqual(self.run_cli("check", "--base", "main"), (0, {"rows": 1, "problems": [], "weakened": []}))
+
+    def test_affected_ignores_rows_changed_on_base_after_the_branch_point(self):
+        self.base_with(row())
+        self.git("checkout", "-q", "main")
+        self.ledger(row(rule="Reworded on main"))
+        self.commit("main rewords a row")
+        self.git("checkout", "-q", "work")
+        self.assertEqual(self.run_cli("affected", "main"), (0, {"rules": [], "tests": []}))
+
+
+class GlobNormalisationTests(RepoTestCase):
+    def affected_ids(self, files, new_path):
+        self.base_with(row(files=files))
+        self.write(new_path, "x\n")
+        code, out = self.run_cli("affected", "main")
+        self.assertEqual(code, 0)
+        return [r["id"] for r in out["rules"]]
+
+    def test_leading_dot_slash_is_stripped(self):
+        self.assertEqual(self.affected_ids("`./lib/*`", "lib/a.py"), ["OR-01"])
+
+    def test_trailing_slash_means_everything_under_the_directory(self):
+        self.assertEqual(self.affected_ids("`src/`", "src/deep/b.py"), ["OR-01"])
+
+    def test_normalised_glob_is_not_seen_as_narrowing(self):
+        self.base_with(row(files="`lib/*`"))
+        self.ledger(row(files="`./lib/*`"))
+        self.assertEqual(self.run_cli("check", "--base", "main")[0], 0)
+
+
+class TestRefBoundaryTests(RepoTestCase):
+    def test_refs_outside_the_repo_are_problems(self):
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        (outside / "t.py").write_text("def test_x():\n    pass\n")
+        os.symlink(outside, Path(self.tmp, "linked"))
+        self.write("sub/t.py", "def test_x():\n    pass\n")
+        for ref in (f"{outside}/t.py::test_x", "../t.py", "sub/../../t.py", "linked/t.py::test_x"):
+            with self.subTest(ref):
+                self.ledger(row(test=f"`{ref}`"))
+                code, out = self.run_cli("check")
+                self.assertEqual(code, 1)
+                self.assertIn("outside the repository", out["problems"][0])
+
+    def test_dotdot_that_stays_inside_the_repo_is_fine(self):
+        self.write("sub/x.py", "")
+        self.ledger(row(test="`sub/../tests/test_entry.py::test_both`"))
+        self.assertEqual(self.run_cli("check")[0], 0)
+
+
+class RowParsingTests(RepoTestCase):
+    def test_row_without_leading_pipe_is_a_problem(self):
+        self.ledger(row(), "OR-02 | Rule | `ci.yml` | `tests/test_entry.py` | 2026-11-28 | active |\n")
+        code, out = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("no leading pipe", out["problems"][0])
+
+    def test_prose_with_few_pipes_is_ignored(self):
+        self.write(LEDGER, HEADER + row() + "Notes: a | b\n")
+        self.assertEqual(self.run_cli("check")[0], 0)
+
+    def test_ids_repeat_case_insensitively(self):
+        self.ledger(row(rid="OR-01"), row(rid="or-01"))
+        code, out = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertTrue(any("repeats" in p for p in out["problems"]))
+
+
+class FailClosedTests(RepoTestCase):
+    def test_unreadable_base_ledger_blob_exits_2_not_no_ledger(self):
+        self.base_with(row())
+        blob = subprocess.run(["git", "rev-parse", f"main:{LEDGER}"], cwd=self.tmp, capture_output=True,
+                              text=True, check=True).stdout.strip()
+        os.remove(Path(self.tmp, ".git", "objects", blob[:2], blob[2:]))
+        for args in (("check", "--base", "main"), ("affected", "main")):
+            with self.subTest(args):
+                code, out = self.run_cli(*args)
+                self.assertEqual(code, 2)
+                self.assertEqual(list(out), ["error"])
+
+
 class FailureTests(RepoTestCase):
     def assert_error(self, code, out):
         self.assertEqual(code, 2)
