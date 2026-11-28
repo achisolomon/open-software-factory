@@ -646,6 +646,36 @@ class ExpansionAfterTheHookTests(ProjectFixture):
     def test_api_urls_with_a_query_mark_stay_silent(self):
         self.assertIsNone(self.gate_says("gh api repos/o/r/pulls?state=open"))
 
+    def assert_unparsed(self, commands):
+        for command in commands:
+            with self.subTest(command=command):
+                result = self.run_hook("gate.py", command)
+                self.assertEqual(decision_of(result), "ask", command)
+                self.assertIn(gate.UNPARSED, reason_of(result), command)
+
+    def assert_silent(self, commands):
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIsNone(self.gate_says(command), command)
+
+    def test_run_time_words_in_gh_ask_314(self):
+        self.assert_unparsed(["gh pr $(echo merge) 12 --admin", "gh pr `echo merge` 12",
+                              'gh api repos/{owner}/{repo}/pulls/12/merge "$X"',
+                              "gh api repos/{owner}/{repo}/pulls/12/merge $X",
+                              'gh api -X "$M" repos/{owner}/{repo}/pulls/12/merge',
+                              'gh api -H "$H" repos/{owner}/{repo}/issues -f title=x',
+                              "gh workflow $(echo run) deploy.yml", 'gh "$SUB" merge 12', "$GH pr merge 12"])
+
+    def test_run_time_words_in_terraform_ask_314(self):
+        self.assert_unparsed(["terraform $(echo destroy) -auto-approve", 'terraform "$CMD" -auto-approve',
+                              'tofu "$(echo state)" rm x', 'terraform -chdir=infra/dev "$SUB"'])
+        self.assert_silent(['terraform -chdir=infra/dev plan -var="x=$Y"'])
+
+    def test_run_time_text_values_stay_silent_314(self):
+        self.assert_silent(['gh issue comment 12 --body "$(cat notes.md)"', 'gh issue create --title "$T" --body "$B"',
+                            'gh issue create --title="$T" -b x',
+                            'gh api repos/{owner}/{repo}/issues -f body="$B" -f title=x'])
+
 
 class ProjectBoundaryTests(ProjectFixture):
     """Item 23 [274, second path]: a factory root outside the project folder is prod."""
@@ -864,6 +894,38 @@ class GhApiWriteTests(GateAsksFixture):
     def test_unknown_gh_api_flag_asks_301(self):
         self.assert_gate_asks(["gh api -Z x repos/o/r", "gh api --bogus repos/o/r"], gate.UNPARSED)
 
+    def test_rest_writes_on_a_graphql_named_path_ask_307(self):
+        self.assert_gate_asks(["gh api -X PUT repos/{owner}/{repo}/contents/graphql -f message=x -f content=eA== "
+                               "-f branch=main",
+                               "gh api -X DELETE repos/{owner}/{repo}/contents/graphql -f message=x -f sha=abc",
+                               "gh api -X PATCH repos/{owner}/{repo}/git/refs/tags/graphql -f sha=abc -F force=true",
+                               "gh api -X DELETE repos/{owner}/{repo}/git/refs/tags/graphql",
+                               "gh api -X PUT repos/{owner}/{repo}/contents/docs/graphql -f message=x -f content=eA=="],
+                              gate.EXTERNAL)
+
+    def test_graphql_path_spellings_still_take_the_graphql_branch_307(self):
+        paths = ("graphql", "/graphql", "https://api.github.com/graphql", "GRAPHQL")
+        self.assert_gate_silent([f"gh api {p} -f query='query {{ viewer {{ login }} }}'" for p in paths])
+        self.assert_gate_asks([f"gh api {p} -f query='mutation {{ addStar(input: {{}}) {{ clientMutationId }} }}'"
+                               for p in paths], gate.EXTERNAL)
+
+    def test_a_glob_or_dot_segment_in_a_write_endpoint_asks_317(self):
+        self.assert_gate_asks(["gh api repos/{owner}/{repo}/issues/.?/merges#x -f base=main",
+                               "gh api repos/{owner}/{repo}/issues/.x/comments -f body=x",
+                               "gh api repos/{owner}/{repo}/issues/./12/comments -f body=x"], gate.EXTERNAL)
+        self.assert_gate_silent(["gh api repos/{owner}/{repo}/issues?state=open", "gh api repos/o/r/issues?labels=a,b"])
+
+    def test_the_last_method_flag_wins_310(self):
+        self.assert_gate_asks([f"gh api {flags} {self.MERGE_ENDPOINT}" for flags in
+                               ("-X GET -X PUT", "--method GET --method PUT", "-X GET --method=PUT")], gate.EXTERNAL)
+        self.assert_gate_silent(["gh api -X PUT -X GET repos/{owner}/{repo}/pulls"])
+
+    def test_issue_paths_are_cut_and_matched_whole_312(self):
+        self.assert_gate_silent(["gh api -X POST repos/{owner}/{repo}/issues?state=open -f title=x",
+                                 "gh api -X POST repos/{owner}/{repo}/issues/12/comments#x -f body=x"])
+        self.assert_gate_asks(["gh api -X POST repos/{owner}/{repo}/issuesfoo -f x=y",
+                               "gh api -X POST repos/{owner}/{repo}/merges#/issues -f base=main"], gate.EXTERNAL)
+
 
 class DynamicGraphqlTests(GateAsksFixture):
     """Item 29 [298]: GraphQL query text the shell fills in at run time cannot be read, so it asks."""
@@ -954,9 +1016,30 @@ class OriginFromRootTests(GateAsksFixture):
                                "git config set remote.origin.url x", "git config --unset remote.origin.url"],
                               gate.REMOTE_CONFIG)
         self.assert_gate_asks(["gh repo set-default o/x"], gate.EXTERNAL)
-        self.assert_gate_silent(["git remote -v", "git remote get-url origin", "git config --get remote.origin.url",
-                                 "git config user.name", "git config --list --show-origin",
-                                 "git config get user.email"])
+        self.assert_gate_silent(self.CONFIG_READS)
+
+    CONFIG_READS = ["git remote -v", "git remote get-url origin", "git config --get remote.origin.url",
+                    "git config user.name", "git config --list --show-origin", "git config get user.email"]
+
+    def test_an_unknown_git_config_option_is_a_write_302(self):
+        self.assert_gate_asks(["git config --comment --get remote.origin.url https://github.com/o/x",
+                               "git config --comment=x --get remote.origin.url u", "git config --bogus remote.origin.url",
+                               "git config -lz", "git config --value=x remote.origin.url u",
+                               "git config --url=https://github.com remote.origin.url u",
+                               "git config --fixed-value remote.origin.url u x"], gate.REMOTE_CONFIG)
+
+    def test_git_config_reads_with_known_options_stay_silent_302(self):
+        self.assert_gate_silent([*self.CONFIG_READS, "git config --get --type=bool core.bare",
+                                 "git config --type bool --get core.bare",
+                                 "git config get --all --show-names remote.origin.url",
+                                 "git config --file .gitmodules --get-regexp path"])
+
+    def test_a_project_folder_that_is_not_a_repo_names_the_fix_309(self):
+        env = {"CLAUDE_PROJECT_DIR": str(self.base), "GIT_CEILING_DIRECTORIES": str(self.base.parent)}
+        reason = self.assert_prod(MERGE, env=env)
+        self.assertIn("the session's project folder is not a git repo; start Claude Code in the repo", reason)
+        self.assertIsNone(self.approvals_says(MERGE, env=env))
+        self.assertEqual(self.gate_says(MERGE, env=env), "ask")
 
 
 class GhTransportTests(GateAsksFixture):
