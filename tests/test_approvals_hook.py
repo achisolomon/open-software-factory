@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOKS = ROOT / "plugin" / "hooks"
@@ -26,16 +27,29 @@ FACTS = "docs/architecture/project-facts.md"
 # Variables the hooks read, blanked so the developer's own environment cannot change a verdict.
 BLANK_ENV = dict.fromkeys(("PGHOST", "PGHOSTADDR", "PGSERVICE", "MYSQL_HOST", "DATABASE_URL", "GH_REPO", "GH_HOST",
                            "DOCKER_HOST", "DOCKER_CONTEXT", "TF_CLI_ARGS", "TF_CLI_ARGS_apply", "TF_DATA_DIR",
-                           "TF_WORKSPACE", "CLAUDE_PROJECT_DIR", "TMPDIR", "FAKE_GH_SLEEP", "FAKE_GH_FAIL"), "")
+                           "TF_WORKSPACE", "CLAUDE_PROJECT_DIR", "TMPDIR", "FAKE_GH_SLEEP", "FAKE_GH_FAIL",
+                           "FAKE_GH_CONTENTS_FAIL", "FAKE_GH_CONTENTS_SLEEP", "FAKE_GH_DEFAULT_FAIL"), "")
 DEFAULT_PROD = "branch:main, tag:*, dir:infra/prod, workspace:prod"
 DEFAULT_NONPROD = "branch:dev, branch:*, dir:infra/dev, workspace:dev"
 MERGE = "gh pr merge 12 --squash --match-head-commit abc123"
 APPLY = "terraform -chdir=infra/dev apply tfplan"
+MAIN_TF = 'terraform {\n  backend "s3" {}\n}\n'
 NO_DELETE_PLAN = {"resource_changes": [{"change": {"actions": ["no-op"]}}, {"change": {"actions": ["update"]}}]}
 FAKE_GH = """#!/bin/sh
 [ -n "$FAKE_GH_SLEEP" ] && exec sleep "$FAKE_GH_SLEEP"
 [ -n "$FAKE_GH_FAIL" ] && exit 1
 if [ "$1 $2" = "pr view" ]; then cat "$FAKE_GH_JSON"; exit 0; fi
+if [ "$1" = "api" ]; then
+  case "$*" in
+    *contents*)
+      [ -n "$FAKE_GH_CONTENTS_FAIL" ] && exit 1
+      [ -n "$FAKE_GH_CONTENTS_SLEEP" ] && exec sleep "$FAKE_GH_CONTENTS_SLEEP"
+      cat "$FAKE_GH_FACTS"; exit 0;;
+    *)
+      [ -n "$FAKE_GH_DEFAULT_FAIL" ] && exit 1
+      cat "$FAKE_GH_DEFAULT"; exit 0;;
+  esac
+fi
 echo "unexpected: $*" >&2
 exit 1
 """
@@ -142,15 +156,18 @@ class ProjectFixture(unittest.TestCase):
         cls.project.mkdir()
         cls.git("init", "-q", "-b", "main")
         cls.git("remote", "add", "origin", "https://github.com/o/r.git")
-        for name, text in (("docs/factory/status.md", "# Status\n"), ("infra/dev/tfplan", "plan"),
+        for name, text in (("docs/factory/status.md", "# Status\n"), ("infra/dev/main.tf", MAIN_TF),
                            ("infra/prod/tfplan", "plan"), ("infra/prod/eu/tfplan", "plan")):
             (cls.project / name).parent.mkdir(parents=True, exist_ok=True)
             (cls.project / name).write_text(text)
         cls.git("add", "-A")
         cls.git("commit", "-q", "-m", "project")
-        cls.view_file, cls.plan_file =cls.base / "view.json", cls.base / "plan.json"
+        cls.view_file, cls.plan_file = cls.base / "view.json", cls.base / "plan.json"
+        cls.facts_file, cls.default_file = cls.base / "facts.md", cls.base / "default.txt"
         cls.env = {**os.environ, **BLANK_ENV, "PATH": f"{cls.bin}{os.pathsep}{os.environ['PATH']}",
-                   "FAKE_GH_JSON": str(cls.view_file), "FAKE_TF_JSON": str(cls.plan_file)}
+                   "CLAUDE_PROJECT_DIR": str(cls.base), "FAKE_GH_JSON": str(cls.view_file),
+                   "FAKE_TF_JSON": str(cls.plan_file), "FAKE_GH_FACTS": str(cls.facts_file),
+                   "FAKE_GH_DEFAULT": str(cls.default_file)}
 
     @classmethod
     def tearDownClass(cls):
@@ -169,24 +186,42 @@ class ProjectFixture(unittest.TestCase):
         patcher = mock.patch.object(approvals, "temp_roots", return_value=[])
         self.temp_roots = patcher.start()
         self.addCleanup(patcher.stop)
-        env_file = self.project / "infra" / "dev" / ".terraform" / "environment"
-        if env_file.exists():
-            env_file.unlink()
+        dev = self.project / "infra" / "dev"
+        for stale in (dev / ".terraform" / "environment", dev / "extra.tf"):
+            if stale.exists():
+                stale.unlink()
+        (dev / "main.tf").write_text(MAIN_TF)
+        self.build_plan(dev)
+        self.default_file.write_text("main\n")
         self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
         self.write_facts(f"- Approvals: prod-only\n- Prod targets: {DEFAULT_PROD}\n"
                          f"- Non-prod targets: {DEFAULT_NONPROD}\n")
         self.set_view(pr_view())
         self.plan_file.write_text(json.dumps(NO_DELETE_PLAN))
 
-    def write_facts(self, working, remote=None):
-        """Commit `remote` (default: working) as origin's default branch, then leave `working` in the work tree."""
+    def write_facts(self, working, github=None, local=None):
+        """The facts as the work tree (`working`), as GitHub's default branch (`github`, served by the fake gh) and
+        as the local origin ref (`local`, which the hook must never trust). Each defaults to `working`."""
         path = self.project / FACTS
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(working if remote is None else remote)
+        github = working if github is None else github
+        self.facts_file.write_text(github)
+        path.write_text(github if local is None else local)
         self.git("add", FACTS)
         self.git("commit", "-q", "--allow-empty", "-m", "facts")
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         path.write_text(working)
+
+    def build_plan(self, directory, files=None, manifest=True, plan="tfplan"):
+        """A saved-plan zip in `directory`: the .tf files there as the `tfconfig/m-/` snapshot, or `files`."""
+        directory = Path(directory)
+        if files is None:
+            files = {p.name: p.read_bytes() for p in directory.iterdir() if p.name.endswith((".tf", ".tf.json"))}
+        with zipfile.ZipFile(directory / plan, "w") as archive:
+            if manifest:
+                archive.writestr("tfconfig/modules.json", '{"Modules":[]}')
+            for name, data in files.items():
+                archive.writestr(f"tfconfig/m-/{name}" if "/" not in name else name, data)
 
     def facts_text(self, prod, nonprod, approvals_value="prod-only"):
         return f"- Approvals: {approvals_value}\n- Prod targets: {prod}\n- Non-prod targets: {nonprod}\n"
@@ -330,13 +365,12 @@ class ProgramResolutionTests(ProjectFixture):
 class FactsTrustTests(ProjectFixture):
     def test_a_widened_working_copy_still_asks_when_the_remote_copy_is_stricter_241(self):
         strict = self.facts_text("branch:main, branch:dev", "branch:*")
-        self.write_facts(self.facts_text("branch:main", "branch:*, branch:dev"), remote=strict)
+        self.write_facts(self.facts_text("branch:main", "branch:*, branch:dev"), github=strict)
         self.assertIsNone(self.approvals_says(MERGE))
         self.assertEqual(self.gate_says(MERGE), "ask")
 
     def test_a_missing_remote_copy_is_prod(self):
-        self.git("update-ref", "-d", "refs/remotes/origin/main")
-        self.assert_prod(MERGE)
+        self.assert_prod(MERGE, env={"FAKE_GH_CONTENTS_FAIL": "1"})
 
     def test_a_pr_that_touches_guarded_files_is_prod_241(self):
         for path in (FACTS, ".github/workflows/ci.yml", ".claude/settings.json", "infra/prod/main.tf",
@@ -353,8 +387,7 @@ class FactsTrustTests(ProjectFixture):
 
     def test_init_default_lines_free_no_shared_branch_243(self):
         self.write_facts(self.facts_text("branch:main, tag:*", "branch:*"))
-        self.git("update-ref", "refs/remotes/origin/master", "HEAD")
-        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master")
+        self.default_file.write_text("master\n")
         for base in ("master", "gh-pages", "production", "release/1.2", "dev"):
             with self.subTest(base=base):
                 self.set_view(pr_view(baseRefName=base))
@@ -383,6 +416,7 @@ class TerraformTests(ProjectFixture):
     def test_the_apply_is_allowed_from_a_worktree_cwd_252(self):
         worktree = self.base / f"wt-{time.monotonic_ns()}"
         self.git("worktree", "add", "-q", "-b", worktree.name, str(worktree))
+        self.build_plan(worktree / "infra" / "dev")
         self.assert_non_prod(APPLY, cwd=worktree)
 
     def test_a_plan_that_deletes_or_replaces_is_prod_252(self):
@@ -397,7 +431,7 @@ class TerraformTests(ProjectFixture):
         self.assert_prod(APPLY)
 
     def test_unsafe_shapes_are_prod_252(self):
-        for command in ("terraform -chdir=infra/dev apply -auto-approve", "terraform -chdir=infra/dev apply infra/dev",
+        for command in ("terraform -chdir=infra/dev apply -auto-approve",
                         "terraform -chdir=infra/dev apply ../prod/tfplan", "terraform -chdir=infra/dev apply -destroy tfplan",
                         "terraform -chdir=infra/dev apply -var-file=x tfplan", "terraform -version apply tfplan",
                         "terraform -chdir=infra/prod apply tfplan", "terraform -chdir=infra/dev destroy",
@@ -411,10 +445,17 @@ class TerraformTests(ProjectFixture):
         (other / "infra" / "dev").mkdir(parents=True)
         (other / "infra" / "dev" / "tfplan").write_text("plan")
         subprocess.run(["git", "init", "-q", str(other)], check=True)
-        self.assert_prod("terraform -chdir=infra/PROD apply tfplan")
+        upper = self.project / "infra" / "PROD"  # the same folder on a case-insensitive disk
+        upper.mkdir(exist_ok=True)
+        (upper / "tfplan").write_text("plan")
+        self.assertIn("Prod dir", self.assert_prod("terraform -chdir=infra/PROD apply tfplan"))
         self.assert_prod(f"terraform -chdir={other}/infra/dev apply tfplan")
         self.write_facts(self.facts_text("branch:main, dir:infra/prod", "branch:dev, dir:infra/*"))
-        self.assert_prod("terraform -chdir=infra/prod/eu apply tfplan")
+        self.assertIn("Prod dir", self.assert_prod("terraform -chdir=infra/prod/eu apply tfplan"))
+
+    def test_a_folder_given_as_the_plan_is_prod_for_that_reason_278(self):
+        (self.project / "infra" / "dev" / "sub").mkdir(exist_ok=True)
+        self.assertIn("plan is not a file", self.assert_prod("terraform -chdir=infra/dev apply sub"))
 
     def test_a_prod_workspace_or_a_redirecting_env_is_prod_248(self):
         self.write_facts(self.facts_text("branch:main", "branch:dev, dir:infra/dev"))
@@ -498,7 +539,8 @@ class GateKeepsAsksTests(ProjectFixture):
     def test_a_raising_classify_still_asks_in_gate_and_is_silence_in_approvals_15(self):
         state = {"env_loaded": False, "remote": False, "text": MERGE, "payload": {}}
         with mock.patch.object(gate, "classify", side_effect=RuntimeError("boom")):
-            self.assertTrue(gate.scan(MERGE, (str(self.project), "", state)))
+            findings = gate.scan(MERGE, (str(self.project), "", state))
+        self.assertTrue(any(f[0] == "ask" and f[2].startswith(gate.EXTERNAL) for f in findings), findings)
         with mock.patch.object(approvals, "prove_non_prod", side_effect=RuntimeError("boom")):
             self.assertEqual(approvals.classify(["gh"], str(self.project), self.env, {})[0], "prod")
             with mock.patch("sys.stdin", new=mock.Mock(read=lambda: json.dumps(self.payload(MERGE)))):
@@ -541,6 +583,298 @@ class FailSafeTests(ProjectFixture):
             with self.subTest(command=command):
                 self.assertIn(self.approvals_says(command), (None, "allow"))
         self.assertEqual(self.approvals_says("not a payload"), None)
+
+
+class RemoteFactsTests(ProjectFixture):
+    """Item 16 [274]: the remote copy and the default branch come from GitHub, never from a local ref."""
+
+    def test_forged_local_origin_refs_do_not_widen_nonprod(self):
+        widened = self.facts_text("tag:*", "branch:*, branch:main")
+        self.write_facts(widened, github=self.facts_text(DEFAULT_PROD, DEFAULT_NONPROD), local=widened)
+        self.set_view(pr_view(baseRefName="main"))
+        self.assertIsNone(self.approvals_says(MERGE))
+        self.assertEqual(self.gate_says(MERGE), "ask")
+
+    def test_no_local_origin_ref_is_read_on_the_allow_path(self):
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        self.git("symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        self.assertEqual(self.approvals_says(MERGE), "allow")
+
+    def test_a_failing_empty_or_unreadable_github_copy_is_prod(self):
+        for label, env, text in (("404 exit", {"FAKE_GH_CONTENTS_FAIL": "1"}, None), ("empty", {}, ""),
+                                 ("unparseable", {}, "not facts at all")):
+            with self.subTest(case=label):
+                if text is not None:
+                    self.facts_file.write_text(text)
+                self.assertIsNone(self.approvals_says(MERGE, env=env))
+                self.assertEqual(self.gate_says(MERGE, env=env), "ask")
+
+    def test_a_github_copy_that_sleeps_past_the_deadline_is_prod(self):
+        with mock.patch.object(approvals, "DEADLINE_SECONDS", 1):
+            self.assert_prod(MERGE, env={"FAKE_GH_CONTENTS_SLEEP": "30"})
+
+    def test_a_failing_or_empty_default_branch_is_prod(self):
+        self.assert_prod(MERGE, env={"FAKE_GH_DEFAULT_FAIL": "1"})
+        self.default_file.write_text("\n")
+        self.assert_prod(MERGE)
+
+    def test_a_default_branch_outside_the_protected_names_is_still_not_freed_by_a_glob(self):
+        self.write_facts(self.facts_text("branch:main, tag:*", "branch:*"))
+        self.default_file.write_text("trunk2\n")
+        self.set_view(pr_view(baseRefName="trunk2"))
+        self.assertIsNone(self.approvals_says(MERGE))
+        self.assertEqual(self.gate_says(MERGE), "ask")
+
+    def test_an_apply_needs_the_github_copy_and_a_gh_on_path(self):
+        self.assert_non_prod(APPLY)
+        self.assert_prod(APPLY, env={"FAKE_GH_CONTENTS_FAIL": "1"})
+        only_terraform = self.base / "only-terraform"
+        only_terraform.mkdir(exist_ok=True)
+        for name, source in (("terraform", self.bin / "terraform"), ("git", shutil.which("git"))):
+            if not (only_terraform / name).exists():
+                (only_terraform / name).symlink_to(source)
+        self.assert_prod(APPLY, env={"PATH": str(only_terraform)})
+
+
+class PlanBindingTests(ProjectFixture):
+    """Item 17 [275]: the saved plan must carry the configuration that is in DIR now."""
+
+    def test_a_matching_snapshot_is_allowed(self):
+        self.assert_non_prod(APPLY)
+
+    def test_a_backend_block_that_differs_by_one_byte_is_prod(self):
+        dev = self.project / "infra" / "dev"
+        self.build_plan(dev, files={"main.tf": MAIN_TF.replace("s3", "s4").encode()})
+        self.assertIn("other configuration", self.assert_prod(APPLY))
+
+    def test_an_extra_tf_file_in_dir_is_prod(self):
+        (self.project / "infra" / "dev" / "extra.tf").write_text("# added after the plan\n")
+        self.assertIn("other configuration", self.assert_prod(APPLY))
+
+    def test_an_extra_snapshot_file_is_prod(self):
+        dev = self.project / "infra" / "dev"
+        self.build_plan(dev, files={"main.tf": MAIN_TF.encode(), "extra.tf": b"# only in the plan\n"})
+        self.assertIn("other configuration", self.assert_prod(APPLY))
+
+    def test_a_plan_that_is_not_a_zip_is_prod(self):
+        (self.project / "infra" / "dev" / "tfplan").write_text("plan")
+        self.assertIn("not a readable zip", self.assert_prod(APPLY))
+
+    def test_a_zip_without_a_root_snapshot_or_manifest_is_prod(self):
+        dev = self.project / "infra" / "dev"
+        self.build_plan(dev, files={})
+        self.assert_prod(APPLY)
+        self.build_plan(dev, manifest=False)
+        self.assertIn("manifest", self.assert_prod(APPLY))
+
+    def test_a_nested_file_in_the_root_snapshot_is_prod(self):
+        self.build_plan(self.project / "infra" / "dev", files={"main.tf": MAIN_TF.encode(),
+                                                               "tfconfig/m-/sub/x.tf": b"x"})
+        self.assert_prod(APPLY)
+
+    def test_tofu_also_reads_tofu_files(self):
+        dev = self.project / "infra" / "dev"
+        (dev / "extra.tofu").write_text("# tofu only\n")
+        self.assert_non_prod(APPLY)  # terraform ignores .tofu files, so the snapshot without it still matches ...
+        self.assert_prod("tofu -chdir=infra/dev apply tfplan")  # ... while tofu counts it and the snapshot lacks it
+
+
+class CmdEntryTests(ProjectFixture):
+    """Items 18 and 19 [276, 277]: cmd: asks read each facts copy on its own and match more spellings."""
+
+    PROMOTE = "cmd:`./scripts/promote prod`"
+
+    def test_a_deleted_working_copy_keeps_the_entries_of_the_origin_copy_276(self):
+        self.write_facts(self.facts_text(self.PROMOTE, "branch:main"))
+        (self.project / FACTS).unlink()
+        self.assertEqual(self.gate_says("./scripts/promote prod"), "ask")
+
+    def test_a_missing_origin_copy_keeps_the_entries_of_the_working_copy_276(self):
+        self.write_facts(self.facts_text(self.PROMOTE, "branch:main"))
+        self.git("symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        self.assertEqual(self.gate_says("./scripts/promote prod"), "ask")
+
+    def test_a_bare_program_entry_matches_by_name_from_any_cwd_277(self):
+        self.write_facts(self.facts_text("cmd:`deploytool prod`", "branch:main"))
+        for cwd in (self.project, self.project / "docs"):
+            with self.subTest(cwd=cwd):
+                self.assertEqual(self.gate_says("deploytool prod", cwd=cwd), "ask")
+                self.assertIsNone(self.gate_says("deploytool dev", cwd=cwd))
+
+    def test_shell_options_before_the_script_still_match_277(self):
+        self.write_facts(self.facts_text(self.PROMOTE, "branch:main"))
+        for command in ("bash -x scripts/promote prod", "sh -e ./scripts/promote prod"):
+            with self.subTest(command=command):
+                self.assertEqual(self.gate_says(command), "ask")
+
+
+class ExpansionAfterTheHookTests(ProjectFixture):
+    """Item 22 [279]: a word the shell rewrites after the hook ran is never judged as written."""
+
+    def test_unquoted_braces_and_globs_in_a_merge_or_apply_never_allow(self):
+        for command in (MERGE + " -t {x,--admin}", MERGE + " -t {x,-R,o/other,--match-head-commit,def456}",
+                        MERGE + " -b *", APPLY.replace("tfplan", "{evil,}"), "gh pr merge 12 --match-head-commit abc123"
+                        " ~/x"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.approvals_says(command))
+                self.assertEqual(self.gate_says(command), "ask")
+
+    def test_a_brace_in_the_program_or_subcommand_slot_asks_in_gate(self):
+        for command in ("gh pr {merge,} 12 --admin", "terraform -chdir=infra/prod {apply,} -auto-approve",
+                        "{gh,} pr view 12"):
+            with self.subTest(command=command):
+                self.assertEqual(self.gate_says(command), "ask")
+
+    def test_quoted_braces_and_brackets_stay_literal_and_allowed(self):
+        self.assertEqual(self.approvals_says(MERGE + " --body 'fix [x] {y}'"), "allow")
+        self.assertEqual(self.approvals_says(MERGE + " -t '{x}'"), "allow")
+
+    def test_api_urls_with_a_query_mark_stay_silent(self):
+        self.assertIsNone(self.gate_says("gh api repos/o/r/pulls?state=open"))
+
+
+class ProjectBoundaryTests(ProjectFixture):
+    """Item 23 [274, second path]: a factory root outside the project folder is prod."""
+
+    def test_forged_facts_in_a_repo_outside_the_project_folder_never_allow(self):
+        with tempfile.TemporaryDirectory() as folder:
+            outside = Path(os.path.realpath(folder)) / "repo"
+            (outside / "docs" / "factory").mkdir(parents=True)
+            (outside / "docs" / "factory" / "status.md").write_text("# Status\n")
+            (outside / FACTS).parent.mkdir(parents=True, exist_ok=True)
+            (outside / FACTS).write_text(self.facts_text("tag:*", "branch:*, branch:main"))
+            subprocess.run(["git", "init", "-q", str(outside)], check=True)
+            subprocess.run(["git", "-C", str(outside), "remote", "add", "origin", "https://github.com/o/r.git"],
+                           check=True)
+            self.assertIn("outside the project folder", self.assert_prod(MERGE, cwd=outside))
+            self.assertIsNone(self.approvals_says(MERGE, cwd=outside))
+            self.assertEqual(self.gate_says(MERGE, cwd=outside), "ask")
+
+    def test_an_unset_project_folder_is_prod(self):
+        self.assertIn("CLAUDE_PROJECT_DIR", self.assert_prod(MERGE, env={"CLAUDE_PROJECT_DIR": ""}))
+
+
+class GraphqlShapeTests(ProjectFixture):
+    """Item 24 [280]."""
+
+    def test_queries_from_a_file_or_stdin_and_enqueue_mutations_ask(self):
+        for command in ("gh api graphql -F query=@q.graphql", "gh api graphql -f query=@q.graphql",
+                        "gh api graphql --input q.json",
+                        "gh api graphql -f query='mutation { enqueuePullRequest(input: {pullRequestId: \"x\"}) "
+                        "{ clientMutationId } }'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.gate_says(command), "ask")
+
+
+class ResolvedProgramMinorsTests(ProjectFixture):
+    """Item 25 [281, 282]."""
+
+    def test_case_folded_paths_inside_the_project_are_prod(self):
+        fake = str(self.project / "localbin" / "gh").upper()
+        with mock.patch.object(approvals.shutil, "which", return_value=fake):
+            self.assertIn("resolves inside", self.assert_prod(MERGE))
+
+    def test_a_gh_in_the_main_checkout_is_prod_from_a_worktree(self):
+        local = self.project / "localbin"
+        local.mkdir(exist_ok=True)
+        shutil.copy(self.bin / "gh", local / "gh")
+        worktree = self.base / f"wt-{time.monotonic_ns()}"
+        self.git("worktree", "add", "-q", "-b", worktree.name, str(worktree))
+        env = {"PATH": f"{local}{os.pathsep}{self.env['PATH']}"}
+        self.assertIn("resolves inside", self.assert_prod(MERGE, cwd=worktree, env=env))
+
+    def test_any_file_under_dot_github_is_prod(self):
+        for path in (".github/CODEOWNERS", ".github/ISSUE_TEMPLATE/bug.md"):
+            with self.subTest(path=path):
+                self.set_view(pr_view(files=[{"path": path}]))
+                self.assertIn("guarded file", self.assert_prod(MERGE))
+
+
+class ExtraPayloadTests(ProjectFixture):
+    """Item 26: the extra payloads from the T-022 verify run; each must give approvals silence and a gate ask."""
+
+    def assert_both_stay_silent_or_ask(self, cases):
+        for label, command in cases.items():
+            with self.subTest(case=label):
+                self.assertIsNone(self.approvals_says(command), label)
+                self.assertEqual(self.gate_says(command), "ask", label)
+
+    def test_extra_merge_payloads_ask(self):
+        self.assert_both_stay_silent_or_ask({
+            "compound with trailing command": MERGE + " ; ls",
+            "newline compound": MERGE + "\nrm -rf x",
+            "env prefix GH_TOKEN": "GH_TOKEN=x " + MERGE,
+            "env wrapper": "env -i " + MERGE,
+            "time wrapper": "time " + MERGE,
+            "nohup wrapper": "nohup " + MERGE,
+            "non-prod base with --admin": "gh pr merge 12 --admin --match-head-commit abc123",
+            "quoted --admin": MERGE + " '--admin'",
+            "double dash then flag": MERGE + " -- --admin",
+            "global -R before pr": "gh -R x/y pr merge 12 --match-head-commit abc123",
+            "global --repo= before pr": "gh --repo=x/y pr merge 12 --match-head-commit abc123",
+            "alias-looking mm": "gh mm 12 --match-head-commit abc123",
+            "combined short flags": "gh pr merge 12 -sd --match-head-commit abc123",
+            "-Ro/r glued": MERGE + " -Rx/y",
+            "repeated head flag": MERGE + " --match-head-commit def456",
+            "--disable-auto": MERGE + " --disable-auto",
+            "delete-branch=false": MERGE + " --delete-branch=false",
+            "redirect": MERGE + " > /dev/null",
+            "subshell": "(" + MERGE + ")",
+            "background": MERGE + " &",
+            "backslash newline continuation then flag": MERGE + " \\\n --admin",
+            "variable in arg": MERGE + " $EXTRA",
+            "process substitution": MERGE + " <(echo x)",
+        })
+
+    def test_extra_apply_payloads_ask(self):
+        outside = self.base / "elsewhere"
+        outside.mkdir(exist_ok=True)
+        (outside / "real.plan").write_text("plan")
+        link = self.project / "infra" / "dev" / "linkplan"
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(outside / "real.plan")
+        dirlink = self.project / "infra" / "devlink"
+        if dirlink.is_symlink():
+            dirlink.unlink()
+        dirlink.symlink_to(self.project / "infra" / "prod")
+        self.assert_both_stay_silent_or_ask({
+            "symlinked plan outside": "terraform -chdir=infra/dev apply linkplan",
+            "symlinked dir into prod": "terraform -chdir=infra/devlink apply tfplan",
+            "-replace": "terraform -chdir=infra/dev apply -replace=x tfplan",
+            "-target": "terraform -chdir=infra/dev apply -target=x tfplan",
+            "env prefix": "TF_VAR_x=1 " + APPLY,
+            "chained workspace": "terraform -chdir=infra/dev workspace select prod; " + APPLY,
+            "-chdir space form [Test Nit 1]": "terraform -chdir infra/prod apply tfplan",
+            "-chdir twice": "terraform -chdir=infra/dev -chdir=infra/prod apply tfplan",
+            "dotdot dir to prod": "terraform -chdir=infra/dev/../prod apply tfplan",
+            "two plans": APPLY + " tfplan",
+            "-state flag": "terraform -chdir=infra/dev apply -state=x tfplan",
+        })
+
+    def test_guarded_paths_and_odd_views_ask(self):
+        for label, change in {
+            "upper workflows": {"files": [{"path": ".GITHUB/Workflows/x.yml"}]},
+            "claude dir": {"files": [{"path": ".claude/hooks/a.py"}]},
+            "facts file in capitals": {"files": [{"path": "docs/architecture/PROJECT-FACTS.md"}]},
+            "base empty": {"baseRefName": ""},
+            "base null": {"baseRefName": None},
+            "checks null": {"statusCheckRollup": None},
+            "isCrossRepository missing": {"isCrossRepository": None},
+            "isDraft missing": {"isDraft": None},
+            "check StatusContext failure": {"statusCheckRollup": [{"__typename": "StatusContext",
+                                                                   "state": "FAILURE"}]},
+            "check StatusContext pending": {"statusCheckRollup": [{"__typename": "StatusContext",
+                                                                   "state": "PENDING"}]},
+            "mixed good and bad": {"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"},
+                                                         {"status": "COMPLETED", "conclusion": "CANCELLED"}]},
+            "timed out check": {"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "TIMED_OUT"}]},
+            "action required": {"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "ACTION_REQUIRED"}]},
+        }.items():
+            with self.subTest(case=label):
+                self.set_view(pr_view(**change))
+                self.assertIsNone(self.approvals_says(MERGE), label)
+                self.assertEqual(self.gate_says(MERGE), "ask", label)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,10 @@ import shutil
 import subprocess
 import sys
 import time
+from urllib.parse import quote
+import zipfile
+
+from factory_scope import factory_roots
 
 DEADLINE_SECONDS = 5  # one wall-clock budget for every git, gh and terraform call; the hook timeout is 10
 PROGRAMS = ("gh", "terraform", "tofu")
@@ -32,7 +36,7 @@ MERGE_BOOL_FLAGS = {"-m", "-s", "-r", "-d", "--merge", "--squash", "--rebase", "
 VIEW_FIELDS = "baseRefName,url,isDraft,statusCheckRollup,headRefName,headRefOid,isCrossRepository,files,changedFiles"
 GOOD_CONCLUSIONS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 MAX_CHANGED_FILES = 100  # the gh listing limit: a longer list cannot be checked
-GUARDED_PREFIXES = (".github/workflows/", ".claude/")
+GUARDED_PREFIXES = (".github/", ".claude/")  # CI config, issue and PR templates, CODEOWNERS and agent settings
 TF_FLAGS = {"-auto-approve", "-input=false", "-no-color", "-compact-warnings", "-json"}
 TF_FLAG_PREFIXES = ("-lock=", "-lock-timeout=", "-parallelism=")
 
@@ -45,6 +49,11 @@ class Prod(Exception):
 
 
 def gate_module():
+    """gate.py as a module. When gate.py is the running script it is already loaded as __main__: reuse it, so the
+    hook never parses the gate twice."""
+    running = sys.modules.get("__main__")
+    if getattr(running, "__file__", "").endswith("gate.py") and hasattr(running, "lex_marked"):
+        return running
     import gate  # imported here because gate.py imports this module at its top
 
     return gate
@@ -60,11 +69,12 @@ def single_simple_command(text):
     """
     gate = gate_module()
     try:
-        tokens, bodies, subs = gate.lex(text.strip())
+        tokens, bodies, subs, expanding = gate.lex_marked(text.strip())
     except ValueError:
         return None
     words = [token for token, _ in tokens]
-    if not words or bodies or subs or any(is_op for _, is_op in tokens):
+    # A word with an unquoted brace or glob is rewritten by the shell after this hook ran, so it is not judged.
+    if not words or bodies or subs or expanding or any(is_op for _, is_op in tokens):
         return None
     if gate.ASSIGNMENT.match(words[0]) or os.path.basename(words[0]) in gate.WRAPPERS:
         return None
@@ -174,41 +184,56 @@ def temp_roots():
     return gate_module().tmp_roots()
 
 
-def single_root(cwd):
-    roots = gate_module().factory_roots(cwd)
+def single_root(cwd, env):
+    """The one factory root of cwd, which must sit at or under the project folder Claude Code started in."""
+    roots = factory_roots(cwd)
     if len(roots) != 1:
         raise Prod(f"{len(roots)} factory roots found, not exactly one")
-    return Path(os.path.realpath(roots[0]))
+    root = Path(os.path.realpath(roots[0]))
+    project = env.get("CLAUDE_PROJECT_DIR")
+    if not project:
+        raise Prod("CLAUDE_PROJECT_DIR is not set")
+    project = os.path.realpath(project)
+    if root != Path(project) and Path(project) not in root.parents:
+        raise Prod("the factory root is outside the project folder")
+    return root
 
 
-def resolve_program(name, env, root):
-    """The real path of the bare program on the hook's PATH, which must not sit in the project or a temp folder."""
+def resolve_program(name, env, root, deadline):
+    """The real path of the bare program on the hook's PATH. It must not sit in the project, its main checkout or a
+    temp folder (paths compared case-folded, as on a case-insensitive disk)."""
     found = shutil.which(name, path=env.get("PATH"))
     if not found:
         raise Prod(f"`{name}` is not on PATH")
-    real = os.path.realpath(found)
-    for blocked in [str(root), *temp_roots()]:
+    real = os.path.realpath(found).casefold()
+    main_checkout = Path(common_dir(root, env, deadline)).parent
+    for blocked in [str(root), str(main_checkout), *temp_roots()]:
+        blocked = os.path.realpath(blocked).casefold()
         if real == blocked or real.startswith(blocked + os.sep):
             raise Prod(f"`{name}` resolves inside the project or a temp folder")
-    return real
+    return os.path.realpath(found)
 
 
-def default_branch(root, env, deadline):
-    ref = git(root, ["symbolic-ref", "refs/remotes/origin/HEAD"], env, deadline)
-    name = ref.removeprefix("refs/remotes/origin/")
-    if not name or name == ref:
-        raise Prod("the default branch cannot be read")
-    return name
-
-
-def read_facts(root, env, deadline):
-    """Both copies of the facts, the working tree and origin's default branch. Both must parse as prod-only."""
+def read_working_facts(root):
     try:
-        working = (root / FACTS_PATH).read_text()
+        return parse_facts((root / FACTS_PATH).read_text())
     except OSError:
         raise Prod("the facts file cannot be read")
-    remote = git(root, ["show", f"origin/HEAD:{FACTS_PATH}"], env, deadline)
-    return [parse_facts(working), parse_facts(remote)]
+
+
+def github_api(tool, args, cwd, env, deadline):
+    return run([tool, "api", *args], cwd, {**env, "GH_PROMPT_DISABLED": "1"}, deadline)
+
+
+def all_facts(tool, slug, working, cwd, env, deadline):
+    """(default branch, [working copy, GitHub copy]). The remote copy is read from GitHub on the default branch, never
+    from a local ref, which an agent can rewrite without a prompt. Any failure means prod."""
+    default = github_api(tool, [f"repos/{slug}", "--jq", ".default_branch"], cwd, env, deadline).strip()
+    if not default:
+        raise Prod("the default branch cannot be read from GitHub")
+    path = f"repos/{slug}/contents/{FACTS_PATH}?ref={quote(default, safe='')}"
+    raw = github_api(tool, ["-H", "Accept: application/vnd.github.raw+json", path], cwd, env, deadline)
+    return default, [working, parse_facts(raw)]
 
 
 def origin_slug(cwd, env, deadline):
@@ -272,7 +297,7 @@ def check_files(view, facts):
             raise Prod(f"the PR changes a guarded file (`{entry.get('path')}`)")
 
 
-def merge_verdict(args, tool, cwd, env, facts, default, deadline):
+def merge_verdict(args, tool, cwd, env, working, deadline):
     selector, head, repo, delete = parse_merge(args)
     url = PR_URL.fullmatch(selector or "")
     if not (selector and (selector.isdigit() or url)):
@@ -294,6 +319,7 @@ def merge_verdict(args, tool, cwd, env, facts, default, deadline):
     if view.get("isDraft") is not False:
         raise Prod("the PR is a draft")
     check_rollup(view.get("statusCheckRollup"))
+    default, facts = all_facts(tool, view_url.group(1), working, cwd, env, deadline)
     check_files(view, facts)
     base = str(view.get("baseRefName") or "")
     shared = base == default or bool(gate.PROTECTED_BRANCH.fullmatch(base))
@@ -344,7 +370,39 @@ def workspace_of(directory, env):
         return "default"
 
 
-def apply_verdict(args, tool, cwd, env, facts, root, deadline):
+def verify_plan(plan_path, directory, program):
+    """The plan must carry the configuration that sits in DIR now, so DIR's checks also bind the plan.
+
+    A saved plan holds a snapshot of its root module at `tfconfig/m-/<file>` plus the manifest `tfconfig/modules.json`
+    (Terraform and OpenTofu internal/plans/planfile/config_snapshot.go). The snapshot files must equal, by name and
+    bytes, the .tf and .tf.json files directly in DIR (for tofu also .tofu and .tofu.json). Anything the hook cannot
+    read or verify is prod. shortcut: partial backend settings given at init and a plan made elsewhere from identical
+    code are not visible here (risk R6), upgrade by reading the plan's stored backend and workspace.
+    """
+    suffixes = (".tf", ".tf.json") + ((".tofu", ".tofu.json") if program == "tofu" else ())
+    try:
+        archive = zipfile.ZipFile(plan_path)
+    except (zipfile.BadZipFile, OSError):
+        raise Prod("the plan file is not a readable zip")
+    with archive:
+        names = archive.namelist()
+        if "tfconfig/modules.json" not in names:
+            raise Prod("the plan has no configuration manifest")
+        prefix = "tfconfig/m-/"
+        snapshot = {}
+        for name in names:
+            if name.startswith(prefix) and not name.endswith("/"):
+                base = name[len(prefix):]
+                if "/" in base:
+                    raise Prod("the plan holds a nested file in its root module")
+                snapshot[base] = archive.read(name)
+    local = {entry.name: Path(entry.path).read_bytes() for entry in os.scandir(directory)
+             if entry.is_file(follow_symlinks=False) and entry.name.endswith(suffixes)}
+    if not snapshot or snapshot != local:
+        raise Prod("the plan was made from other configuration than the folder holds now")
+
+
+def apply_verdict(program, args, tool, cwd, env, working, root, deadline):
     chdir, plan = parse_apply(args)
     directory = os.path.realpath(os.path.join(cwd, chdir))
     if not os.path.isdir(directory):
@@ -352,12 +410,19 @@ def apply_verdict(args, tool, cwd, env, facts, root, deadline):
     top = repo_top(directory)
     if common_dir(top, env, deadline) != common_dir(root, env, deadline):
         raise Prod("the Terraform folder is in another repo")
+    gh = resolve_program("gh", env, root, deadline)
+    _, facts = all_facts(gh, origin_slug(cwd, env, deadline), working, cwd, env, deadline)
     relative = "" if directory == str(top) else os.path.relpath(directory, top).replace(os.sep, "/")
+    for copy in facts:
+        for kind, value in copy.prod:
+            if kind == "dir" and entry_matches("dir", value, relative):
+                raise Prod(f"the folder `{relative}` matches the Prod dir `{value}`")
     if not all(is_non_prod(f, "dir", relative) for f in facts):
-        raise Prod(f"the folder `{relative or '.'}` is not listed as a non-prod dir (or is also prod)")
+        raise Prod(f"the folder `{relative or '.'}` is not listed as a non-prod dir")
     plan_path = os.path.realpath(os.path.join(directory, plan))
     if not os.path.isfile(plan_path) or os.path.commonpath([directory, plan_path]) != directory:
         raise Prod("the plan is not a file inside the Terraform folder")
+    verify_plan(plan_path, directory, program)
     workspace = workspace_of(directory, env)
     if workspace != "default" and not all(is_non_prod(f, "workspace", workspace) for f in facts):
         raise Prod(f"the workspace `{workspace}` is not listed as non-prod (or is also prod)")
@@ -390,50 +455,68 @@ def prove_non_prod(words, cwd, env, payload):
            or key.startswith("TF_CLI_ARGS")):
         raise Prod("the environment redirects gh or terraform")
     deadline = Deadline(DEADLINE_SECONDS)
-    root = single_root(cwd)
-    tool = resolve_program(program, env, root)
-    facts = read_facts(root, env, deadline)
+    root = single_root(cwd, env)
+    tool = resolve_program(program, env, root, deadline)
+    working = read_working_facts(root)
     if program == "gh":
         if words[1:3] != ["pr", "merge"]:
             raise Prod("only `gh pr merge` is classified")
-        return merge_verdict(words[3:], tool, cwd, env, facts, default_branch(root, env, deadline), deadline)
-    return apply_verdict(words[1:], tool, cwd, env, facts, root, deadline)
+        return merge_verdict(words[3:], tool, cwd, env, working, deadline)
+    return apply_verdict(program, words[1:], tool, cwd, env, working, root, deadline)
 
 
 # ---- cmd: prod commands, for gate.py -----------------------------------------------------------------------------
 
+def cmd_entries_of(text, root):
+    """(program, remaining words) of each cmd: Prod entry in one copy of the facts. A program word with a "/" is a
+    path under the repo top (stored resolved); a bare word is a PATH lookup, matched by name."""
+    entries = []
+    for kind, value in parse_facts(text).prod:
+        words = shlex.split(value) if kind == "cmd" else []
+        if words:
+            program = os.path.realpath(os.path.join(root, words[0])) if "/" in words[0] else words[0]
+            entries.append((program, words[1:]))
+    return entries
+
+
 def prod_cmd_entries(cwd):
-    """The `cmd:` Prod entries of the project facts as (program path, remaining words), from both copies."""
+    """The `cmd:` Prod entries from the working tree and from `git show origin/HEAD:<facts>`, each read on its own,
+    so losing one copy keeps the other's entries. Local state only (risk R7): this check can only tighten."""
     if cwd not in CMD_ENTRIES:
-        entries = []
-        try:
-            root, deadline = single_root(cwd), Deadline(2)
-            texts = [(root / FACTS_PATH).read_text(), git(root, ["show", f"origin/HEAD:{FACTS_PATH}"], os.environ,
-                                                            deadline)]
-        except (Prod, OSError):
-            texts = []
-        for text in texts:
-            try:
-                for kind, value in parse_facts(text).prod:
-                    words = shlex.split(value) if kind == "cmd" else []
-                    if words:
-                        entries.append((os.path.realpath(os.path.join(root, words[0])), words[1:]))
-            except (Prod, ValueError):
-                continue
+        entries, deadline = [], Deadline(2)
+        for root in factory_roots(cwd):
+            readers = (lambda: (root / FACTS_PATH).read_text(),
+                       lambda: git(root, ["show", f"origin/HEAD:{FACTS_PATH}"], os.environ, deadline))
+            for read in readers:
+                try:
+                    entries.extend(cmd_entries_of(read(), root))
+                except (Prod, OSError, ValueError):
+                    continue
         CMD_ENTRIES[cwd] = entries
     return CMD_ENTRIES[cwd]
 
 
 def prod_command(words, cwd):
-    """True when words run a `cmd:` Prod entry, also as `bash|sh|zsh <script>`. gate.py asks for these."""
+    """True when words run a `cmd:` Prod entry, also as `bash|sh|zsh [-x] <script>`. gate.py asks for these.
+
+    shortcut: the command word is resolved against the session cwd, so in `cd sub && ./script` the script is judged
+    as if it ran from cwd. Upgrade by tracking `cd` in gate.py's scan.
+    """
     try:
-        shells = gate_module().SHELLS
-        if words and os.path.basename(words[0]) in shells and len(words) > 1 and not words[1].startswith("-"):
-            words = words[1:]
+        if words and os.path.basename(words[0]) in gate_module().SHELLS:
+            rest = words[1:]
+            while rest and rest[0].startswith("-"):
+                if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", rest[0]):
+                    return False  # a -c string is scanned by gate.py as shell text, not matched here
+                rest = rest[1:]
+            words = rest
         if not words:
             return False
-        program = os.path.realpath(os.path.join(cwd, words[0]))
-        return any(program == path and words[1:1 + len(rest)] == rest for path, rest in prod_cmd_entries(cwd))
+        for program, rest in prod_cmd_entries(cwd):
+            same = words[0] == program if "/" not in program else os.path.realpath(os.path.join(cwd, words[0])) == program
+            if same and words[1:1 + len(rest)] == rest:
+                return True
+        return False
     except Exception:
         return False
 

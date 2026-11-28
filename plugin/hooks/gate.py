@@ -52,8 +52,9 @@ PY_WRITE = re.compile(  # open(path, "w"), Path.open("w"), write_text(, write_by
     r"write_text\(|write_bytes\(|\bopen\((?:[^()]|\([^()]*\))*?,\s*" + PY_MODE + r"|\.open\(\s*" + PY_MODE, re.S
 )
 GRAPHQL_DESTRUCTIVE = re.compile(  # the last two can retarget a PR or queue an auto-merge into another base
-    r"mutation[\s\S]*(\b(delete|remove|merge|close|archive|transfer)|updatePullRequest\b|enablePullRequestAutoMerge)",
+    r"mutation[\s\S]*(\b(delete|remove|merge|close|archive|transfer)|updatePullRequest\b|enablePullRequestAutoMerge|enqueuePullRequest)",
     re.I)
+GRAPHQL_UNREADABLE = re.compile(r"query=@|^--input")  # the query text comes from a file or stdin: unreadable here
 FALLBACK = re.compile(
     r"\bgit\b[^\n;&|]*\b(push|reset|clean|branch|checkout|restore|stash)\b"
     r"|\bgh\s+(pr|release|repo|secret|variable|workflow|issue|api)\b"
@@ -195,20 +196,28 @@ def lex(text):
 
     Raises ValueError on an unclosed quote, substitution or heredoc, or when the lexing budget runs out.
     """
+    return lex_marked(text)[:3]
+
+
+def lex_marked(text):
+    """lex plus a fourth value: the indexes of tokens the shell expands after the hook has judged them, because
+    they hold an unquoted brace, glob character or a leading ~ or = (one word can become several at run time)."""
     LEX_BUDGET[0] -= 1
     if LEX_BUDGET[0] < 0:  # bounds the substitution retries below on hostile input
         raise ValueError("lexing budget exhausted")
-    tokens, bodies, subs, pending = [], [], [], []
-    word, started, quoted = [], False, False
+    tokens, bodies, subs, pending, marks = [], [], [], [], set()
+    word, started, quoted, expands = [], False, False, False
     i, n = 0, len(text)
 
     def flush():
-        nonlocal word, started, quoted
+        nonlocal word, started, quoted, expands
         if started:
             tokens.append(("".join(word), False))
+            if expands:
+                marks.add(len(tokens) - 1)
             if len(tokens) > 1 and tokens[-2][1] and tokens[-2][0] in ("<<", "<<-"):
                 pending.append(("".join(word), tokens[-2][0] == "<<-", quoted))
-        word, started, quoted = [], False, False
+        word, started, quoted, expands = [], False, False, False
 
     def substitution(j):
         if text[j] == "`":
@@ -332,13 +341,14 @@ def lex(text):
             tokens.extend((op, True) for op in OP_RE.findall(run))
             i = j
         else:
+            expands = expands or c in "{}*?[" or (c in "~=" and not started)
             word.append(c)
             started = True
             i += 1
     flush()
     if pending:
         raise ValueError("heredoc without a body")
-    return tokens, bodies, subs
+    return tokens, bodies, subs, marks
 
 
 def pipelines(tokens):
@@ -645,7 +655,8 @@ def gh_rule(args, env, cwd, state=None):
             return EXTERNAL
         if method == "POST":
             if endpoint == "graphql":
-                return EXTERNAL if GRAPHQL_DESTRUCTIVE.search(" ".join(rest)) else None
+                unreadable = any(GRAPHQL_UNREADABLE.search(a) for a in rest)
+                return EXTERNAL if unreadable or GRAPHQL_DESTRUCTIVE.search(" ".join(rest)) else None
             return None if "/issues" in "/" + endpoint.lstrip("/") else EXTERNAL
         return None
     if pos and pos[0] not in GH_BUILTIN:
@@ -871,9 +882,10 @@ def rule(name, args, cwd, assigns=(), state=None):
     if name in ("docker", "docker-compose"):
         return docker_rule(name, args)
     if name in ("terraform", "tofu"):
-        if pos[:1] == ["apply"]:
+        tf_pos = positionals(args[2:] if args[:1] == ["-chdir"] else args)  # "-chdir DIR" takes its value as a word
+        if tf_pos[:1] == ["apply"]:
             return ask_unless_non_prod(name, args, cwd, state)
-        hit = pos[:1] in (["destroy"], ["import"]) or pos[:2] == ["state", "rm"]
+        hit = tf_pos[:1] in (["destroy"], ["import"]) or tf_pos[:2] == ["state", "rm"]
     elif name == "pulumi":
         hit = positionals(args, {"-C", "--cwd", "-s", "--stack"})[:1] in (["up"], ["update"], ["destroy"])
     elif name == "kubectl":
@@ -1010,6 +1022,10 @@ def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False):
     what = " ".join(words)
     if prod_command(words, cwd):
         findings.append(("ask", what, PROD_COMMAND))
+    marked = state.get("marked") or set()
+    if words[0] in marked or (name in ("gh", "terraform", "tofu") and args[:1] != ["api"]
+                              and marked.intersection(words[:5])):  # a brace or glob picks the program or rule
+        findings.append(("ask", what[:120], UNPARSED))
     if subagent in GH_ONLY and name != "gh":
         findings.append(("deny", what, GH_ONLY_WHY))
     first = (positionals(args)[:1] or [""])[0]
@@ -1060,9 +1076,10 @@ def scan(text, ctx, depth=0):
     if depth > MAX_DEPTH:
         return [("ask", text.strip()[:120], UNPARSED)]
     try:
-        tokens, bodies, subs = lex(text)
+        tokens, bodies, subs, marks = lex_marked(text)
     except ValueError:
         return fallback(text)
+    ctx[2].setdefault("marked", set()).update(tokens[i][0] for i in marks)
     findings = []
     for inner in subs:
         findings.extend(scan(inner, ctx, depth + 1))
