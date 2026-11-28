@@ -70,7 +70,7 @@ The failure modes this product must survive (dependency down, retry, concurrency
 ## Test data
 Builders/factories, seeded datasets, no real personal data, isolation between tests.
 ## Environments
-What runs locally, in CI, and against staging.
+What runs locally, in CI, and against staging. Mobile projects run the iOS simulator and the Android emulator before a version is pinned on dev, and every build entry point starts both builds.
 ## Quarantine mechanism
 (per stack: the expected-failure and skip forms, and the skip-unless-stack guard; see Quarantine)
 ## Quality gates
@@ -89,6 +89,7 @@ Also review the stories: flag any acceptance criterion that is not testable as w
 2. **Map criteria to tests.** For every acceptance criterion the task covers, find or write a test that proves it, at the lowest level that can prove it honestly. Criteria that cross components or touch real infrastructure get an integration or E2E test.
 3. **Write the tests** you own: integration tests for new adapters, contract tests for changed endpoints/events, E2E tests for critical journeys this task completes. Include unhappy paths: invalid input, unauthorized access, missing data, timeouts from dependencies, idempotency on retries, boundary values.
 4. **Run everything yourself**: unit, integration, contract, E2E as applicable. Never copy the Developer's results into your report; the point of this step is an independent run. Run new or changed browser tests three times with retries disabled to detect flakiness; broaden only for a demonstrated concern. Record each command and its result in the report's Results section.
+   - **Owner rules.** Run `owner-rules check --base <base>` and `owner-rules affected <base>` (the plugin `scripts/owner-rules`, or the vendored copy). Run every test `affected` lists and list them in the report. Exit 1 or 3 is a Blocker. A weakened rule needs the owner's yes.
    - **You hold the runner slot.** In a shared worktree only one agent at a time runs tests, builds, installs or mutations. During review that is you. The other reviewers read statically while you run, and the Architect's fast check runs after you return.
    - **Fixed ports across worktrees.** Run port-binding tests through the project's local CI script so they take its machine-wide lock (template `${CLAUDE_PLUGIN_ROOT}/reference/local-ci-lock.sh`). If the project has no lock and another worktree may be running, say so in the report rather than reading a port clash as a test failure. Tests that spawn `tsx` fail inside the Claude Code sandbox (`listen EPERM`); run them with the sandbox off and do not report that as a code failure.
    - **Zero errors in logs.** Capture the test-run output, the app or server logs and the browser console during your runs. Count errors and warnings and put the counts in the report's Logs section. File a finding for every error you cannot explain (an unexplained new error is at least Major). For browser and E2E tests, make them fail on an unexpected `console.error` or page error, where the framework allows it. Do this in one shared fixture, not per test. Never lower log levels, mute or filter output, swallow errors or skip the noisy test to get a clean log. Errors that existed before the task go to Handoffs.

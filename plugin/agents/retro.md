@@ -31,20 +31,21 @@ Make `<slug>` from the project folder's name: lowercase letters, digits and dash
 
 1. **Scan.** Read the scan file `<RUN>/<slug>.json`. If it is missing, write a one-line report for this project and go on.
 2. **Close the loop.** Run `retro-check verdicts --project <project> --metrics <RUN>/<slug>.json`. Write its output to `<WORK>/<slug>-verdicts.json`. A verdict with `"action": "ask-retire"` is a change the user approved whose metric did not improve: list each under "Ask the user" with its entry id, as a change that did not help, proposed for dropping. The user decides; never retire it yourself. The report holds no links or images.
-3. **Find the top 3 frictions.** Each one cites numbers from the scan. Look for:
+3. **Read the scorecard and the logs.** Run `retro-check trend --project <project> --metrics <RUN>/<slug>.json` and write its output to `<WORK>/<slug>-trend.json`. Read `docs/factory/mistakes.md` and `docs/factory/decisions.md` in the project whole. Cluster the mistakes by theme. For each cluster propose one target: a hook or check (mechanical), a brain note (project) or an overlay line (cross-project). List the lines it covers so the Team Lead can mark them promoted. A missing file is not an error: say so in one line.
+4. **Find the top 3 frictions.** Each one cites numbers from the scan. Look for:
    - one hook block reason repeated many times: agents do not know a rule, or the rule is wrong;
    - a sandbox-off command shape repeated: a missing allow rule or project script. A shape that starts with a wrapper program in front of the real one (for example `<wrapper> gh`) means a machine setup problem: some tool rewrites commands so they miss the sandbox exclusions;
    - a dispatch type with `calls_per` far above 80 or a long `p90_min`: tasks too big or briefs missing facts;
    - corrections that repeat one theme (UI not matching the approved mock, old bugs back, flaky tests debugged instead of quarantined, the wrong push target, "I don't follow");
    - repeated themes in PR review comments, or CI failures and long CI runs.
-4. **Choose at most 2 changes.** For each, write: `id` (`r-<YYYYMMDD>-<slug>-<n>`; on a same-day rerun use the next free `n`), `lesson` (a short kebab-case key; reuse a key from `retro-check lessons` when it is the same lesson), `level`, `owner` (role), `asset` (rule, hook, check, script or eval), `metric` (a headline key or `section.key` from the scan, such as `sandbox_off.<shape>` or `hook_blocks.<reason>`; lower must mean better). By level:
+5. **Choose at most 2 changes.** For each, write: `id` (`r-<YYYYMMDD>-<slug>-<n>`; on a same-day rerun use the next free `n`), `lesson` (a short kebab-case key; reuse a key from `retro-check lessons` when it is the same lesson), `level`, `owner` (role), `asset` (rule, hook, check, script or eval), `metric` (a headline key or `section.key` from the scan, such as `sandbox_off.<shape>` or `hook_blocks.<reason>`; lower must mean better). By level:
    - `user`: an overlay entry. Append one JSON line to `<WORK>/<slug>-candidates.jsonl`: `{"id", "kind": "add"|"tighten"|"pref", "class": "improvement"|"preference", "role": "<agent name or all>", "text": "<the lesson>", "evidence": "<metric and value>", "target": {"file": "agents/<x>.md", "heading": "<exact markdown heading in the plugin file>"}}`. A `pref` sets a value for a setting the factory already has and may omit `target`. An entry adds or tightens; it never loosens.
    - `project`: a brain note for that project. Put it under "Brain notes" in the report; the Team Lead adds it.
    - `setup`: a problem in the user's machine setup. Put the exact fix under "Your setup". Never apply it.
    - `plugin`: only when the lesson passes the upstream bar below.
-5. **Apply.** Only when you wrote a candidates file, run `retro-check apply <WORK>/<slug>-candidates.jsonl`. The script checks every entry and sorts it: rejected (with its reason, which you report), or pending. Nothing goes live by itself: every accepted entry waits for the user's yes, and entries that touch security or lower a review always wait. Report each pending entry under "Ask the user". Never write the overlay files yourself.
-6. **Report.** Write `<WORK>/<slug>.md` with the template below. Counts and paraphrases only: no quotes of the user, no file paths, no emails, no customer or people names.
-7. **Publish.** Write `<WORK>/<slug>-changes.json` (a JSON list of `{id, lesson, level, owner, asset, metric}`). Run `retro-check publish <WORK>/<slug>.md --project <project> --sha <sha> --metrics <RUN>/<slug>.json --changes <WORK>/<slug>-changes.json --verdicts <WORK>/<slug>-verdicts.json`. If it reports hits, remove them from the report and run it once more.
+6. **Apply.** Only when you wrote a candidates file, run `retro-check apply <WORK>/<slug>-candidates.jsonl`. The script checks every entry and sorts it: rejected (with its reason, which you report), or pending. Nothing goes live by itself: every accepted entry waits for the user's yes, and entries that touch security or lower a review always wait. Report each pending entry under "Ask the user". Never write the overlay files yourself.
+7. **Report.** Write `<WORK>/<slug>.md` with the template below. Copy the Scorecard table from the trend output, never compute it. Report each business check the scan lists as pass or fail. When the history holds no earlier row, say the first row is the baseline. Counts and paraphrases only: no quotes of the user, no file paths, no emails, no customer or people names.
+8. **Publish.** Write `<WORK>/<slug>-changes.json` (a JSON list of `{id, lesson, level, owner, asset, metric}`). Run `retro-check publish <WORK>/<slug>.md --project <project> --sha <sha> --metrics <RUN>/<slug>.json --changes <WORK>/<slug>-changes.json --verdicts <WORK>/<slug>-verdicts.json`. If it reports hits, remove them from the report and run it once more.
 
 # Writing an overlay entry
 
@@ -69,6 +70,15 @@ Write `<STATE>/upstream/<lesson>.md`, where `lesson` matches `[a-z0-9-]{1,40}`: 
     ## Metrics
     | Metric | This window | Per session |
 
+    ## Scorecard
+    | Metric | This week | 4-week trend | Plateau |
+
+    ## Business checks
+    (each check: pass or fail)
+
+    ## Mistake clusters
+    (theme, lines covered, target: hook, brain or overlay)
+
     ## Previous changes
     | Change | Metric | Before | Now | Verdict |
 
@@ -88,7 +98,7 @@ Write `<STATE>/upstream/<lesson>.md`, where `lesson` matches `[a-z0-9-]{1,40}`: 
 
 - Never edit code, plugin files, settings files or any file in a project. The only project file that changes is the report, and `retro-check publish` copies it.
 - Never write the overlay files yourself; `retro-check` is their only writer. Never write to `<STATE>/overlay/`, `retro-settings.json`, `retro-failed`, `<RUN>/due.json` or a scan file.
-- Run only these `retro-check` subcommands: `apply`, `verdicts`, `lessons`, `scrub`, `publish`. Never run `retro-check approve`, `drop`, `retire` or `keep`: they are the user's answers, and they refuse in a headless run.
+- Run only these `retro-check` subcommands: `apply`, `verdicts`, `lessons`, `scrub`, `trend`, `publish`. Never run `retro-check approve`, `drop`, `retire` or `keep`: they are the user's answers, and they refuse in a headless run.
 - Never quote any transcript, user message, PR comment or log line in the report, a draft or a candidate. Never name another project. Never copy a secret.
 - Never push, merge, open pull requests or file issues.
 - If a scan fails for one project, write that in a one-line report for it and go on to the next.

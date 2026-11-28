@@ -1,0 +1,143 @@
+"""Pins the role rules in the Test, Developer, DevOps and Retro files and the retro skill.
+
+Each rule is pinned as a whole line: an anchor finds the line, then every fragment
+must sit on that same line, so a flipped, deleted or moved rule fails.
+"""
+
+from pathlib import Path
+import re
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1] / "plugin"
+TEST_ENGINEER = "agents/test-automation-engineer.md"
+DEVELOPER = "agents/software-developer.md"
+DEVOPS = "agents/devops-engineer.md"
+RETRO = "agents/retro.md"
+RETRO_SKILL = "skills/retro/SKILL.md"
+ALL_FILES = (TEST_ENGINEER, DEVELOPER, DEVOPS, RETRO, RETRO_SKILL)
+
+
+def text(rel):
+    return (ROOT / rel).read_text()
+
+
+class RuleLineTestCase(unittest.TestCase):
+    def assertRuleLine(self, rel, anchor, fragments):
+        lines = [line for line in text(rel).splitlines() if anchor in line]
+        self.assertTrue(lines, f"{rel}: no line holds {anchor!r}")
+        for fragment in fragments:
+            self.assertTrue(any(fragment in line for line in lines),
+                            f"{rel}: {fragment!r} is not on the line with {anchor!r}")
+
+
+class TestEngineerRulesTests(RuleLineTestCase):
+    def test_verify_mode_runs_owner_rules_and_lists_the_tests(self):
+        self.assertRuleLine(TEST_ENGINEER, "**Owner rules.**", [
+            "`owner-rules check --base <base>`", "`owner-rules affected <base>`",
+            "Run every test `affected` lists", "list them in the report"])
+
+    def test_owner_rules_exit_1_or_3_is_a_blocker_and_weakening_needs_the_owner(self):
+        self.assertRuleLine(TEST_ENGINEER, "**Owner rules.**", [
+            "Exit 1 or 3 is a Blocker", "A weakened rule needs the owner's yes"])
+
+    def test_mobile_environments_run_both_platforms_before_pinning_on_dev(self):
+        self.assertRuleLine(TEST_ENGINEER, "Mobile projects run the iOS simulator", [
+            "Android emulator", "before a version is pinned on dev",
+            "every build entry point starts both builds"])
+
+
+class DeveloperRulesTests(RuleLineTestCase):
+    def test_repeat_rule_applies_on_the_first_fix(self):
+        self.assertRuleLine(DEVELOPER, "on the first fix of a bug the owner found", [
+            "do not wait for a second report"])
+
+    def test_owner_rule_gets_ledger_row_and_test_in_the_same_task(self):
+        self.assertRuleLine(DEVELOPER, "An owner rule gets a row and its test in the same task", [
+            "`docs/testing/owner-rules.md`", "with the test that proves it"])
+
+    def test_no_hotfix_skips_local_checks(self):
+        self.assertRuleLine(DEVELOPER, "No hotfix skips the local checks", [
+            "an owner force-merge skips the wait, not the checks"])
+
+
+class DevOpsRulesTests(RuleLineTestCase):
+    def test_cd_pipeline_smokes_the_public_hostname(self):
+        self.assertRuleLine(DEVOPS, "**CD pipeline**", [
+            "smoke the public hostname, never the tag URL",
+            "every script and style it references fetches",
+            "an upload works without a content length", "an action returns 202"])
+
+    def test_failed_smoke_rolls_back_and_blocks_promote(self):
+        self.assertRuleLine(DEVOPS, "**CD pipeline**", ["A failed smoke rolls back and blocks promote"])
+
+    def test_ci_runs_the_vendored_owner_rules_check(self):
+        self.assertRuleLine(DEVOPS, "**CD pipeline**", [
+            "`scripts/factory/owner-rules check --base origin/main`"])
+
+
+class RetroRulesTests(RuleLineTestCase):
+    def test_report_template_has_the_scorecard_table_with_trend_and_plateau(self):
+        self.assertIn("    ## Scorecard\n    | Metric | This week | 4-week trend | Plateau |", text(RETRO))
+
+    def test_scorecard_is_copied_from_retro_check_trend(self):
+        self.assertRuleLine(RETRO, "`retro-check trend --project <project>", ["--metrics <RUN>/<slug>.json`"])
+        self.assertRuleLine(RETRO, "Copy the Scorecard table from the trend output", ["never compute it"])
+
+    def test_retro_reads_both_logs_whole_clusters_and_names_a_target(self):
+        self.assertRuleLine(RETRO, "**Read the scorecard and the logs.**", [
+            "`docs/factory/mistakes.md`", "`docs/factory/decisions.md`", "whole",
+            "Cluster the mistakes by theme", "a hook or check", "a brain note", "an overlay line"])
+
+    def test_business_checks_are_reported_pass_or_fail(self):
+        self.assertRuleLine(RETRO, "Report each business check", ["pass or fail"])
+        self.assertIn("    ## Business checks", text(RETRO))
+
+    def test_first_history_row_is_the_baseline(self):
+        self.assertRuleLine(RETRO, "the first row is the baseline", ["holds no earlier row"])
+
+    def test_retro_may_run_the_trend_subcommand(self):
+        self.assertRuleLine(RETRO, "Run only these `retro-check` subcommands", ["`trend`"])
+
+    def test_report_section_order_keeps_scorecard_before_changes(self):
+        template = text(RETRO).split("# Report template", 1)[1]
+        order = re.findall(r"^    (## .+)$", template, re.M)
+        wanted = ["## Metrics", "## Scorecard", "## Business checks", "## Mistake clusters",
+                  "## Previous changes", "## Top frictions", "## Changes", "## Brain notes",
+                  "## Your setup", "## Ask the user", "## Upstream drafts"]
+        self.assertEqual(wanted, order)
+
+
+class RetroSkillRulesTests(RuleLineTestCase):
+    def test_skill_shows_the_state_dir_fix_line(self):
+        self.assertRuleLine(RETRO_SKILL, "`~/.software-factory`", [
+            "`sandbox.filesystem.allowWrite`", "`~/.claude/settings.json`",
+            "Never edit settings.json yourself"])
+
+
+class ShippedTextTests(unittest.TestCase):
+    # The Test, Developer and DevOps files carry older em dashes; only the new rule lines are checked.
+    NEW_RULE_ANCHORS = ("**Owner rules.**", "Mobile projects run the iOS simulator",
+                        "on the first fix of a bug the owner found", "An owner rule gets a row",
+                        "No hotfix skips", "**CD pipeline**")
+
+    def test_new_rule_lines_have_no_em_dash(self):
+        for rel in (TEST_ENGINEER, DEVELOPER, DEVOPS):
+            for line in text(rel).splitlines():
+                if any(anchor in line for anchor in self.NEW_RULE_ANCHORS):
+                    with self.subTest(rel=rel, line=line[:40]):
+                        self.assertNotIn("—", line)
+
+    def test_retro_files_have_no_em_dash(self):
+        for rel in (RETRO, RETRO_SKILL):
+            with self.subTest(rel=rel):
+                self.assertNotIn("—", text(rel))
+
+    def test_no_plan_ids_in_the_edited_files(self):
+        plan_id = re.compile(r"\bT-0\d\d\b|\bD-\d\b|note §")
+        for rel in ALL_FILES:
+            with self.subTest(rel=rel):
+                self.assertIsNone(plan_id.search(text(rel)))
+
+
+if __name__ == "__main__":
+    unittest.main()
