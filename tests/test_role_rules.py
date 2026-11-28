@@ -130,6 +130,17 @@ class DevOpsVendoringTests(RuleLineTestCase):
 
 
 class RetroSkillRulesTests(RuleLineTestCase):
+    def test_retro_now_uses_the_folder_from_retro_check_now(self):
+        self.assertRuleLine(RETRO_SKILL, "scripts/retro-check now --project <project>", [
+            "take the `folder` and `slug` it prints", "`<STATE>/retros/<today>/<slug>.now/`",
+            "--due-out <folder>/"])
+        self.assertNotIn("<slug>-now", text(RETRO_SKILL))
+
+    def test_retro_agent_run_folder_is_daily_or_the_now_folder(self):
+        self.assertRuleLine(RETRO, "**Run folder** (RUN)", [
+            "`<STATE>/retros/<today>/<slug>/` for a daily run",
+            "`<STATE>/retros/<today>/<slug>.now/` that `retro-check now` returns for a run now"])
+
     def test_retro_now_scan_runs_business_checks(self):
         self.assertRuleLine(RETRO_SKILL, "retro-scan --project", ["--business-checks"])
 
