@@ -820,6 +820,7 @@ class HooksJsonTests(unittest.TestCase):
         expected = {
             ("PreToolUse", "Agent|Task", "require_agent_model.py"),
             ("PreToolUse", "Bash", "gate.py"),
+            ("PreToolUse", "Bash", "approvals.py"),
             ("PreToolUse", "Bash", "no_wait.py"),
             ("PreToolUse", "Bash", "retro_approve_guard.py"),
             ("PreToolUse", "Write|Edit|NotebookEdit", "project_bounds.py"),

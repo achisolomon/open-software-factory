@@ -19,10 +19,16 @@ from urllib.parse import parse_qs, urlsplit
 from factory_scope import factory_roots
 
 try:
-    from approvals import single_simple_command
-except BaseException:  # a broken approvals.py must change nothing in the gate
+    from approvals import classify, prod_command, single_simple_command
+except BaseException:  # a broken approvals.py must change nothing in the gate: every merge and apply still asks
     def single_simple_command(text):
         return None
+
+    def classify(words, cwd, env, payload):
+        return "prod", "approvals.py is unavailable"
+
+    def prod_command(words, cwd):
+        return False
 
 FACTORY_AGENTS = {path.stem for path in (Path(__file__).resolve().parents[1] / "agents").glob("*.md")}
 GH_ONLY = {"product-manager", "project-manager"}  # their Bash exists for GitHub issues and the board, nothing else
@@ -32,7 +38,8 @@ MAX_DEPTH = 6
 EXTERNAL = "irreversible or external (contract rule 9.7)"
 LOCAL = "a local destructive action (contract rule 9.12)"
 UNPARSED = "a command the gate could not fully parse, so it asks (contract rule 9.7)"
-PIPED_SHELL = "a shell running commands from a pipe the gate cannot read (contract rule 9.7)"
+PROD_COMMAND = "a command the project facts list under Prod targets (contract rule 9.7)"
+PIPED_SHELL ="a shell running commands from a pipe the gate cannot read (contract rule 9.7)"
 
 OP_CHARS = set(";&|()<>")
 OP_RE = re.compile(r";;|&&|\|\||\|&|<<<|<<-|<<|>>|&>>|&>|>&|<&|>\||<>|[;&|()<>]")
@@ -595,7 +602,27 @@ def gh_api_repo_rule(endpoint, method, env, cwd, hostname):
     return EXTERNAL if target and other_repo(target, cwd) else None
 
 
-def gh_rule(args, env, cwd):
+def classification(name, args, cwd, state):
+    """(verdict, reason) from approvals.classify when this whole Bash command is the one simple command `name args`
+    (no compound, pipe, wrapper, NAME=value or remote hop), else None. Any failure there counts as prod."""
+    words = single_simple_command(state.get("text", ""))
+    if not words or state.get("remote") or words[0] != name or words[1:] != args:
+        return None
+    try:
+        return classify(words, cwd, os.environ, state.get("payload") or {})
+    except BaseException:
+        return "prod", "the approvals check failed"
+
+
+def ask_unless_non_prod(name, args, cwd, state):
+    """EXTERNAL (with the prod reason when it was classified) unless approvals.classify proves non-prod, then None."""
+    verdict = classification(name, args, cwd, state)
+    if verdict is None:
+        return EXTERNAL
+    return None if verdict[0] == "non-prod" else f"{EXTERNAL}; {verdict[1]}"
+
+
+def gh_rule(args, env, cwd, state=None):
     pos = positionals(args, {"-R", "--repo"})
     if pos[:1] == ["api"]:
         rest = args[args.index("api") + 1:]
@@ -623,6 +650,9 @@ def gh_rule(args, env, cwd):
         return None
     if pos and pos[0] not in GH_BUILTIN:
         return UNPARSED
+    if pos[:2] == ["pr", "merge"]:
+        why = ask_unless_non_prod("gh", args, cwd, state or {})
+        return why or gh_repo_rule(args, pos, env, cwd)
     if len(pos) >= 2 and pos[1] in GH_ASK.get(pos[0], ()):
         return EXTERNAL
     if pos[:2] == ["pr", "edit"] and ("--base" in args or "B" in short_flags(args)
@@ -830,7 +860,7 @@ def rule(name, args, cwd, assigns=(), state=None):
         return git_rule(args)
     state = state or {}
     if name == "gh":
-        return gh_rule(args, effective_env(assigns), cwd)
+        return gh_rule(args, effective_env(assigns), cwd, state)
     if name == "rm":
         return rm_rule(args, cwd)
     if name in DB_STATEMENT_FLAGS:
@@ -841,7 +871,9 @@ def rule(name, args, cwd, assigns=(), state=None):
     if name in ("docker", "docker-compose"):
         return docker_rule(name, args)
     if name in ("terraform", "tofu"):
-        hit = pos[:1] in (["apply"], ["destroy"], ["import"]) or pos[:2] == ["state", "rm"]
+        if pos[:1] == ["apply"]:
+            return ask_unless_non_prod(name, args, cwd, state)
+        hit = pos[:1] in (["destroy"], ["import"]) or pos[:2] == ["state", "rm"]
     elif name == "pulumi":
         hit = positionals(args, {"-C", "--cwd", "-s", "--stack"})[:1] in (["up"], ["update"], ["destroy"])
     elif name == "kubectl":
@@ -976,6 +1008,8 @@ def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False):
     if name in ("export", "source", ".") or (name == "set" and "a" in short_flags(args)):
         state["env_loaded"] = True
     what = " ".join(words)
+    if prod_command(words, cwd):
+        findings.append(("ask", what, PROD_COMMAND))
     if subagent in GH_ONLY and name != "gh":
         findings.append(("deny", what, GH_ONLY_WHY))
     first = (positionals(args)[:1] or [""])[0]
@@ -1083,7 +1117,8 @@ def main():
     # The Team Lead may be the main session; every other factory agent is a specialist subagent.
     subagent = name if factory and (bool(payload.get("agent_id")) or name != "team-lead") else ""
     try:
-        findings = scan(command, (cwd, subagent, {"env_loaded": False, "remote": False, "text": command}))
+        findings = scan(command, (cwd, subagent, {"env_loaded": False, "remote": False, "text": command,
+                                                     "payload": payload}))
     except Exception:  # in scope, so an internal error fails toward asking
         findings = [("ask", command.strip()[:120], UNPARSED)]
     out = decision(findings)
