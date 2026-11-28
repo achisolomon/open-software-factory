@@ -110,6 +110,8 @@ docs/
   factory/
     status.md                     # Team Lead: phase, gates, approvals log, open questions, the `## In flight` table (Task | Issue | Agent | Agent ID | Model | Worktree | Dispatched (UTC) | Expect back | Job), and the `## Background processes` table (Process | Command or ports | Worktree | Started (UTC) | Shell id) (task board and findings are on the GitHub Project, section 5)
     brain.md                      # Team Lead: the factory brain: short, verified, durable facts about this repo that every agent reads; specialists propose notes, the Team Lead curates
+    mistakes.md                   # Team Lead: one line per owner correction, dated sections; the Retro reads it whole and clusters it
+    decisions.md                  # Team Lead: the owner's answers to questions, and small choices the Team Lead decided; grep before asking
   product/
     vision.md                     # PM — problem, users, goals, success metrics
     prd.md                        # PM — requirements, scope, NFRs, out of scope
@@ -131,6 +133,7 @@ docs/
     coding-standards.md           # Architect
   testing/
     test-strategy.md              # Test Engineer
+    owner-rules.md                # Test Engineer: ledger of owner rules, one row per rule (ID, Rule, Files, Test, Status); checked by `scripts/owner-rules`
     reports/T-NNN.md              # Test Engineer
     exploratory/<date>-<scope>.md # Exploratory QA Engineer: session reports
   performance/
