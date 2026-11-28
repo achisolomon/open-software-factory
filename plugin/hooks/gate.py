@@ -3,8 +3,8 @@
 Asks before irreversible, external or locally destructive commands (contract
 rules 9.7 and 9.12) and denies shell file writes by factory subagents (rule
 9.12). The Product Manager and Project Manager may run only `gh` from the
-shell. It never answers "allow", so the user's own permission rules still
-decide everything it does not flag. When unsure, it asks.
+shell. It never answers allow (only approvals.py may), so the user's own
+permission rules still decide everything it does not flag. When unsure, it asks.
 """
 
 import codecs
@@ -17,6 +17,12 @@ import sys
 from urllib.parse import parse_qs, urlsplit
 
 from factory_scope import factory_roots
+
+try:
+    from approvals import single_simple_command
+except BaseException:  # a broken approvals.py must change nothing in the gate
+    def single_simple_command(text):
+        return None
 
 FACTORY_AGENTS = {path.stem for path in (Path(__file__).resolve().parents[1] / "agents").glob("*.md")}
 GH_ONLY = {"product-manager", "project-manager"}  # their Bash exists for GitHub issues and the board, nothing else
@@ -38,7 +44,9 @@ PY_MODE = r"(?:mode\s*=\s*)?['\"](?:[wax][bt+]{0,2}|r\+b?|rb\+)['\"]"
 PY_WRITE = re.compile(  # open(path, "w"), Path.open("w"), write_text(, write_bytes(
     r"write_text\(|write_bytes\(|\bopen\((?:[^()]|\([^()]*\))*?,\s*" + PY_MODE + r"|\.open\(\s*" + PY_MODE, re.S
 )
-GRAPHQL_DESTRUCTIVE = re.compile(r"mutation[\s\S]*\b(delete|remove|merge|close|archive|transfer)", re.I)
+GRAPHQL_DESTRUCTIVE = re.compile(  # the last two can retarget a PR or queue an auto-merge into another base
+    r"mutation[\s\S]*(\b(delete|remove|merge|close|archive|transfer)|updatePullRequest\b|enablePullRequestAutoMerge)",
+    re.I)
 FALLBACK = re.compile(
     r"\bgit\b[^\n;&|]*\b(push|reset|clean|branch|checkout|restore|stash)\b"
     r"|\bgh\s+(pr|release|repo|secret|variable|workflow|issue|api)\b"
@@ -85,7 +93,15 @@ GH_ASK = {
     "variable": {"set", "delete", "remove"},
     "workflow": {"run", "enable", "disable"},
     "issue": {"delete", "transfer"},
+    "alias": {"set", "import", "delete"},  # an alias can turn a harmless-looking `gh mm 12` into a merge
+    "extension": {"install", "upgrade", "exec", "remove"},
+    "ext": {"install", "upgrade", "exec", "remove"},
 }
+# Top-level gh commands. Anything else is an alias or an extension, which the gate cannot read.
+GH_BUILTIN = {"accessibility", "agent-task", "alias", "api", "attestation", "auth", "browse", "cache", "codespace",
+              "completion", "config", "copilot", "extension", "ext", "gist", "gpg-key", "help", "issue", "label",
+              "licenses", "org", "pr", "preview", "project", "release", "repo", "ruleset", "run", "search", "secret",
+              "ssh-key", "status", "variable", "version", "workflow"}
 GH_API_ARGS = {"-X", "--method", "-H", "--header", "-f", "-F", "--field", "--raw-field", "--input", "-q", "--jq",
                "-t", "--template", "-p", "--preview", "--hostname", "--cache", "-R", "--repo"}
 GH_READ_VERBS = {"list", "view", "status", "diff", "checks", "download", "watch", "get", "browse", "checkout"}
@@ -605,8 +621,13 @@ def gh_rule(args, env, cwd):
                 return EXTERNAL if GRAPHQL_DESTRUCTIVE.search(" ".join(rest)) else None
             return None if "/issues" in "/" + endpoint.lstrip("/") else EXTERNAL
         return None
+    if pos and pos[0] not in GH_BUILTIN:
+        return UNPARSED
     if len(pos) >= 2 and pos[1] in GH_ASK.get(pos[0], ()):
         return EXTERNAL
+    if pos[:2] == ["pr", "edit"] and ("--base" in args or "B" in short_flags(args)
+                                      or any(a.startswith("--base=") for a in args)):
+        return EXTERNAL  # a retargeted PR can merge into another branch than the one that was judged
     return gh_repo_rule(args, pos, env, cwd)
 
 
