@@ -222,8 +222,9 @@ def lex(text):
 def lex_marked(text):
     """lex plus two values. Fourth: the indexes of tokens the shell expands after the hook has judged them, because
     they hold an unquoted brace, glob character, a leading ~ or =, a ~ right after an unquoted = or :, or a $, $(,
-    backtick, <( or >( outside all quotes (one word can become several at run time). Fifth, `dynamic`: the indexes of tokens whose text the shell fills in at run
-    time, because they hold a $ or a backtick outside single and ANSI-C quotes, or a <( or >( substitution."""
+    backtick, <( or >( outside all quotes (one word can become several at run time). Fifth, `dynamic`: the indexes
+    of tokens whose text the shell fills in at run time, because they hold a $ or a backtick outside single and
+    ANSI-C quotes, or a <( or >( substitution."""
     LEX_BUDGET[0] -= 1
     if LEX_BUDGET[0] < 0:  # bounds the substitution retries below on hostile input
         raise ValueError("lexing budget exhausted")

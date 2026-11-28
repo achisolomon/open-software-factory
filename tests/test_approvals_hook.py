@@ -1023,7 +1023,8 @@ class OriginFromRootTests(GateAsksFixture):
 
     def test_an_unknown_git_config_option_is_a_write_302(self):
         self.assert_gate_asks(["git config --comment --get remote.origin.url https://github.com/o/x",
-                               "git config --comment=x --get remote.origin.url u", "git config --bogus remote.origin.url",
+                               "git config --comment=x --get remote.origin.url u",
+                               "git config --bogus remote.origin.url",
                                "git config -lz", "git config --value=x remote.origin.url u",
                                "git config --url=https://github.com remote.origin.url u",
                                "git config --fixed-value remote.origin.url u x"], gate.REMOTE_CONFIG)
