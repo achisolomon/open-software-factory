@@ -72,6 +72,10 @@ class InitPhaseTests(unittest.TestCase):
         self.assertIn(f"`Prod targets: {DEFAULT_PROD}`", self.targets_line)
         self.assertIn("`Non-prod targets: branch:*`", self.targets_line)
 
+    def test_default_branch_is_a_literal_prod_entry_even_with_non_prod_glob(self):
+        self.assertIn("default branch (from `gh repo view --json defaultBranchRef`)", self.targets_line)
+        self.assertIn("a literal `branch:<name>` entry, so a default branch named `stable` is prod", self.targets_line)
+
     def test_options_list_has_an_approvals_row(self):
         self.assertIn('1. "Prod-only (Recommended)"', self.init)
         self.assertIn("`Approvals: prod-only`", self.init)
@@ -271,6 +275,11 @@ class FactoryInitTests(unittest.TestCase):
         self.assertIn("`Non-prod targets: branch:*`", line)
         self.assertIn("A glob never makes the default branch or a shared branch non-prod", line)
 
+    def test_default_branch_is_a_literal_prod_entry(self):
+        line = line_with(self.skill, "Include Approvals")
+        self.assertIn("the repo's default branch as a literal `branch:<name>` entry", line)
+        self.assertIn("`gh repo view --json defaultBranchRef`", line)
+
 
 class HealthSkillTests(unittest.TestCase):
     def setUp(self):
@@ -286,9 +295,20 @@ class HealthSkillTests(unittest.TestCase):
         self.assertIn("(read only)", self.line)
         self.assertIn("Never edit the files yourself", self.line)
 
-    def test_warns_when_a_prod_branch_has_no_protection(self):
+    def test_warns_when_a_prod_branch_has_no_protection_and_no_rules(self):
         self.assertIn("branches/<branch>/protection", self.line)
-        self.assertIn("no branch protection and no ruleset is `warn`", self.line)
+        self.assertIn("rules/branches/<branch>", self.line)
+        self.assertIn("with both protection and rules empty is `warn`", self.line)
+
+    def test_probes_only_literal_prod_branches(self):
+        self.assertIn("each literal `branch:` entry on the `Prod targets:` line, and skip glob entries", self.line)
+
+    def test_missing_branch_is_not_unprotected(self):
+        self.assertIn('A 404 for a branch that does not exist is "branch missing", not "unprotected"', self.line)
+
+    def test_facts_values_are_validated_before_any_call(self):
+        for fragment in ("`^[A-Za-z0-9._/-]+$`", "no `..`", 'warn "invalid Prod entry" and make no call'):
+            self.assertIn(fragment, self.line)
 
     def test_check_ids_stay_sequential(self):
         self.assertIn("\n7. **Version.**", self.skill)
