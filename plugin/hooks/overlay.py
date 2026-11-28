@@ -15,6 +15,7 @@ decides which of those is rejected outright. Entry text is untrusted (it comes f
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -80,6 +81,19 @@ def state_dir():
               file=sys.stderr)
         return default
     return Path(chosen) if chosen else default
+
+
+STATE_FIX = ("The sandbox blocks writes to the retro state folder. Add ~/.software-factory to "
+             "sandbox.filesystem.allowWrite in ~/.claude/settings.json, then run it again.")
+
+
+def state_problem(err):
+    """STATE_FIX for an OSError with EPERM or EACCES on a path at or under state_dir(), else None."""
+    if err.errno not in (errno.EPERM, errno.EACCES) or not err.filename:
+        return None
+    state = state_dir()
+    path = Path(os.path.abspath(err.filename))
+    return STATE_FIX if path == state or state in path.parents else None
 
 
 def overlay_file(name):
