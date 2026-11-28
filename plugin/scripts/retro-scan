@@ -747,9 +747,10 @@ def main(argv=None):
     try:
         return run(argv)
     except OSError as err:  # a state dir the sandbox does not allow: one line with the fix, never a traceback
-        if not overlay.state_problem(err):
+        fix = overlay.state_problem(err)
+        if not fix:
             raise
-        print(f"retro-scan: {overlay.STATE_FIX}", file=sys.stderr)
+        print(f"retro-scan: {fix}", file=sys.stderr)
         return 2
 
 

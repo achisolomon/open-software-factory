@@ -815,7 +815,8 @@ class ScorecardTests(unittest.TestCase):
         finally:
             retros.chmod(0o700)
         self.assertEqual(proc.returncode, 2)
-        self.assertIn(load_module().overlay.STATE_FIX, proc.stderr)
+        self.assertIn("sandbox.filesystem.allowWrite", proc.stderr)
+        self.assertIn(str(self.f.state), proc.stderr)
         self.assertNotIn("Traceback", proc.stderr)
 
 
