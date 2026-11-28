@@ -1240,6 +1240,28 @@ class BusinessChecksTests(DeliveryTestCase):
         self.assertEqual(found["commit"], head)
         self.assertRegex(found["commit"], r"^[0-9a-f]{40}$")
 
+    def test_a_ref_that_moves_right_after_it_is_resolved_does_not_change_the_listed_checks(self):  # 297
+        module = load_module()
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        expected = module.listing(self.repo)[0]
+        self.write(FACTS, self.facts(("other", "scripts/fail.sh")))
+        self.git("commit", "-a", "-q", "-m", "other checks")  # a commit the ref can jump to, not pushed
+        moved_to = subprocess.run([*GIT, "-C", self.repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        real_git_out, jumped = module.git_out, []
+
+        def git_out_that_moves_the_ref(project, *args):
+            out = real_git_out(project, *args)
+            if args[0] == "rev-parse" and not jumped:
+                jumped.append(self.git("update-ref", REF, moved_to))
+            return out
+
+        with mock.patch.object(module, "git_out", git_out_that_moves_the_ref):
+            found = module.listing(self.repo)[0]
+        self.assertTrue(jumped)
+        self.assertEqual([c["name"] for c in found["checks"]], ["smoke"])
+        self.assertEqual(found["sha256"], expected["sha256"])
+        self.assertEqual(found["commit"], expected["commit"])
+
     def assert_sleeper_gone(self):
         pid = int((self.f.repo / "ran-pid").read_text())
         deadline = time.monotonic() + 3
