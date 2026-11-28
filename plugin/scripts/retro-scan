@@ -8,9 +8,11 @@ Usage:
                                with --under, only DIR's own project or the projects up to 3 folders below DIR
   retro-scan --project PATH [--since ISO] [--branch NAME] [--out FILE] [--no-github] [--business-checks]
                                metrics for one project since its last retro (default: the last 7 days)
-  retro-scan --project PATH --approve-business-checks
-                               print the project's Business checks and record their hash as approved
-  Both business-check flags exit 2 under RETRO_HEADLESS=1; only an owner-started session may use them.
+  retro-scan --project PATH --list-business-checks
+                               print the Business checks on the default branch and their sha256 (writes nothing)
+  retro-scan --project PATH --approve-business-checks --sha256 H
+                               record the approval only if the checks still hash to H
+  The business-check flags exit 2 under RETRO_HEADLESS=1; only an owner-started session may use them.
 
 A factory project is a folder holding docs/factory/status.md. Sessions in its worktrees (.claude/worktrees/*,
 .worktrees/*, or a live worktree anywhere) count for the parent repo. A session started in a folder up to 3 levels
@@ -24,6 +26,7 @@ CLAUDE_USER_SETTINGS (default ~/.claude/settings.json, read for ask rules). Stdl
 
 import argparse
 import collections
+import contextlib
 import datetime
 import errno
 import fnmatch
@@ -34,10 +37,12 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import stat
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
@@ -103,6 +108,11 @@ TARGET_KINDS = ("branch", "tag", "dir", "workspace")
 COMMA_OUTSIDE_TICKS = re.compile(r",(?=(?:[^`]*`[^`]*`)*[^`]*$)")
 MAX_CHECKS = 10
 CHECK_TIMEOUT = 120
+NAME_MAX = 80
+CHECK_ENV = ("PATH", "HOME", "LANG", "TMPDIR")  # a check gets nothing else of the owner's environment
+ORIGIN_HEAD = "refs/remotes/origin/HEAD"
+ORIGIN_PREFIX = "refs/remotes/origin/"
+NO_DEFAULT_REF = "default branch unknown: run `git remote set-head origin -a`"
 
 
 def projects_dir():
@@ -711,28 +721,31 @@ def mistake_metrics(project, since, until, gh_result):
 
 
 def done_hours(project, since, until):
-    """Hours from createdAt to closedAt of the T-NNN issues closed in the window."""
+    """(sorted hours from createdAt to closedAt of the T-NNN issues completed in the window, whether the list was cut).
+    An issue closed as not planned or duplicate is not done."""
     day = datetime.datetime.fromtimestamp(since, datetime.timezone.utc).date().isoformat()
     issues = gh(project, "issue", "list", "--state", "closed", "--search", f"closed:>={day}", "--limit", str(LIST_LIMIT),
-                "--json", "title,createdAt,closedAt")
+                "--json", "title,createdAt,closedAt,stateReason")
     hours = []
     for issue in issues:
         opened, closed = stamp(issue.get("createdAt")), stamp(issue.get("closedAt"))
-        if TASK_TITLE.match(str(issue.get("title"))) and opened and closed and since <= closed <= until:
+        if (TASK_TITLE.match(str(issue.get("title"))) and issue.get("stateReason") == "COMPLETED" and opened and closed
+                and since <= closed <= until):
             hours.append((closed - opened) / 3600)
-    return sorted(hours)
+    return sorted(hours), len(issues) >= LIST_LIMIT
 
 
 def time_to_done_metric(project, since, until, with_github):
     if not with_github:
         return metric(None, "github skipped")
     try:
-        hours = done_hours(project, since, until)
+        hours, truncated = done_hours(project, since, until)
     except GH_ERRORS:
         return metric(None, "github unavailable")
     if not hours:
         return metric(None, "no T-NNN issues closed")
-    return metric({"median": round(statistics.median(hours), 1), "p90": round(p90(hours), 1)})
+    value = {"median": round(statistics.median(hours), 1), "p90": round(p90(hours), 1)}
+    return metric(dict(value, truncated=True) if truncated else value)  # the list hit LIST_LIMIT: older closures are missing
 
 
 def git_out(project, *args):
@@ -746,8 +759,10 @@ def git_out(project, *args):
 
 
 def default_ref(project):
-    """`origin/<default branch>` from the local ref (no fetch), or None."""
-    return (git_out(project, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or "").strip() or None
+    """`refs/remotes/origin/<default branch>` from the local ref (no fetch), or None. A target outside refs/remotes/origin/
+    (a local branch a session could move) is refused; the owner's hash gate stands in front, this keeps the source remote."""
+    target = (git_out(project, "symbolic-ref", ORIGIN_HEAD) or "").strip()
+    return target if target.startswith(ORIGIN_PREFIX) and target != ORIGIN_HEAD else None
 
 
 def target_valid(entry, prod_line):
@@ -780,7 +795,7 @@ def parse_checks(text):
         if CHECKS_HEADER.match(line):
             inside = True
         elif inside and (m := CHECK_LINE.match(line)):
-            checks.append((m.group(1).strip(), m.group(2).strip()))
+            checks.append((m.group(1).strip()[:NAME_MAX], m.group(2).strip()))
         elif inside and line.strip() and not line[0].isspace():
             break
     return checks
@@ -788,7 +803,9 @@ def parse_checks(text):
 
 def business_block(project, ref):
     """([(name, command)], None) from the default branch's facts file, never the working tree, or (None, why)."""
-    text = ref and git_out(project, "show", f"{ref}:{FACTS_FILE}")
+    if not ref:
+        return None, NO_DEFAULT_REF
+    text = git_out(project, "show", f"{ref}:{FACTS_FILE}")
     if not text:
         return None, "no committed facts"
     if not facts_valid(text):
@@ -797,8 +814,45 @@ def business_block(project, ref):
     return (checks, None) if checks else (None, "no business checks")
 
 
-def block_hash(checks):
-    return hashlib.sha256("\n".join(f"{name}\t{command}" for name, command in checks).encode()).hexdigest()
+def committed_script(project, ref, command):
+    """(path in normal form, words, blob id) when the command's first word is a relative path to a regular file committed
+    on the default branch, else None. A bare program name, an absolute path, `..` and a path not in normal form (trailing
+    slash, `//`, `./` inside) are refused."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    first = words[0] if words else ""
+    relative = first[2:] if first.startswith("./") else first
+    if ("/" not in first or os.path.isabs(relative) or ".." in relative.split("/") or not relative
+            or os.path.normpath(relative) != relative):
+        return None
+    listed = (git_out(project, "ls-tree", ref, "--", relative) or "").split()
+    if len(listed) < 4 or not listed[0].startswith("100") or listed[1] != "blob":  # mode 100xxx: a file, not a link or folder
+        return None
+    return relative, words, listed[2]
+
+
+def block_entries(project, ref, checks):
+    """[[name, command, blob id of the script or None]]: what the owner's yes covers, so a merged edit to a script body
+    changes the hash."""
+    return [[name, command, (committed_script(project, ref, command) or (None, None, None))[2]] for name, command in checks]
+
+
+def block_hash(entries):
+    return hashlib.sha256(json.dumps(entries).encode()).hexdigest()  # JSON: no separator a name or command can fake
+
+
+def listing(project):
+    """(what the owner is asked to approve, None) read from the default branch, or (None, why)."""
+    ref = default_ref(project)
+    checks, why = business_block(project, ref)
+    if not checks:
+        return None, why
+    entries = block_entries(project, ref, checks)
+    return {"project": project, "ref": ref, "commit": (git_out(project, "rev-parse", ref) or "").strip(),
+            "sha256": block_hash(entries),
+            "checks": [{"name": n, "command": c, "blob": b} for n, c, b in entries]}, None
 
 
 def approved_hashes():
@@ -809,50 +863,68 @@ def approved_hashes():
     return data if isinstance(data, dict) else {}
 
 
-def approve_business_checks(project):
-    """Print the default branch's checks and record their hash as approved. Returns the exit code."""
-    checks, why = business_block(project, default_ref(project))
-    if not checks:
-        print(json.dumps({"error": why}))
+def list_business_checks(project):
+    """Print what an approval would cover (the default branch's checks and their sha256), write nothing. Exit code."""
+    found, why = listing(project)
+    print(json.dumps(found or {"error": why}, indent=1))
+    return 0 if found else 2
+
+
+def approve_business_checks(project, sha256):
+    """Record the approval, only when the checks on the default branch still hash to what the owner was shown."""
+    found, why = listing(project)
+    if not found or found["sha256"] != sha256:
+        print(json.dumps({"error": why or "the checks changed since they were listed", "sha256": found and found["sha256"]}))
         return 2
     path = overlay.state_dir() / APPROVED_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
-    scratch = path.with_suffix(".tmp")
-    scratch.write_text(json.dumps({**approved_hashes(), project: block_hash(checks)}, indent=1) + "\n", encoding="utf-8")
+    fd, scratch = tempfile.mkstemp(dir=path.parent, prefix=".business-checks-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps({**approved_hashes(), project: sha256}, indent=1) + "\n")
     os.replace(scratch, path)
-    print(json.dumps({"project": project, "sha256": block_hash(checks),
-                      "checks": [{"name": n, "command": c} for n, c in checks]}, indent=1))
+    print(json.dumps(found, indent=1))
     return 0
 
 
-def project_script(project, ref, command):
-    """argv of a command whose first word is a relative path to a regular file committed on the default branch, else None."""
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        return None
-    first = words[0] if words else ""
-    if first.startswith("/") or ".." in first.split("/") or "/" not in first.strip("/"):
-        return None
-    relative = os.path.normpath(first)
-    listed = git_out(project, "ls-tree", ref, "--", relative) or ""
+def working_script(project, relative, blob):
+    """The script's path when the working-tree file is a regular non-link file inside the project whose content is the
+    committed blob, else None."""
     full = os.path.join(project, relative)
     inside = os.path.realpath(full).startswith(os.path.realpath(project) + os.sep)
-    if not listed.startswith("100") or not inside or not os.path.isfile(full):  # mode 100xxx: a file, not a link or folder
+    if os.path.islink(full) or not os.path.isfile(full) or not inside:
         return None
-    return [full, *words[1:]]
+    return full if (git_out(project, "hash-object", "--no-filters", "--", full) or "").strip() == blob else None
+
+
+def run_script(argv, project):
+    """Exit code of the script (None when it could not start or timed out). It gets a minimal environment and its own
+    process group, killed whole on timeout. Only the code and the duration are kept, never the output."""
+    env = {key: os.environ[key] for key in CHECK_ENV if key in os.environ}
+    try:
+        proc = subprocess.Popen(argv, cwd=project, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return None
+    try:
+        return proc.wait(timeout=CHECK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        return None
 
 
 def run_check(project, ref, name, command):
-    argv = project_script(project, ref, command)
-    if argv is None:
-        return {"name": name, "passed": None, "exit": None, "seconds": 0, "why": "not a project script"}
+    skipped = {"name": name, "passed": None, "exit": None, "seconds": 0}
+    found = committed_script(project, ref, command)
+    if found is None:
+        return dict(skipped, why="not a project script")
+    relative, words, blob = found
+    full = working_script(project, relative, blob)
+    if full is None:
+        return dict(skipped, why="script differs from the default branch")
     started = time.monotonic()
-    try:  # only the exit code and the duration are kept, never the output
-        code = subprocess.run(argv, cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=CHECK_TIMEOUT).returncode
-    except (OSError, subprocess.TimeoutExpired):
-        code = None
+    code = run_script([full, *words[1:]], project)
     return {"name": name, "passed": code == 0, "exit": code, "seconds": round(time.monotonic() - started, 1)}
 
 
@@ -861,13 +933,12 @@ def business_checks_metric(project, requested):
     for the block the owner approved."""
     if not requested:
         return metric(None, "not requested")
-    ref = default_ref(project)
-    checks, why = business_block(project, ref)
-    if not checks:
+    found, why = listing(project)
+    if not found:
         return metric(None, why)
-    if approved_hashes().get(project) != block_hash(checks):
+    if approved_hashes().get(project) != found["sha256"]:
         return metric(None, "checks not approved")
-    return metric([run_check(project, ref, name, command) for name, command in checks[:MAX_CHECKS]])
+    return metric([run_check(project, found["ref"], c["name"], c["command"]) for c in found["checks"][:MAX_CHECKS]])
 
 
 def delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks):
@@ -1078,20 +1149,28 @@ def run(argv):
     ap.add_argument("--under", help="with --due: only the projects a session opened in this folder covers")
     ap.add_argument("--business-checks", action="store_true",
                     help="with --project: run the approved Business checks (owner-started sessions only)")
+    ap.add_argument("--list-business-checks", action="store_true",
+                    help="with --project: print the Business checks and their sha256, write nothing")
     ap.add_argument("--approve-business-checks", action="store_true",
-                    help="with --project: print the Business checks and record their hash as approved")
+                    help="with --project and --sha256: record the approval if the checks still hash to it")
+    ap.add_argument("--sha256", help="with --approve-business-checks: the hash the owner was shown")
     a = ap.parse_args(argv)
     if a.due_out and not a.project:
         ap.error("--due-out needs --project")
     if a.under and not a.due:
         ap.error("--under needs --due")
-    if (a.business_checks or a.approve_business_checks) and not a.project:
-        ap.error("--business-checks and --approve-business-checks need --project")
-    if (a.business_checks or a.approve_business_checks) and os.environ.get("RETRO_HEADLESS") == "1":
+    business = a.business_checks or a.list_business_checks or a.approve_business_checks
+    if business and not a.project:
+        ap.error("the business-check flags need --project")
+    if a.approve_business_checks != bool(a.sha256):
+        ap.error("--approve-business-checks and --sha256 go together")
+    if business and os.environ.get("RETRO_HEADLESS") == "1":
         print(json.dumps({"error": "business checks run only in a session the owner started, never headless"}))
         return 2
+    if a.list_business_checks:
+        return list_business_checks(os.path.realpath(a.project))
     if a.approve_business_checks:
-        return approve_business_checks(os.path.realpath(a.project))
+        return approve_business_checks(os.path.realpath(a.project), a.sha256)
     for target in (a.out, a.due_out and str(Path(a.due_out) / overlay.DUE_FILE)):
         problem = target and out_problem(target)
         if problem:
