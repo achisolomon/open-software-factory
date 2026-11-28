@@ -671,10 +671,35 @@ class ExpansionAfterTheHookTests(ProjectFixture):
                               'tofu "$(echo state)" rm x', 'terraform -chdir=infra/dev "$SUB"'])
         self.assert_silent(['terraform -chdir=infra/dev plan -var="x=$Y"'])
 
-    def test_run_time_text_values_stay_silent_314(self):
-        self.assert_silent(['gh issue comment 12 --body "$(cat notes.md)"', 'gh issue create --title "$T" --body "$B"',
-                            'gh issue create --title="$T" -b x',
-                            'gh api repos/{owner}/{repo}/issues -f body="$B" -f title=x'])
+    def test_run_time_text_values_ask_314(self):
+        self.assert_unparsed(['gh issue comment 5 --body "$(cat f)"', 'gh issue comment 12 --body "$(cat notes.md)"',
+                              'gh issue create --title "$T" --body "$B"', 'gh issue create --title="$T" -b x',
+                              'gh api repos/{owner}/{repo}/issues -f body="$B" -f title=x'])
+
+    HEREDOC_COMMENT = "gh issue comment 5 --body-file - <<'EOF'\nsee $(echo merge) and `date`\nEOF"
+
+    def test_body_file_stays_silent_314(self):
+        self.assert_silent(["gh issue comment 5 --body-file notes.md", "gh issue comment 5 -F notes.md",
+                            self.HEREDOC_COMMENT])
+        tokens, bodies, subs, _, dynamic = gate.lex_marked(self.HEREDOC_COMMENT)
+        self.assertEqual(bodies, [("see $(echo merge) and `date`\n", True)])  # the body is not a word of gh
+        self.assertEqual((subs, dynamic), ([], set()))
+
+    def test_r4_s1_payloads_ask_314(self):
+        """Security round 4, R4-S1: gh's parser reads a flag word as an earlier flag's value, a quoted "$@" as several
+        words, and -f as a bool on some commands, so no run-time word in gh is exempt."""
+        self.assert_unparsed(['gh pr --subject -b "$(echo merge)" 12 --admin',
+                              'gh api --jq -f "$X" repos/o/r/pulls/12/merge',
+                              'gh api repos/o/r/pulls/12/merge --jq "$@"',
+                              'gh api repos/o/r/pulls/12/merge --jq "${@}"',
+                              'gh api repos/o/r/pulls/12/merge --jq "${a[@]}"',
+                              'gh api repos/o/r/pulls/12/merge --jq "${!p@}"',
+                              'gh pr --admin -b "$(echo merge)" 12 --squash',
+                              'gh pr edit 12 --title -t "$(printf %s --base=main)"',
+                              'gh workflow --title -t "$(echo run)" deploy.yml',
+                              'gh label create bug -f "$X"', 'gh pr checkout 12 -f "$X"'])
+        self.assert_unparsed(['X=-XPUT; gh api --jq -f "$X" repos/o/r/pulls/12/merge',
+                              'set -- x -XPUT; gh api repos/o/r/pulls/12/merge --jq "$@"'])
 
 
 class ProjectBoundaryTests(ProjectFixture):

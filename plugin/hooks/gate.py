@@ -118,9 +118,6 @@ GH_API_VALUE = {"--method", "--header", "--raw-field", "--field", "--input", "--
                 "--hostname", "--cache"}
 GH_API_BOOL = {"--include", "--paginate", "--slurp", "--silent", "--verbose", "--help"}
 GH_API_BODY = {"--raw-field", "--field", "--input"}  # any of these makes gh send POST unless a method is given
-# gh flags whose value is only text: a run-time value there cannot change which rule applies
-GH_TEXT_FLAGS = {"-b", "--body", "-t", "--title", "--subject", "-F", "--body-file", "-f", "--field", "--raw-field",
-                 "-q", "--jq", "--template", "-S", "--search"}
 API_ISSUES = re.compile(r"repos/[^/]+/[^/]+/issues(?:/.*)?", re.S)
 API_PLACEHOLDERS = ("{owner}", "{repo}", "{branch}")  # gh fills these in itself; the shell leaves them alone
 CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list"}
@@ -1125,17 +1122,6 @@ def command_name(word):
     return CLI_ALIASES.get(name, name)
 
 
-def run_time_value(name, args, k):
-    """True when the run-time word args[k] cannot pick the rule: for gh, the whole value of a text flag; for terraform
-    and tofu, a flag word (an unquoted one is already marked)."""
-    word = args[k]
-    if name != "gh":
-        return word.startswith("-")
-    name_part, equals, _ = word.partition("=")
-    return (k > 0 and args[k - 1] in GH_TEXT_FLAGS) or (bool(equals) and name_part.startswith("--")
-                                                         and name_part in GH_TEXT_FLAGS)
-
-
 def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False):
     findings = []
     words, assigns = unwrap(words, ctx, depth, findings)
@@ -1156,9 +1142,11 @@ def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False):
             a in marked and not (a == endpoint and plain_endpoint(a)) for a in args)):
         findings.append(("ask", what[:120], UNPARSED))  # a brace or glob can add a flag or pick the rule at run time
     dynamic = state.get("dynamic") or set()
+    # A word filled in at run time can pick the rule: in gh any such word asks, because gh's parser can read a value
+    # word as a flag or a positional (#314). terraform and tofu flag words (an unquoted one is already marked) pass.
     if name in ("gh", "terraform", "tofu") and any(
-            a in dynamic and not run_time_value(name, args, k) for k, a in enumerate(args)):
-        findings.append(("ask", what[:120], UNPARSED))  # a word filled in at run time can pick the rule
+            a in dynamic and (name == "gh" or not a.startswith("-")) for a in args):
+        findings.append(("ask", what[:120], UNPARSED))
     if subagent in GH_ONLY and name != "gh":
         findings.append(("deny", what, GH_ONLY_WHY))
     first = (positionals(args)[:1] or [""])[0]
