@@ -33,8 +33,10 @@ FACTS = "docs/architecture/project-facts.md"
 # Variables the hooks read, blanked so the developer's own environment cannot change a verdict.
 BLANK_ENV = dict.fromkeys(("PGHOST", "PGHOSTADDR", "PGSERVICE", "MYSQL_HOST", "DATABASE_URL", "GH_REPO", "GH_HOST",
                            "DOCKER_HOST", "DOCKER_CONTEXT", "TF_CLI_ARGS", "TF_CLI_ARGS_apply", "TF_DATA_DIR",
-                           "TF_WORKSPACE", "CLAUDE_PROJECT_DIR", "TMPDIR", "FAKE_GH_SLEEP", "FAKE_GH_FAIL",
-                           "FAKE_GH_CONTENTS_FAIL", "FAKE_GH_CONTENTS_SLEEP", "FAKE_GH_DEFAULT_FAIL"), "")
+                           "TF_WORKSPACE", "CLAUDE_PROJECT_DIR", "TMPDIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME",
+                           "FAKE_GH_SLEEP", "FAKE_GH_FAIL", "FAKE_GH_CONTENTS_FAIL", "FAKE_GH_CONTENTS_SLEEP",
+                           "FAKE_GH_DEFAULT_FAIL", "FAKE_GH_SOCKET", "FAKE_GH_SOCKET_FAIL", "FAKE_GH_LOG",
+                           "FAKE_TF_LOG"), "")
 DEFAULT_PROD = "branch:main, tag:*, dir:infra/prod, workspace:prod"
 DEFAULT_NONPROD = "branch:dev, branch:*, dir:infra/dev, workspace:dev"
 MERGE = "gh pr merge 12 --squash --match-head-commit abc123"
@@ -42,9 +44,16 @@ APPLY = "terraform -chdir=infra/dev apply tfplan"
 MAIN_TF = (FIXTURES / "main.tf").read_text()  # the code the golden dev and override plans were made from
 DEV_CONFIG = {"path": "dev.tfstate", "workspace_dir": None}
 NO_DELETE_PLAN = {"resource_changes": [{"change": {"actions": ["no-op"]}}, {"change": {"actions": ["update"]}}]}
+# FAKE_GH_SOCKET and FAKE_GH_SOCKET_FAIL name the exact `config get` argument string that prints a socket or fails.
 FAKE_GH = """#!/bin/sh
+[ -n "$FAKE_GH_LOG" ] && printf '%s\\n' "$*" >> "$FAKE_GH_LOG"
 [ -n "$FAKE_GH_SLEEP" ] && exec sleep "$FAKE_GH_SLEEP"
 [ -n "$FAKE_GH_FAIL" ] && exit 1
+if [ "$1 $2" = "config get" ]; then
+  [ "$*" = "$FAKE_GH_SOCKET_FAIL" ] && exit 1
+  [ "$*" = "$FAKE_GH_SOCKET" ] && echo /tmp/s
+  exit 0
+fi
 if [ "$1 $2" = "pr view" ]; then cat "$FAKE_GH_JSON"; exit 0; fi
 if [ "$1" = "api" ]; then
   case "$*" in
@@ -61,6 +70,7 @@ echo "unexpected: $*" >&2
 exit 1
 """
 FAKE_TF = """#!/bin/sh
+[ -n "$FAKE_TF_LOG" ] && printf '%s\\n' "$*" >> "$FAKE_TF_LOG"
 case "$*" in *" show -json "*) cat "$FAKE_TF_JSON";; *) exit 1;; esac
 """
 
@@ -234,7 +244,7 @@ class ProjectFixture(unittest.TestCase):
         cls.view_file, cls.plan_file = cls.base / "view.json", cls.base / "plan.json"
         cls.facts_file, cls.default_file = cls.base / "facts.md", cls.base / "default.txt"
         cls.env = {**os.environ, **BLANK_ENV, "PATH": f"{cls.bin}{os.pathsep}{os.environ['PATH']}",
-                   "CLAUDE_PROJECT_DIR": str(cls.base), "FAKE_GH_JSON": str(cls.view_file),
+                   "CLAUDE_PROJECT_DIR": str(cls.project), "FAKE_GH_JSON": str(cls.view_file),
                    "FAKE_TF_JSON": str(cls.plan_file), "FAKE_GH_FACTS": str(cls.facts_file),
                    "FAKE_GH_DEFAULT": str(cls.default_file)}
 
@@ -304,6 +314,17 @@ class ProjectFixture(unittest.TestCase):
 
     def set_view(self, view):
         self.view_file.write_text(json.dumps(view))
+
+    def worktree(self):
+        """A new linked worktree inside the project folder, where Claude Code puts session worktrees."""
+        path = self.project / ".claude" / "worktrees" / f"wt-{time.monotonic_ns()}"
+        self.git("worktree", "add", "-q", "-b", path.name, str(path))
+        return path
+
+    def logged(self, name):
+        """A fresh call log for the fake `gh` or `terraform`: (env to pass, a function that reads the lines)."""
+        log = self.base / f"{name}-{time.monotonic_ns()}.log"
+        return {f"FAKE_{name.upper()}_LOG": str(log)}, lambda: log.read_text().splitlines() if log.exists() else []
 
     def classify(self, command, cwd=None, env=None, payload=None):
         words = approvals.single_simple_command(command)
@@ -490,8 +511,7 @@ class TerraformTests(ProjectFixture):
                 self.assertIsNone(self.gate_says(command))
 
     def test_the_apply_is_allowed_from_a_worktree_cwd_252(self):
-        worktree = self.base / f"wt-{time.monotonic_ns()}"
-        self.git("worktree", "add", "-q", "-b", worktree.name, str(worktree))
+        worktree = self.worktree()
         self.install_golden(worktree / "infra" / "dev")
         self.assert_non_prod(APPLY, cwd=worktree)
 
@@ -996,8 +1016,7 @@ class ResolvedProgramMinorsTests(ProjectFixture):
         local = self.project / "localbin"
         local.mkdir(exist_ok=True)
         shutil.copy(self.bin / "gh", local / "gh")
-        worktree = self.base / f"wt-{time.monotonic_ns()}"
-        self.git("worktree", "add", "-q", "-b", worktree.name, str(worktree))
+        worktree = self.worktree()
         env = {"PATH": f"{local}{os.pathsep}{self.env['PATH']}"}
         self.assertIn("resolves inside", self.assert_prod(MERGE, cwd=worktree, env=env))
 
@@ -1009,39 +1028,58 @@ class ResolvedProgramMinorsTests(ProjectFixture):
 
 
 class ExtraPayloadTests(ProjectFixture):
-    """Item 26: the extra payloads from the T-022 verify run; each must give approvals silence and a gate ask."""
+    """Items 26 and 40: the extra payloads from the T-022 verify run. Each gives approvals silence and a gate ask, for
+    its own cause: a case `classify` sees returns a prod reason holding the expected text, a case
+    `single_simple_command` refuses (expected text None) never reaches classify, and the gate ask names its reason."""
 
-    def assert_both_stay_silent_or_ask(self, cases):
-        for label, command in cases.items():
-            with self.subTest(case=label):
-                self.assertIsNone(self.approvals_says(command), label)
-                self.assertEqual(self.gate_says(command), "ask", label)
+    def assert_case(self, label, command, prod_reason, gate_reason):
+        with self.subTest(case=label):
+            words = approvals.single_simple_command(command)
+            if prod_reason is None:
+                self.assertIsNone(words, label)
+            else:
+                verdict, reason = approvals.classify(words, str(self.project), self.env, {})
+                self.assertEqual(verdict, "prod", label)
+                self.assertIn(prod_reason, reason, label)
+            self.assertIsNone(self.approvals_says(command), label)
+            result = self.run_hook("gate.py", command)
+            self.assertEqual(decision_of(result), "ask", label)
+            self.assertIn(gate_reason, reason_of(result), label)
+
+    def assert_cases(self, cases):
+        for label, (command, prod_reason, gate_reason) in cases.items():
+            self.assert_case(label, command, prod_reason, gate_reason)
 
     def test_extra_merge_payloads_ask(self):
-        self.assert_both_stay_silent_or_ask({
-            "compound with trailing command": MERGE + " ; ls",
-            "newline compound": MERGE + "\nrm -rf x",
-            "env prefix GH_TOKEN": "GH_TOKEN=x " + MERGE,
-            "env wrapper": "env -i " + MERGE,
-            "time wrapper": "time " + MERGE,
-            "nohup wrapper": "nohup " + MERGE,
-            "non-prod base with --admin": "gh pr merge 12 --admin --match-head-commit abc123",
-            "quoted --admin": MERGE + " '--admin'",
-            "double dash then flag": MERGE + " -- --admin",
-            "global -R before pr": "gh -R x/y pr merge 12 --match-head-commit abc123",
-            "global --repo= before pr": "gh --repo=x/y pr merge 12 --match-head-commit abc123",
-            "alias-looking mm": "gh mm 12 --match-head-commit abc123",
-            "combined short flags": "gh pr merge 12 -sd --match-head-commit abc123",
-            "-Ro/r glued": MERGE + " -Rx/y",
-            "repeated head flag": MERGE + " --match-head-commit def456",
-            "--disable-auto": MERGE + " --disable-auto",
-            "delete-branch=false": MERGE + " --delete-branch=false",
-            "redirect": MERGE + " > /dev/null",
-            "subshell": "(" + MERGE + ")",
-            "background": MERGE + " &",
-            "backslash newline continuation then flag": MERGE + " \\\n --admin",
-            "variable in arg": MERGE + " $EXTRA",
-            "process substitution": MERGE + " <(echo x)",
+        flag = "is not on the allowed list"
+        self.assert_cases({
+            "compound with trailing command": (MERGE + " ; ls", None, gate.EXTERNAL),
+            "newline compound": (MERGE + "\nrm -rf x", None, gate.EXTERNAL),
+            "env prefix GH_TOKEN": ("GH_TOKEN=x " + MERGE, None, gate.EXTERNAL),
+            "env wrapper": ("env -i " + MERGE, None, gate.EXTERNAL),
+            "time wrapper": ("time " + MERGE, None, gate.EXTERNAL),
+            "nohup wrapper": ("nohup " + MERGE, None, gate.EXTERNAL),
+            "non-prod base with --admin": ("gh pr merge 12 --admin --match-head-commit abc123", f"`--admin` {flag}",
+                                           gate.EXTERNAL),
+            "quoted --admin": (MERGE + " '--admin'", f"`--admin` {flag}", gate.EXTERNAL),
+            "double dash then flag": (MERGE + " -- --admin", f"`--` {flag}", gate.EXTERNAL),
+            "global -R before pr": ("gh -R x/y pr merge 12 --match-head-commit abc123", "only `gh pr merge`",
+                                    gate.EXTERNAL),
+            "global --repo= before pr": ("gh --repo=x/y pr merge 12 --match-head-commit abc123", "only `gh pr merge`",
+                                         gate.EXTERNAL),
+            "alias-looking mm": ("gh mm 12 --match-head-commit abc123", "only `gh pr merge`", gate.UNPARSED),
+            "combined short flags": ("gh pr merge 12 -sd --match-head-commit abc123", f"`-sd` {flag}", gate.EXTERNAL),
+            "-Ro/r glued": (MERGE + " -Rx/y", f"`-Rx/y` {flag}", gate.EXTERNAL),
+            "repeated head flag": (MERGE + " --match-head-commit def456", "repeated or empty", gate.EXTERNAL),
+            "--disable-auto": (MERGE + " --disable-auto", f"`--disable-auto` {flag}", gate.EXTERNAL),
+            "delete-branch=false": (MERGE + " --delete-branch=false", f"`--delete-branch=false` {flag}",
+                                    gate.EXTERNAL),
+            "redirect": (MERGE + " > /dev/null", None, gate.EXTERNAL),
+            "subshell": ("(" + MERGE + ")", None, gate.EXTERNAL),
+            "background": (MERGE + " &", None, gate.EXTERNAL),
+            "backslash newline continuation then flag": (MERGE + " \\\n --admin", f"`--admin` {flag}", gate.EXTERNAL),
+            "variable in arg": (MERGE + " $EXTRA", None, gate.EXTERNAL),
+            "process substitution": (MERGE + " <(echo x)", None, gate.EXTERNAL),
         })
 
     def test_extra_apply_payloads_ask(self):
@@ -1056,43 +1094,278 @@ class ExtraPayloadTests(ProjectFixture):
         if dirlink.is_symlink():
             dirlink.unlink()
         dirlink.symlink_to(self.project / "infra" / "prod")
-        self.assert_both_stay_silent_or_ask({
-            "symlinked plan outside": "terraform -chdir=infra/dev apply linkplan",
-            "symlinked dir into prod": "terraform -chdir=infra/devlink apply tfplan",
-            "-replace": "terraform -chdir=infra/dev apply -replace=x tfplan",
-            "-target": "terraform -chdir=infra/dev apply -target=x tfplan",
-            "env prefix": "TF_VAR_x=1 " + APPLY,
-            "chained workspace": "terraform -chdir=infra/dev workspace select prod; " + APPLY,
-            "-chdir space form [Test Nit 1]": "terraform -chdir infra/prod apply tfplan",
-            "-chdir twice": "terraform -chdir=infra/dev -chdir=infra/prod apply tfplan",
-            "dotdot dir to prod": "terraform -chdir=infra/dev/../prod apply tfplan",
-            "two plans": APPLY + " tfplan",
-            "-state flag": "terraform -chdir=infra/dev apply -state=x tfplan",
+        flag = "is not on the allowed list"
+        self.assert_cases({
+            "symlinked plan outside": ("terraform -chdir=infra/dev apply linkplan", "not a file inside", gate.EXTERNAL),
+            "symlinked dir into prod": ("terraform -chdir=infra/devlink apply tfplan", "matches the Prod dir",
+                                        gate.EXTERNAL),
+            "-replace": ("terraform -chdir=infra/dev apply -replace=x tfplan", f"`-replace=x` {flag}", gate.EXTERNAL),
+            "-target": ("terraform -chdir=infra/dev apply -target=x tfplan", f"`-target=x` {flag}", gate.EXTERNAL),
+            "env prefix": ("TF_VAR_x=1 " + APPLY, None, gate.EXTERNAL),
+            "chained workspace": ("terraform -chdir=infra/dev workspace select prod; " + APPLY, None, gate.EXTERNAL),
+            "-chdir space form [Test Nit 1]": ("terraform -chdir infra/prod apply tfplan", "not `[-chdir=DIR] apply`",
+                                               gate.EXTERNAL),
+            "-chdir twice": ("terraform -chdir=infra/dev -chdir=infra/prod apply tfplan", "not `[-chdir=DIR] apply`",
+                             gate.EXTERNAL),
+            "dotdot dir to prod": ("terraform -chdir=infra/dev/../prod apply tfplan", "matches the Prod dir",
+                                   gate.EXTERNAL),
+            "two plans": (APPLY + " tfplan", "exactly one saved plan", gate.EXTERNAL),
+            "-state flag": ("terraform -chdir=infra/dev apply -state=x tfplan", f"`-state=x` {flag}", gate.EXTERNAL),
         })
 
     def test_guarded_paths_and_odd_views_ask(self):
-        for label, change in {
-            "upper workflows": {"files": [{"path": ".GITHUB/Workflows/x.yml"}]},
-            "claude dir": {"files": [{"path": ".claude/hooks/a.py"}]},
-            "facts file in capitals": {"files": [{"path": "docs/architecture/PROJECT-FACTS.md"}]},
-            "base empty": {"baseRefName": ""},
-            "base null": {"baseRefName": None},
-            "checks null": {"statusCheckRollup": None},
-            "isCrossRepository missing": {"isCrossRepository": None},
-            "isDraft missing": {"isDraft": None},
-            "check StatusContext failure": {"statusCheckRollup": [{"__typename": "StatusContext",
-                                                                   "state": "FAILURE"}]},
-            "check StatusContext pending": {"statusCheckRollup": [{"__typename": "StatusContext",
-                                                                   "state": "PENDING"}]},
-            "mixed good and bad": {"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"},
-                                                         {"status": "COMPLETED", "conclusion": "CANCELLED"}]},
-            "timed out check": {"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "TIMED_OUT"}]},
-            "action required": {"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "ACTION_REQUIRED"}]},
+        checks = "a check is failing or still pending"
+        for label, (change, prod_reason) in {
+            "upper workflows": ({"files": [{"path": ".GITHUB/Workflows/x.yml"}]}, "guarded file"),
+            "claude dir": ({"files": [{"path": ".claude/hooks/a.py"}]}, "guarded file"),
+            "facts file in capitals": ({"files": [{"path": "docs/architecture/PROJECT-FACTS.md"}]}, "guarded file"),
+            "base empty": ({"baseRefName": ""}, "the PR base ``"),
+            "base null": ({"baseRefName": None}, "the PR base ``"),
+            "checks null": ({"statusCheckRollup": None}, "has no checks"),
+            "isCrossRepository missing": ({"isCrossRepository": None}, "comes from a fork"),
+            "isDraft missing": ({"isDraft": None}, "is a draft"),
+            "check StatusContext failure": ({"statusCheckRollup": [{"__typename": "StatusContext",
+                                                                    "state": "FAILURE"}]}, checks),
+            "check StatusContext pending": ({"statusCheckRollup": [{"__typename": "StatusContext",
+                                                                    "state": "PENDING"}]}, checks),
+            "mixed good and bad": ({"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"},
+                                                          {"status": "COMPLETED", "conclusion": "CANCELLED"}]}, checks),
+            "timed out check": ({"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "TIMED_OUT"}]}, checks),
+            "action required": ({"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "ACTION_REQUIRED"}]},
+                                checks),
         }.items():
-            with self.subTest(case=label):
-                self.set_view(pr_view(**change))
-                self.assertIsNone(self.approvals_says(MERGE), label)
-                self.assertEqual(self.gate_says(MERGE), "ask", label)
+            self.set_view(pr_view(**change))
+            self.assert_case(label, MERGE, prod_reason, gate.EXTERNAL)
+
+
+class GateAsksFixture(ProjectFixture):
+    """Gate-only checks: every command is a string fed to gate.py, never run in a shell."""
+
+    def assert_gate_asks(self, commands, why):
+        for command in commands:
+            with self.subTest(command=command):
+                result = self.run_hook("gate.py", command)
+                self.assertEqual(decision_of(result), "ask", command)
+                self.assertIn(why, reason_of(result), command)
+
+    def assert_gate_silent(self, commands):
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIsNone(self.gate_says(command), command)
+
+
+class GhApiWriteTests(GateAsksFixture):
+    """Item 28 [301, A1, A2]: gh api flags read as pflag reads them; only reads, issue writes and queries pass."""
+
+    MERGE_ENDPOINT = "repos/{owner}/{repo}/pulls/12/merge"
+
+    def test_any_graphql_mutation_asks_301(self):
+        commands = []
+        for name in ("createCommitOnBranch", "updateRef", "updateRefs", "createRef", "deleteRef", "mergeBranch",
+                     "updateBranchProtectionRule", "addComment", "mergePullRequest"):
+            query = f"-f query='mutation {{ {name}(input: {{}}) {{ clientMutationId }} }}'"
+            commands += [f"gh api graphql {query}", f"gh api graphql -X GET {query}", f"gh api /graphql {query}",
+                         f"gh api https://api.github.com/graphql {query}"]
+        self.assert_gate_asks(commands, gate.EXTERNAL)
+
+    def test_graphql_reads_stay_silent_301(self):
+        self.assert_gate_silent(["gh api graphql -f query='query { viewer { login } }'",
+                                 "gh api graphql -f query='query($o: String!) { repository(owner: $o, name: \"r\") "
+                                 "{ id } }' -F o=x"])
+
+    def test_method_spellings_pflag_accepts_ask_301(self):
+        spellings = ("-X=PUT", "-XPUT", "--method=PUT", "-iXPUT", "-X PUT -H -XGET", "-X put")
+        self.assert_gate_asks([f"gh api {s} {self.MERGE_ENDPOINT}" for s in spellings], gate.EXTERNAL)
+        for spelling in spellings:
+            with self.subTest(spelling=spelling):
+                flags, endpoint = gate.gh_api_call(spelling.split() + [self.MERGE_ENDPOINT])
+                self.assertEqual(([v for n, v in flags if n == "--method"][-1].upper(), endpoint),
+                                 ("PUT", self.MERGE_ENDPOINT))
+
+    def test_post_outside_issues_asks_even_with_an_issues_suffix_301(self):
+        self.assert_gate_asks(["gh api repos/{owner}/{repo}/merges?/issues -f base=main -f head=x",
+                               "gh api repos/{owner}/{repo}/merges#/issues -f base=main",
+                               "gh api repos/{owner}/{repo}/git/refs -f ref=x",
+                               "gh api -X PUT repos/{owner}/{repo}/contents/x",
+                               "gh api -X PATCH repos/{owner}/{repo}/git/refs/heads/main",
+                               "gh api -X PUT repos/{owner}/{repo}/branches/main/protection",
+                               "gh api repos/{owner}/{repo}/rulesets -f name=x"], gate.EXTERNAL)
+
+    def test_issue_writes_and_reads_stay_silent_301(self):
+        self.assert_gate_silent(["gh api repos/{owner}/{repo}/issues -f title=x",
+                                 "gh api repos/{owner}/{repo}/issues/12/comments -f body=x",
+                                 "gh api repos/o/r/issues?state=open", "gh api repos/{owner}/{repo}/pulls"])
+
+    def test_method_override_asks_301(self):
+        self.assert_gate_asks(["gh api -H 'X-HTTP-Method-Override: PUT' repos/{owner}/{repo}/pulls/12",
+                               "gh api repos/{owner}/{repo}/pulls/12?_method=PUT -X POST"], gate.EXTERNAL)
+
+    def test_unknown_gh_api_flag_asks_301(self):
+        self.assert_gate_asks(["gh api -Z x repos/o/r", "gh api --bogus repos/o/r"], gate.UNPARSED)
+
+
+class DynamicGraphqlTests(GateAsksFixture):
+    """Item 29 [298]: GraphQL query text the shell fills in at run time cannot be read, so it asks."""
+
+    def test_lex_marked_dynamic_indexes_298(self):
+        text = r"""a "$b" '$c' $'\x24d' $(e) `f`"""
+        self.assertEqual(gate.lex_marked(text)[4], {1, 4, 5})
+        self.assertEqual(len(gate.lex(text)), 3)
+
+    def test_graphql_query_from_a_substitution_or_variable_asks_298(self):
+        self.assert_gate_asks(['gh api graphql -f query="$(cat q.graphql)"', 'gh api graphql -f query="$Q"',
+                               "gh api graphql -f query=$Q", "gh api graphql -F query=`cat q`",
+                               'gh api graphql --raw-field="query=$Q"', 'gh api graphql -fquery="$Q"'], gate.EXTERNAL)
+
+    def test_single_quoted_graphql_variables_stay_silent_298(self):
+        self.assert_gate_silent(["gh api graphql -f query='query($o: String!) { repository(owner: $o, name: \"r\") "
+                                 "{ id } }' -F o=x"])
+
+
+class MarkedWordsAnywhereTests(GateAsksFixture):
+    """Item 30 [279, gate part]: a word the shell rewrites anywhere in gh, terraform or tofu asks."""
+
+    def test_marked_words_anywhere_in_gh_or_terraform_ask_279(self):
+        self.assert_gate_asks(["gh api -X {PUT,} repos/o/r/pulls/12/merge", "gh api {-Fquery=@m.graphql,graphql}",
+                               "gh pr -R o/r -R o/r {merge,} 12 --admin", MERGE + " -t x -b y {--admin,}",
+                               "terraform -chdir=infra/dev apply -auto-approve -no-color -lock=false tfplan {-destroy,}",
+                               "gh api repos/o/r/pulls/{1,2}", "gh api 'repos/o/r/contents/'*", MERGE + " -t a=~/x"],
+                              gate.UNPARSED)
+        self.assertIsNone(self.approvals_says(MERGE + " -t a=~/x"))
+        self.assertEqual(gate.lex_marked("a=~/x b:~/y c=d~ 'e=~'")[3], {0, 1})
+
+    def test_api_placeholders_and_query_marks_stay_silent_279(self):
+        self.assert_gate_silent(["gh api repos/{owner}/{repo}/pulls", "gh api repos/{owner}/{repo}/issues?state=open",
+                                 "gh api 'repos/o/r/pulls/{1,2}'"])
+
+
+class OriginFromRootTests(GateAsksFixture):
+    """Item 31 [302]: the repo whose facts are read is the factory root's raw origin, never the cwd's."""
+
+    def nested_repo(self, marker):
+        """`sub/x` in the project: its own git repo with origin o/permissive, and, with `marker`, its own factory
+        marker and permissive facts."""
+        nested = self.project / "sub" / "x"
+        nested.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, self.project / "sub")
+        if marker:
+            (nested / "docs" / "factory").mkdir(parents=True)
+            (nested / "docs" / "factory" / "status.md").write_text("# Status\n")
+            (nested / FACTS).parent.mkdir(parents=True)
+            (nested / FACTS).write_text(self.facts_text("tag:*", "branch:*, branch:main, dir:*"))
+        self.git("init", "-q", cwd=nested)
+        self.git("remote", "add", "origin", "https://github.com/o/permissive.git", cwd=nested)
+        return nested
+
+    def test_a_nested_repo_with_its_own_facts_is_not_a_root_302(self):
+        nested = self.nested_repo(marker=True)
+        env, calls = self.logged("gh")
+        for command in (MERGE, "terraform -chdir=../../infra/prod apply tfplan"):
+            with self.subTest(command=command):
+                self.assertIn("project's repo", self.assert_prod(command, cwd=nested, env=env))
+                self.assertIsNone(self.approvals_says(command, cwd=nested, env=env))
+                self.assertEqual(self.gate_says(command, cwd=nested, env=env), "ask")
+        self.assertFalse([line for line in calls() if "o/permissive" in line])
+
+    def test_the_apply_reads_the_facts_of_the_root_origin_302(self):
+        nested = self.nested_repo(marker=False)
+        env, calls = self.logged("gh")
+        self.assertIn("Prod dir", self.assert_prod("terraform -chdir=../../infra/prod apply tfplan", cwd=nested,
+                                                   env=env))
+        self.assert_non_prod("terraform -chdir=../../infra/dev apply tfplan", cwd=nested, env=env)
+        api_calls = [line for line in calls() if line.startswith("api ")]
+        self.assertTrue(api_calls)
+        self.assertTrue(all("repos/o/r" in line and "permissive" not in line for line in api_calls), api_calls)
+
+    def test_origin_rewrites_do_not_move_the_facts_repo_302(self):
+        rewrite = "url.https://github.com/o/permissive.insteadOf"
+        self.git("config", rewrite, "https://github.com/o/r")
+        self.addCleanup(self.git, "config", "--unset-all", rewrite)
+        env, calls = self.logged("gh")
+        self.assert_non_prod(APPLY, env=env)
+        self.assert_non_prod(MERGE, env=env)
+        self.assertFalse([line for line in calls() if "permissive" in line])
+        self.git("config", "--add", "remote.origin.url", "https://github.com/o/r2.git")
+        self.addCleanup(self.git, "config", "--replace-all", "remote.origin.url", "https://github.com/o/r.git")
+        self.assertIn("origin repo cannot be read", self.assert_prod(MERGE))
+        self.assertIn("origin repo cannot be read", self.assert_prod(APPLY))
+
+    def test_a_linked_worktree_shares_the_project_common_dir_302(self):
+        worktree = self.worktree()
+        self.install_golden(worktree / "infra" / "dev")
+        for project_dir in (self.project, worktree):
+            with self.subTest(project_dir=project_dir):
+                env = {"CLAUDE_PROJECT_DIR": str(project_dir)}
+                self.assert_non_prod(MERGE, cwd=worktree, env=env)
+                self.assert_non_prod(APPLY, cwd=worktree, env=env)
+
+    def test_remote_and_config_rewrites_ask_302(self):
+        self.assert_gate_asks(["git remote add up x", "git remote set-url origin x", "git remote rename origin o2",
+                               "git remote remove origin", "git remote set-head origin main",
+                               "git -C sub/x remote add origin x", "git config remote.origin.url x",
+                               "git config --global url.a.insteadOf b", "git config --add include.path x",
+                               "git config set remote.origin.url x", "git config --unset remote.origin.url"],
+                              gate.REMOTE_CONFIG)
+        self.assert_gate_asks(["gh repo set-default o/x"], gate.EXTERNAL)
+        self.assert_gate_silent(["git remote -v", "git remote get-url origin", "git config --get remote.origin.url",
+                                 "git config user.name", "git config --list --show-origin",
+                                 "git config get user.email"])
+
+
+class GhTransportTests(GateAsksFixture):
+    """Item 32 [304]: gh must talk to GitHub itself, not through a socket or a config the session can write."""
+
+    def test_a_gh_unix_socket_is_prod_304(self):
+        for setting in ("FAKE_GH_SOCKET", "FAKE_GH_SOCKET_FAIL"):
+            for call in ("config get http_unix_socket", "config get -h github.com http_unix_socket"):
+                gh_env, gh_calls = self.logged("gh")
+                tf_env, tf_calls = self.logged("tf")
+                env = {setting: call, **gh_env, **tf_env}
+                with self.subTest(setting=setting, call=call):
+                    for command in (MERGE, APPLY):
+                        self.assertIn("local socket", self.assert_prod(command, env=env))
+                    self.assertFalse([line for line in gh_calls() if line.startswith(("pr view", "api "))])
+                    self.assertEqual(tf_calls(), [])
+
+    def test_a_gh_config_dir_inside_the_project_is_prod_304(self):
+        for name in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME"):
+            with self.subTest(name=name):
+                self.assertIn(f"`{name}` points inside", self.assert_prod(MERGE, env={name: str(self.project / ".gh")}))
+                self.assertIn(f"`{name}` points inside", self.assert_prod(APPLY, env={name: str(self.project / ".gh")}))
+        self.temp_roots.return_value = [str(self.base / "scratch")]
+        self.assertIn("points inside", self.assert_prod(MERGE, env={"GH_CONFIG_DIR": str(self.base / "scratch/gh")}))
+        self.assert_non_prod(MERGE, env={"GH_CONFIG_DIR": str(self.base / "gh-config")})
+
+    def test_gh_config_set_asks_and_reads_stay_silent_304(self):
+        self.assert_gate_asks(["gh config set http_unix_socket /x", "gh config set -h github.com git_protocol ssh"],
+                              gate.EXTERNAL)
+        self.assert_gate_silent(["gh config get editor", "gh config list"])
+
+
+class CmdShellUnwrapTests(ProjectFixture):
+    """Item 33 [300]: shell options that take a value, and a bare entry given by its path."""
+
+    def test_shell_options_with_values_still_match_300(self):
+        self.write_facts(self.facts_text("cmd:`./scripts/promote prod`", "branch:main"))
+        for command in ("bash -o pipefail scripts/promote prod", "bash -O extglob scripts/promote prod",
+                        "bash --rcfile x scripts/promote prod", "bash +x scripts/promote prod",
+                        "zsh -eo pipefail ./scripts/promote prod", "bash -- scripts/promote prod"):
+            with self.subTest(command=command):
+                self.assertEqual(self.gate_says(command), "ask")
+        self.assertIsNone(self.gate_says("bash -o pipefail scripts/promote dev"))
+
+    def test_a_path_qualified_bare_entry_matches_300(self):
+        tool = self.bin / "deploytool"  # on PATH, outside the project
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+        self.addCleanup(tool.unlink)
+        other = self.project / "other" / "deploytool"
+        other.parent.mkdir(exist_ok=True)
+        other.write_text("#!/bin/sh\nexit 0\n")
+        self.addCleanup(shutil.rmtree, other.parent)
+        self.write_facts(self.facts_text("cmd:`deploytool prod`", "branch:main"))
+        self.assertEqual(self.gate_says(f"{os.path.realpath(tool)} prod"), "ask")
+        self.assertIsNone(self.gate_says("./other/deploytool prod"))
 
 
 if __name__ == "__main__":

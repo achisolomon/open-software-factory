@@ -39,7 +39,8 @@ EXTERNAL = "irreversible or external (contract rule 9.7)"
 LOCAL = "a local destructive action (contract rule 9.12)"
 UNPARSED = "a command the gate could not fully parse, so it asks (contract rule 9.7)"
 PROD_COMMAND = "a command the project facts list under Prod targets (contract rule 9.7)"
-PIPED_SHELL ="a shell running commands from a pipe the gate cannot read (contract rule 9.7)"
+PIPED_SHELL = "a shell running commands from a pipe the gate cannot read (contract rule 9.7)"
+REMOTE_CONFIG = "a change to where git or gh sends requests, which the approvals check relies on (contract rule 9.7)"
 
 OP_CHARS = set(";&|()<>")
 OP_RE = re.compile(r";;|&&|\|\||\|&|<<<|<<-|<<|>>|&>>|&>|>&|<&|>\||<>|[;&|()<>]")
@@ -51,9 +52,7 @@ PY_MODE = r"(?:mode\s*=\s*)?['\"](?:[wax][bt+]{0,2}|r\+b?|rb\+)['\"]"
 PY_WRITE = re.compile(  # open(path, "w"), Path.open("w"), write_text(, write_bytes(
     r"write_text\(|write_bytes\(|\bopen\((?:[^()]|\([^()]*\))*?,\s*" + PY_MODE + r"|\.open\(\s*" + PY_MODE, re.S
 )
-GRAPHQL_DESTRUCTIVE = re.compile(  # the last two can retarget a PR or queue an auto-merge into another base
-    r"mutation[\s\S]*(\b(delete|remove|merge|close|archive|transfer)|updatePullRequest\b|enablePullRequestAutoMerge|enqueuePullRequest)",
-    re.I)
+GRAPHQL_MUTATION = re.compile(r"\bmutation\b", re.I)  # every mutation asks: no shipped agent or skill sends one
 GRAPHQL_UNREADABLE = re.compile(r"query=@|^--input")  # the query text comes from a file or stdin: unreadable here
 FALLBACK = re.compile(
     r"\bgit\b[^\n;&|]*\b(push|reset|clean|branch|checkout|restore|stash)\b"
@@ -96,7 +95,8 @@ STRING_OPTS = {"-S", "--split-string", "-c", "--call"}  # wrapper option values 
 GH_ASK = {
     "pr": {"create", "merge", "ready", "close", "reopen"},
     "release": {"create", "delete", "edit", "upload"},
-    "repo": {"create", "delete", "edit", "rename", "archive"},
+    "repo": {"create", "delete", "edit", "rename", "archive", "set-default"},  # set-default moves where gh pr goes
+    "config": {"set"},  # e.g. http_unix_socket or a host's settings: where gh sends its requests
     "secret": {"set", "delete", "remove"},
     "variable": {"set", "delete", "remove"},
     "workflow": {"run", "enable", "disable"},
@@ -110,8 +110,21 @@ GH_BUILTIN = {"accessibility", "agent-task", "alias", "api", "attestation", "aut
               "completion", "config", "copilot", "extension", "ext", "gist", "gpg-key", "help", "issue", "label",
               "licenses", "org", "pr", "preview", "project", "release", "repo", "ruleset", "run", "search", "secret",
               "ssh-key", "status", "variable", "version", "workflow"}
-GH_API_ARGS = {"-X", "--method", "-H", "--header", "-f", "-F", "--field", "--raw-field", "--input", "-q", "--jq",
-               "-t", "--template", "-p", "--preview", "--hostname", "--cache", "-R", "--repo"}
+# gh api flags, read as spf13/pflag reads them (flag.go parseSingleShortArg): a value flag takes the next word
+# whatever it starts with, or the rest of its word (-XPUT, -X=PUT, -iXPUT).
+GH_API_SHORT = {"X": "--method", "H": "--header", "f": "--raw-field", "F": "--field", "q": "--jq", "t": "--template",
+                "p": "--preview", "i": "--include", "h": "--help"}
+GH_API_VALUE = {"--method", "--header", "--raw-field", "--field", "--input", "--jq", "--template", "--preview",
+                "--hostname", "--cache"}
+GH_API_BOOL = {"--include", "--paginate", "--slurp", "--silent", "--verbose", "--help"}
+GH_API_BODY = {"--raw-field", "--field", "--input"}  # any of these makes gh send POST unless a method is given
+API_ISSUES = re.compile(r"repos/[^/]+/[^/]+/issues(?:/.*)?", re.S)
+API_PLACEHOLDERS = ("{owner}", "{repo}", "{branch}")  # gh fills these in itself; the shell leaves them alone
+CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list"}
+CONFIG_WRITE_FLAGS = {"--add", "--unset", "--unset-all", "--replace-all", "--rename-section", "--remove-section", "-e",
+                      "--edit"}
+CONFIG_WRITE_SUBS = {"set", "unset", "rename-section", "remove-section", "edit"}
+CONFIG_VALUE_OPTS = {"-f", "--file", "--blob", "--default", "--type"}
 GH_READ_VERBS = {"list", "view", "status", "diff", "checks", "download", "watch", "get", "browse", "checkout"}
 GH_READ_GROUPS = {"search", "browse", "status"}
 ORIGIN = re.compile(r"(?:^|[@/])github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", re.I)
@@ -200,24 +213,28 @@ def lex(text):
 
 
 def lex_marked(text):
-    """lex plus a fourth value: the indexes of tokens the shell expands after the hook has judged them, because
-    they hold an unquoted brace, glob character or a leading ~ or = (one word can become several at run time)."""
+    """lex plus two values. Fourth: the indexes of tokens the shell expands after the hook has judged them, because
+    they hold an unquoted brace, glob character, a leading ~ or =, or a ~ right after an unquoted = or : (one word
+    can become several at run time). Fifth, `dynamic`: the indexes of tokens whose text the shell fills in at run
+    time, because they hold a $ or a backtick outside single and ANSI-C quotes, or a <( or >( substitution."""
     LEX_BUDGET[0] -= 1
     if LEX_BUDGET[0] < 0:  # bounds the substitution retries below on hostile input
         raise ValueError("lexing budget exhausted")
-    tokens, bodies, subs, pending, marks = [], [], [], [], set()
-    word, started, quoted, expands = [], False, False, False
+    tokens, bodies, subs, pending, marks, dynamic = [], [], [], [], set(), set()
+    word, started, quoted, expands, filled, last = [], False, False, False, False, ""
     i, n = 0, len(text)
 
     def flush():
-        nonlocal word, started, quoted, expands
+        nonlocal word, started, quoted, expands, filled, last
         if started:
             tokens.append(("".join(word), False))
             if expands:
                 marks.add(len(tokens) - 1)
+            if filled:
+                dynamic.add(len(tokens) - 1)
             if len(tokens) > 1 and tokens[-2][1] and tokens[-2][0] in ("<<", "<<-"):
                 pending.append(("".join(word), tokens[-2][0] == "<<-", quoted))
-        word, started, quoted, expands = [], False, False, False
+        word, started, quoted, expands, filled, last = [], False, False, False, False, ""
 
     def substitution(j):
         if text[j] == "`":
@@ -267,6 +284,7 @@ def lex_marked(text):
     while i < n:
         c = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
+        before, last = last, ""  # the previous character when it was plain and unquoted, else ""
         if c == "\\":
             if nxt != "\n":  # backslash-newline is a line continuation
                 word.append(nxt)
@@ -296,8 +314,10 @@ def lex_marked(text):
                 elif c == "`" or text.startswith("$(", i):
                     end = substitution(i)
                     word.append(text[i:end])
+                    filled = True
                     i = end
                 else:
+                    filled = filled or c == "$"
                     word.append(c)
                     i += 1
         elif c == "$" and nxt == "'":  # ANSI-C quoting: bash decodes the escapes
@@ -314,7 +334,7 @@ def lex_marked(text):
         elif c == "`" or (c in "$<>" and nxt == "("):
             end = substitution(i)
             word.append(text[i:end])
-            started = True
+            started = filled = True
             i = end
         elif c == "\n":
             flush()
@@ -340,15 +360,16 @@ def lex_marked(text):
                 run, j = run + "-", j + 1
             tokens.extend((op, True) for op in OP_RE.findall(run))
             i = j
-        else:
-            expands = expands or c in "{}*?[" or (c in "~=" and not started)
+        else:  # bash also tilde-expands a ~ after an unquoted = or : (NAME=~/x, a:~/b)
+            expands = expands or c in "{}*?[" or (c in "~=" and not started) or (c == "~" and before in ("=", ":"))
+            filled = filled or c == "$"
             word.append(c)
-            started = True
+            started, last = True, c
             i += 1
     flush()
     if pending:
         raise ValueError("heredoc without a body")
-    return tokens, bodies, subs, marks
+    return tokens, bodies, subs, marks, dynamic
 
 
 def pipelines(tokens):
@@ -465,6 +486,29 @@ def task_branch_push(args):
     return True
 
 
+def remote_read(args):
+    """True for `git remote`, `git remote -v`, `git remote show ...` and `git remote get-url ...`."""
+    words = [a for a in args if a not in ("-v", "--verbose")]
+    return not words or words[0] in ("show", "get-url")
+
+
+def config_read(args):
+    """True for a `git config` that only reads: a read option, the get or list subcommand, or exactly one key, and no
+    write option or write subcommand. Scope and output options (--global, --show-origin, -f FILE, ...) are no key."""
+    flags, keys, skip = set(), [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            flags.add(a.partition("=")[0])
+            skip = a in CONFIG_VALUE_OPTS
+        else:
+            keys.append(a)
+    if flags & CONFIG_WRITE_FLAGS or (keys and keys[0] in CONFIG_WRITE_SUBS):
+        return False
+    return bool(flags & CONFIG_READ_FLAGS) or keys[:1] in (["get"], ["list"]) or len(keys) == 1
+
+
 def git_rule(args):
     i, aliases, config = 0, {}, False
     while i < len(args) and args[i].startswith("-"):
@@ -490,6 +534,8 @@ def git_rule(args):
         if "--dry-run" in rest or "-n" in rest:
             return None
         return None if not config and task_branch_push(rest) else EXTERNAL
+    if (sub == "remote" and not remote_read(rest)) or (sub == "config" and not config_read(rest)):
+        return REMOTE_CONFIG  # the approvals check trusts remote.origin.url to name the repo it checks
     if sub == "reset" and "--hard" in rest:
         return LOCAL
     if sub == "clean" and ("--force" in rest or "f" in flags):
@@ -632,33 +678,90 @@ def ask_unless_non_prod(name, args, cwd, state):
     return None if verdict[0] == "non-prod" else f"{EXTERNAL}; {verdict[1]}"
 
 
+def gh_api_call(rest):
+    """(flags, endpoint) of the words after `gh api`, or None when a flag is unknown or lacks its value. flags is
+    [(long name, value)] in order (pflag: the last value wins); endpoint is the first positional, "" when none."""
+    flags, found, i = [], [], 0
+    while i < len(rest):
+        word, i = rest[i], i + 1
+        if word == "--":
+            found += rest[i:]
+            break
+        if word.startswith("--"):
+            name, equals, value = word.partition("=")
+            if name not in GH_API_BOOL | GH_API_VALUE:
+                return None
+            if name in GH_API_VALUE and not equals:
+                if i >= len(rest):
+                    return None
+                value, i = rest[i], i + 1
+            flags.append((name, value))
+        elif word.startswith("-") and word != "-":
+            for k, letter in enumerate(word[1:], 2):  # a short cluster: flags until the first one that takes a value
+                name = GH_API_SHORT.get(letter)
+                if name is None:
+                    return None
+                if name in GH_API_BOOL:
+                    flags.append((name, ""))
+                    continue
+                value = word[k:]
+                value = value[1:] if len(value) > 1 and value[0] == "=" else value  # -X=PUT
+                if not value:
+                    if i >= len(rest):
+                        return None
+                    value, i = rest[i], i + 1
+                flags.append((name, value))
+                break
+        else:
+            found.append(word)
+    return flags, (found or [""])[0]
+
+
+def gh_api_endpoint(args):
+    """The endpoint word of a `gh api` call, or None when args are not one (or do not parse)."""
+    if positionals(args, {"-R", "--repo"})[:1] != ["api"]:
+        return None
+    call = gh_api_call(args[args.index("api") + 1:])
+    return call[1] if call else None
+
+
+def plain_endpoint(word):
+    """True when the shell leaves this endpoint word as written: only gh placeholders hold braces, and no glob."""
+    for placeholder in API_PLACEHOLDERS:
+        word = word.replace(placeholder, "")
+    return not any(c in word for c in "{}*[") and not word.startswith(("-", "~", "=", "?"))
+
+
+def gh_api_rule(rest, env, cwd, state):
+    """Why a `gh api` call needs approval, or None. Only GET reads, POST to a repo's issues and GraphQL queries pass."""
+    call = gh_api_call(rest)
+    if call is None:
+        return UNPARSED
+    flags, endpoint = call
+    methods = [value for name, value in flags if name == "--method"]
+    body = any(name in GH_API_BODY for name, _ in flags)
+    method = (methods[-1] if methods else ("POST" if body else "GET")).upper()
+    headers = [value for name, value in flags if name == "--header"]
+    if "method" in endpoint.partition("?")[2].lower() or any("method" in h.lower() for h in headers):
+        return EXTERNAL  # a method override (X-HTTP-Method-Override, ?_method=) cannot be verified
+    hostname = ([value for name, value in flags if name == "--hostname"] or [""])[-1]
+    if method != "GET" and gh_api_repo_rule(endpoint, method, env, cwd, hostname):
+        return EXTERNAL
+    path = re.sub(r"^https?://api\.github\.com", "", re.split(r"[?#]", endpoint, maxsplit=1)[0], flags=re.I)
+    path = path.lstrip("/")
+    if path.lower() == "graphql" or path.lower().endswith("/graphql"):
+        dynamic = state.get("dynamic") or set()
+        unreadable = any(GRAPHQL_UNREADABLE.search(a) or a in dynamic for a in rest)
+        return EXTERNAL if unreadable or any(GRAPHQL_MUTATION.search(a) for a in rest) else None
+    if method == "GET":
+        return None
+    return None if method == "POST" and API_ISSUES.fullmatch(path) else EXTERNAL
+
+
 def gh_rule(args, env, cwd, state=None):
     pos = positionals(args, {"-R", "--repo"})
     if pos[:1] == ["api"]:
-        rest = args[args.index("api") + 1:]
-        method, fields = "", False
-        for j, a in enumerate(rest):
-            if a in ("-X", "--method"):
-                method = rest[j + 1] if j + 1 < len(rest) else ""
-            elif a.startswith("--method="):
-                method = a.split("=", 1)[1]
-            elif a.startswith("-X"):
-                method = a[2:]
-            elif a in ("-f", "-F", "--field", "--raw-field", "--input") or a.startswith(
-                    ("--field=", "--raw-field=", "--input=", "-f", "-F")):
-                fields = True
-        method = (method or ("POST" if fields else "GET")).upper()
-        endpoint = (positionals(rest, GH_API_ARGS) or [""])[0]
-        if gh_api_repo_rule(endpoint, method, env, cwd, (option_values(rest, ("--hostname",)) or [""])[0]):
-            return EXTERNAL
-        if method in ("DELETE", "PUT", "PATCH"):
-            return EXTERNAL
-        if method == "POST":
-            if endpoint == "graphql":
-                unreadable = any(GRAPHQL_UNREADABLE.search(a) for a in rest)
-                return EXTERNAL if unreadable or GRAPHQL_DESTRUCTIVE.search(" ".join(rest)) else None
-            return None if "/issues" in "/" + endpoint.lstrip("/") else EXTERNAL
-        return None
+        return gh_api_rule(args[args.index("api") + 1:], env, cwd, state or {})
     if pos and pos[0] not in GH_BUILTIN:
         return UNPARSED
     if pos[:2] == ["pr", "merge"]:
@@ -1023,9 +1126,10 @@ def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False):
     if prod_command(words, cwd):
         findings.append(("ask", what, PROD_COMMAND))
     marked = state.get("marked") or set()
-    if words[0] in marked or (name in ("gh", "terraform", "tofu") and args[:1] != ["api"]
-                              and marked.intersection(words[:5])):  # a brace or glob picks the program or rule
-        findings.append(("ask", what[:120], UNPARSED))
+    endpoint = gh_api_endpoint(args) if name == "gh" else None
+    if words[0] in marked or (name in ("gh", "terraform", "tofu") and any(
+            a in marked and not (a == endpoint and plain_endpoint(a)) for a in args)):
+        findings.append(("ask", what[:120], UNPARSED))  # a brace or glob can add a flag or pick the rule at run time
     if subagent in GH_ONLY and name != "gh":
         findings.append(("deny", what, GH_ONLY_WHY))
     first = (positionals(args)[:1] or [""])[0]
@@ -1076,10 +1180,11 @@ def scan(text, ctx, depth=0):
     if depth > MAX_DEPTH:
         return [("ask", text.strip()[:120], UNPARSED)]
     try:
-        tokens, bodies, subs, marks = lex_marked(text)
+        tokens, bodies, subs, marks, dynamic = lex_marked(text)
     except ValueError:
         return fallback(text)
     ctx[2].setdefault("marked", set()).update(tokens[i][0] for i in marks)
+    ctx[2].setdefault("dynamic", set()).update(tokens[i][0] for i in dynamic)
     findings = []
     for inner in subs:
         findings.extend(scan(inner, ctx, depth + 1))

@@ -71,7 +71,7 @@ def single_simple_command(text):
     """
     gate = gate_module()
     try:
-        tokens, bodies, subs, expanding = gate.lex_marked(text.strip())
+        tokens, bodies, subs, expanding, _ = gate.lex_marked(text.strip())  # "$" words are refused below
     except ValueError:
         return None
     words = [token for token, _ in tokens]
@@ -186,8 +186,10 @@ def temp_roots():
     return gate_module().tmp_roots()
 
 
-def single_root(cwd, env):
-    """The one factory root of cwd, which must sit at or under the project folder Claude Code started in."""
+def single_root(cwd, env, deadline):
+    """The one factory root of cwd. It must sit at or under the project folder Claude Code started in and share
+    that folder's git common dir, so a repo nested in the project (with its own facts and origin) is never a root.
+    Linked worktrees share the common dir, so worktree sessions still qualify."""
     roots = factory_roots(cwd)
     if len(roots) != 1:
         raise Prod(f"{len(roots)} factory roots found, not exactly one")
@@ -198,22 +200,48 @@ def single_root(cwd, env):
     project = os.path.realpath(project)
     if root != Path(project) and Path(project) not in root.parents:
         raise Prod("the factory root is outside the project folder")
+    if common_dir(root, env, deadline) != common_dir(project, env, deadline):
+        raise Prod("the factory root is not the project's repo")
     return root
 
 
-def resolve_program(name, env, root, deadline):
-    """The real path of the bare program on the hook's PATH. It must not sit in the project, its main checkout or a
-    temp folder (paths compared case-folded, as on a case-insensitive disk)."""
-    found = shutil.which(name, path=env.get("PATH"))
-    if not found:
-        raise Prod(f"`{name}` is not on PATH")
-    real = os.path.realpath(found).casefold()
+def blocked_location(path, root, env, deadline):
+    """True when path resolves inside the project, its main checkout or a temp folder (compared case-folded, as on
+    a case-insensitive disk): places a session can write without a prompt."""
+    real = os.path.realpath(path).casefold()
     main_checkout = Path(common_dir(root, env, deadline)).parent
     for blocked in [str(root), str(main_checkout), *temp_roots()]:
         blocked = os.path.realpath(blocked).casefold()
         if real == blocked or real.startswith(blocked + os.sep):
-            raise Prod(f"`{name}` resolves inside the project or a temp folder")
+            return True
+    return False
+
+
+def resolve_program(name, env, root, deadline):
+    """The real path of the bare program on the hook's PATH, which must not be a blocked_location."""
+    found = shutil.which(name, path=env.get("PATH"))
+    if not found:
+        raise Prod(f"`{name}` is not on PATH")
+    if blocked_location(found, root, env, deadline):
+        raise Prod(f"`{name}` resolves inside the project or a temp folder")
     return os.path.realpath(found)
+
+
+def check_gh_transport(gh, root, cwd, env, deadline):
+    """gh must send its requests to GitHub itself: its config folder is not one the session can write, and no
+    `http_unix_socket` is set, globally or for github.com. gh reads the config from GH_CONFIG_DIR or
+    XDG_CONFIG_HOME, so the same calls cover those. Runs before any `gh pr view` or `gh api` call."""
+    for name in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME"):
+        if env.get(name) and blocked_location(os.path.join(cwd, env[name]), root, env, deadline):
+            raise Prod(f"`{name}` points inside the project or a temp folder")
+    for host in ([], ["-h", "github.com"]):
+        try:
+            socket = run([gh, "config", "get", *host, "http_unix_socket"], cwd, {**env, "GH_PROMPT_DISABLED": "1"},
+                         deadline)
+        except Prod:
+            socket = "unreadable"
+        if socket.strip():
+            raise Prod("gh sends its requests through a local socket (or its config cannot be read)")
 
 
 def read_working_facts(root):
@@ -238,9 +266,12 @@ def all_facts(tool, slug, working, cwd, env, deadline):
     return default, [working, parse_facts(raw)]
 
 
-def origin_slug(cwd, env, deadline):
+def origin_slug(root, env, deadline):
+    """owner/name of the factory root's origin, from the raw `remote.origin.url` (one value, no insteadOf rewrite).
+    Never the cwd's origin: a nested repo or a rewrite there must not pick the repo whose facts are read."""
     gate = gate_module()
-    match = gate.ORIGIN.search(git(cwd, ["remote", "get-url", "origin"], env, deadline))
+    lines = git(root, ["config", "--get-all", "remote.origin.url"], env, deadline).splitlines()
+    match = gate.ORIGIN.search(lines[0]) if len(lines) == 1 else None
     slug = gate.repo_slug("/".join(match.groups())) if match else None
     if not slug:
         raise Prod("the origin repo cannot be read")
@@ -299,18 +330,19 @@ def check_files(view, facts):
             raise Prod(f"the PR changes a guarded file (`{entry.get('path')}`)")
 
 
-def merge_verdict(args, tool, cwd, env, working, deadline):
+def merge_verdict(args, tool, cwd, env, working, root, deadline):
     selector, head, repo, delete = parse_merge(args)
     url = PR_URL.fullmatch(selector or "")
     if not (selector and (selector.isdigit() or url)):
         raise Prod("the selector is not a PR number or URL")
     if not head:
         raise Prod("no --match-head-commit")
-    origin = origin_slug(cwd, env, deadline)
+    origin = origin_slug(root, env, deadline)
     gate = gate_module()
     named = [gate.repo_slug(value) for value in (repo, url and url.group(1)) if value]
     if any(slug != origin for slug in named):
         raise Prod("the PR is in another repo")
+    check_gh_transport(tool, root, cwd, env, deadline)
     view_cmd = [tool, "pr", "view", selector, *(["-R", repo] if repo else []), "--json", VIEW_FIELDS]
     view = json.loads(run(view_cmd, cwd, {**env, "GH_PROMPT_DISABLED": "1"}, deadline))
     view_url = PR_URL.fullmatch(str(view.get("url")))
@@ -611,7 +643,8 @@ def apply_verdict(program, args, tool, cwd, env, working, root, deadline):
     if common_dir(top, env, deadline) != common_dir(root, env, deadline):
         raise Prod("the Terraform folder is in another repo")
     gh = resolve_program("gh", env, root, deadline)
-    _, facts = all_facts(gh, origin_slug(cwd, env, deadline), working, cwd, env, deadline)
+    check_gh_transport(gh, root, cwd, env, deadline)
+    _, facts = all_facts(gh, origin_slug(root, env, deadline), working, cwd, env, deadline)
     relative = "" if directory == str(top) else os.path.relpath(directory, top).replace(os.sep, "/")
     for copy in facts:
         for kind, value in copy.prod:
@@ -660,13 +693,13 @@ def prove_non_prod(words, cwd, env, payload):
            or key.startswith("TF_CLI_ARGS")):
         raise Prod("the environment redirects gh or terraform")
     deadline = Deadline(DEADLINE_SECONDS)
-    root = single_root(cwd, env)
+    root = single_root(cwd, env, deadline)
     tool = resolve_program(program, env, root, deadline)
     working = read_working_facts(root)
     if program == "gh":
         if words[1:3] != ["pr", "merge"]:
             raise Prod("only `gh pr merge` is classified")
-        return merge_verdict(words[3:], tool, cwd, env, working, deadline)
+        return merge_verdict(words[3:], tool, cwd, env, working, root, deadline)
     return apply_verdict(program, words[1:], tool, cwd, env, working, root, deadline)
 
 
@@ -701,27 +734,50 @@ def prod_cmd_entries(cwd):
     return CMD_ENTRIES[cwd]
 
 
+SHELL_VALUE_CLUSTER = re.compile(r"[-+][A-Za-z]*[oO]")  # -o, +o, -O, +O, -eo: the next word is the option's value
+SHELL_VALUE_OPTIONS = {"--rcfile", "--init-file", "--emulate"}
+
+
+def script_words(words):
+    """words without a leading `bash|sh|zsh [options]`, or None when the shell runs a -c string (gate.py scans
+    that as shell text)."""
+    if not (words and os.path.basename(words[0]) in gate_module().SHELLS):
+        return words
+    rest = words[1:]
+    while rest and rest[0][:1] in ("-", "+"):
+        option, rest = rest[0], rest[1:]
+        if option == "--":
+            break
+        if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", option):
+            return None
+        if SHELL_VALUE_CLUSTER.fullmatch(option) or option in SHELL_VALUE_OPTIONS:
+            rest = rest[1:]
+    return rest
+
+
+def runs_program(word, program, cwd):
+    """True when the command word runs the entry's program: a path entry by realpath; a bare entry by name, or by a
+    path whose basename is the entry and whose realpath is the one PATH resolves it to."""
+    if "/" in program:
+        return os.path.realpath(os.path.join(cwd, word)) == program
+    if word == program:
+        return True
+    found = shutil.which(program) if "/" in word and os.path.basename(word) == program else None
+    return bool(found) and os.path.realpath(os.path.join(cwd, word)) == os.path.realpath(found)
+
+
 def prod_command(words, cwd):
-    """True when words run a `cmd:` Prod entry, also as `bash|sh|zsh [-x] <script>`. gate.py asks for these.
+    """True when words run a `cmd:` Prod entry, also as `bash|sh|zsh [options] <script>`. gate.py asks for these.
 
     shortcut: the command word is resolved against the session cwd, so in `cd sub && ./script` the script is judged
     as if it ran from cwd. Upgrade by tracking `cd` in gate.py's scan.
     """
     try:
-        if words and os.path.basename(words[0]) in gate_module().SHELLS:
-            rest = words[1:]
-            while rest and rest[0].startswith("-"):
-                if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", rest[0]):
-                    return False  # a -c string is scanned by gate.py as shell text, not matched here
-                rest = rest[1:]
-            words = rest
+        words = script_words(words)
         if not words:
             return False
-        for program, rest in prod_cmd_entries(cwd):
-            same = words[0] == program if "/" not in program else os.path.realpath(os.path.join(cwd, words[0])) == program
-            if same and words[1:1 + len(rest)] == rest:
-                return True
-        return False
+        return any(runs_program(words[0], program, cwd) and words[1:1 + len(rest)] == rest
+                   for program, rest in prod_cmd_entries(cwd))
     except Exception:
         return False
 
