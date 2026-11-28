@@ -199,7 +199,12 @@ def single_root(cwd, env, deadline):
     project = os.path.realpath(project)
     if root != Path(project) and Path(project) not in root.parents:
         raise Prod("the factory root is outside the project folder")
-    if common_dir(root, env, deadline) != common_dir(project, env, deadline):
+    try:
+        project_common = common_dir(project, env, deadline)
+    except Prod:
+        raise Prod("the session's project folder is not a git repo; start Claude Code in the repo or one of its "
+                   "worktrees")
+    if common_dir(root, env, deadline) != project_common:
         raise Prod("the factory root is not the project's repo")
     return root
 
