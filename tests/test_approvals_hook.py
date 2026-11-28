@@ -1228,7 +1228,8 @@ class MarkedWordsAnywhereTests(GateAsksFixture):
     def test_marked_words_anywhere_in_gh_or_terraform_ask_279(self):
         self.assert_gate_asks(["gh api -X {PUT,} repos/o/r/pulls/12/merge", "gh api {-Fquery=@m.graphql,graphql}",
                                "gh pr -R o/r -R o/r {merge,} 12 --admin", MERGE + " -t x -b y {--admin,}",
-                               "terraform -chdir=infra/dev apply -auto-approve -no-color -lock=false tfplan {-destroy,}",
+                               "terraform -chdir=infra/dev apply -auto-approve -no-color -lock=false tfplan "
+                               "{-destroy,}",
                                "gh api repos/o/r/pulls/{1,2}", "gh api 'repos/o/r/contents/'*", MERGE + " -t a=~/x"],
                               gate.UNPARSED)
         self.assertIsNone(self.approvals_says(MERGE + " -t a=~/x"))
