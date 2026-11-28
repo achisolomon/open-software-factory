@@ -1315,12 +1315,22 @@ class CheckCliTests(unittest.TestCase):
         inside = str(self.state / "overlay" / ".lock")
         with mock.patch.dict(os.environ, self.env):
             for errno_ in (errno.EPERM, errno.EACCES):
-                self.assertEqual(overlay.state_problem(PermissionError(errno_, "denied", inside)), overlay.STATE_FIX)
+                self.assertEqual(overlay.state_problem(PermissionError(errno_, "denied", inside)), self.state_fix)
             self.assertIsNone(overlay.state_problem(PermissionError(errno.EACCES, "denied", str(self.base / "elsewhere"))))
             self.assertIsNone(overlay.state_problem(OSError(errno.ENOENT, "missing", inside)))
             self.assertIsNone(overlay.state_problem(PermissionError(errno.EACCES, "denied")))
-        self.assertIn("sandbox.filesystem.allowWrite", overlay.STATE_FIX)
-        self.assertIn("~/.claude/settings.json", overlay.STATE_FIX)
+        self.assertIn("sandbox.filesystem.allowWrite", self.state_fix)
+        self.assertIn("~/.claude/settings.json", self.state_fix)
+
+    @property
+    def state_fix(self):
+        """What the fix line must say: the folder SOFTWARE_FACTORY_HOME names, not the default (#237)."""
+        with mock.patch.dict(os.environ, self.env):
+            return overlay.state_fix()
+
+    def test_the_fix_line_names_the_real_state_folder_not_the_default(self):  # #237, T-024 item 7
+        self.assertIn(str(self.state), self.state_fix)
+        self.assertNotIn(".software-factory", self.state_fix)
 
     def read_only_state(self):
         if os.geteuid() == 0:
@@ -1333,7 +1343,7 @@ class CheckCliTests(unittest.TestCase):
         r = subprocess.run([sys.executable, str(CHECK), "apply", str(self.write("c.jsonl", [plain()]))],
                            capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertEqual(json.loads(r.stdout)["fix"], overlay.STATE_FIX)
+        self.assertEqual(json.loads(r.stdout)["fix"], self.state_fix)
         self.assertNotIn("Traceback", r.stderr)
 
     def test_writable_is_true_on_a_writable_dir_and_leaves_no_probe_file(self):  # T-024 AC4
@@ -1343,7 +1353,7 @@ class CheckCliTests(unittest.TestCase):
 
     def test_writable_exits_1_with_the_fix_on_a_read_only_dir(self):  # T-024 AC4
         self.read_only_state()
-        self.assertEqual(self.check("writable", code=1), {"writable": False, "fix": overlay.STATE_FIX})
+        self.assertEqual(self.check("writable", code=1), {"writable": False, "fix": self.state_fix})
 
     def test_writable_takes_no_lock(self):  # T-024 AC4
         self.check("writable")

@@ -493,8 +493,9 @@ def cmd_writable():
         with tempfile.TemporaryFile(dir=state):
             pass
     except OSError as err:
-        if overlay.state_problem(err):
-            return {"writable": False, "fix": overlay.STATE_FIX}, 1
+        fix = overlay.state_problem(err)
+        if fix:
+            return {"writable": False, "fix": fix}, 1
         return {"writable": False, "error": f"cannot write the state folder: {err.strerror or err}"}, 1
     return {"writable": True}, 0
 
@@ -605,8 +606,9 @@ def main(argv=None):
             out, code = run(a)
     except (CheckError, OSError, ValueError) as err:  # a clear message and exit 2, never a traceback
         out, code = {"error": str(err)}, 2
-        if isinstance(err, OSError) and overlay.state_problem(err):
-            out["fix"] = overlay.STATE_FIX
+        fix = overlay.state_problem(err) if isinstance(err, OSError) else None
+        if fix:
+            out["fix"] = fix
     # check prints one line: the skill and the agent read it as a single verdict, the other commands print lists
     print(json.dumps(out, indent=None if a.cmd == "check" else 1, ensure_ascii=False))
     return code
