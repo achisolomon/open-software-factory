@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Check the owner-rule ledger (docs/testing/owner-rules.md). Prints one JSON object. Stdlib only, Python 3.9+.
+
+Usage:
+  owner-rules check [--ledger PATH] [--base REF]   validate the rows; with --base, also find weakened rules
+  owner-rules affected [BASE] [--ledger PATH]      rules whose Files match a change since merge-base(BASE, HEAD)
+  owner-rules --version
+
+Ledger rows: | ID | Rule | Files | Test | Added | Status |
+  Files   comma-separated globs from the repo top (`*` also matches `/`)
+  Test    comma-separated `path` or `path::name` refs; name must occur in the file as a word (a word search, so
+          a name that appears only in a comment or string still passes: a known limit, design D-4)
+  Status  active | retired (owner yes YYYY-MM-DD) | changed (owner yes YYYY-MM-DD)
+
+Exit codes: 0 ok (no ledger gives rows 0), 1 a row is malformed or names a missing test,
+2 usage error, unreadable ledger or git failure (one JSON error line), 3 weakened without the owner's yes.
+"""
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+
+DEFAULT_LEDGER = os.path.join("docs", "testing", "owner-rules.md")
+# Replaced with the plugin version when DevOps vendors this file into a project (no plugin.json there).
+BAKED_VERSION = "unknown"
+COLUMNS = ("id", "rule", "files", "test", "added", "status")
+OWNER_YES = re.compile(r"\(owner yes \d{4}-\d{2}-\d{2}\)")
+STATUS = re.compile(r"^(active|(retired|changed) \(owner yes \d{4}-\d{2}-\d{2}\))$")
+
+
+class Failure(Exception):
+    """A usage, read or git failure: exit 2 with one JSON error line."""
+
+
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Failure(message)
+
+
+def git(args, cwd):
+    try:
+        return subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=cwd, capture_output=True,
+                              text=True, errors="replace", check=True).stdout
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = (getattr(exc, "stderr", "") or str(exc)).strip()
+        raise Failure(f"git {args[0]} failed: {detail}")
+
+
+def repo_top():
+    return git(["rev-parse", "--show-toplevel"], os.getcwd()).strip()
+
+
+def ledger_relpath(top, ledger):
+    path = os.path.abspath(ledger) if ledger else os.path.join(top, DEFAULT_LEDGER)
+    rel = os.path.relpath(path, top)
+    if rel.startswith(".."):
+        raise Failure(f"ledger {ledger} is outside the repository")
+    return rel.replace(os.sep, "/")
+
+
+def split_cells(text):
+    return [part.strip().strip("`").strip() for part in text.split(",") if part.strip().strip("`").strip()]
+
+
+def normalize_glob(glob):
+    """`./lib/*` means `lib/*` and `src/` means everything under `src/` (paths from git never start with ./)."""
+    while glob.startswith("./"):
+        glob = glob[2:]
+    return glob + "*" if glob.endswith("/") else glob
+
+
+def parse_rows(text):
+    """Return one dict per table row (header and separator skipped). A row that cannot be read keeps `bad`."""
+    rows = []
+    # Editors on Windows add a UTF-8 BOM; it covers the working tree and the `git show` base text alike.
+    for line in text.removeprefix("﻿").splitlines():
+        line = line.strip()
+        if not line.startswith("|"):
+            # A line with a row's worth of pipes but no leading one is a row, not prose: report it, never drop it.
+            if line.count("|") >= len(COLUMNS) - 1 and not re.fullmatch(r"[-:| ]+", line):
+                rows.append({"id": line.split("|")[0].strip(), "bad": "has no leading pipe"})
+            continue
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if cells[0].lower() == "id" or re.fullmatch(r"[-: ]+", cells[0]):
+            continue
+        if len(cells) != len(COLUMNS):
+            rows.append({"id": cells[0], "bad": f"has {len(cells)} columns, expected {len(COLUMNS)}"})
+            continue
+        row = dict(zip(COLUMNS, cells))
+        row["globs"] = [normalize_glob(g) for g in split_cells(row["files"])]
+        row["tests"] = split_cells(row["test"])
+        rows.append(row)
+    return rows
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Failure(f"cannot read ledger {path}: {exc}")
+
+
+def verify_ref(top, ref):
+    try:
+        git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], top)
+    except Failure:
+        raise Failure(f"unknown ref {ref}")
+
+
+def merge_base(top, ref):
+    """The commit both ledgers are compared at: what the branch started from, not where `ref` has moved to."""
+    verify_ref(top, ref)
+    return git(["merge-base", ref, "HEAD"], top).strip()
+
+
+def base_rows(top, sha, rel):
+    # ls-tree tells "no ledger at the base" (empty output) from a git failure, which must fail closed.
+    if not git(["ls-tree", "--name-only", sha, "--", rel], top).strip():
+        return []  # the base has no ledger yet: nothing to weaken
+    return [r for r in parse_rows(git(["show", f"{sha}:{rel}"], top)) if "bad" not in r]
+
+
+def test_problem(top, ref):
+    path, _, name = ref.partition("::")
+    full = os.path.realpath(os.path.join(top, path))
+    real_top = os.path.realpath(top)
+    if os.path.isabs(path) or os.path.commonpath([real_top, full]) != real_top:
+        return f"test file {path} is outside the repository"
+    if not os.path.isfile(full):
+        return f"test file {path} does not exist"
+    if not name:
+        return None
+    try:
+        with open(full, encoding="utf-8", errors="replace") as fh:
+            body = fh.read()
+    except OSError as exc:
+        return f"test file {path} is unreadable: {exc}"
+    if not re.search(rf"(?<!\w){re.escape(name)}(?!\w)", body):
+        return f"test name {name} is not in {path}"
+    return None
+
+
+def row_problems(top, row, seen):
+    rid = row["id"] or "(no id)"
+    if "bad" in row:
+        return [f"{rid}: row {row['bad']}"]
+    problems = [f"{rid}: {label} is empty" for label, value in
+                (("ID", row["id"]), ("Rule", row["rule"]), ("Files", row["globs"]), ("Test", row["tests"]))
+                if not value]
+    if row["id"].lower() in seen:
+        problems.append(f"{rid}: ID repeats")
+    if not STATUS.match(row["status"]):
+        problems.append(f"{rid}: Status must be active, retired (owner yes DATE) or changed (owner yes DATE)")
+    if not row["status"].startswith("retired"):
+        problems += [f"{rid}: {p}" for p in (test_problem(top, t) for t in row["tests"]) if p]
+    return problems
+
+
+def weakened_by(old, new):
+    """Reasons the row `new` is weaker than `old`. The owner's yes in a changed status excuses the edits, not a deletion."""
+    if new is None:
+        return [f"{old['id']}: row deleted (retire it with the owner's yes instead)"]
+    reasons = []
+    excused = bool(OWNER_YES.search(new["status"])) and new["status"] != old["status"]
+    if not excused:
+        dropped = sorted(set(old["tests"]) - set(new["tests"]))
+        narrowed = sorted(set(old["globs"]) - set(new["globs"]))
+        if dropped:
+            reasons.append(f"{old['id']}: test refs dropped: {', '.join(dropped)}")
+        if narrowed:
+            reasons.append(f"{old['id']}: Files narrowed: {', '.join(narrowed)}")
+    if old["status"] == "active" and new["status"] != "active" and not excused:
+        reasons.append(f"{old['id']}: status left active without owner yes DATE")
+    return reasons
+
+
+def check(args):
+    top = repo_top()
+    rel = ledger_relpath(top, args.ledger)
+    text = read_text(os.path.join(top, rel))
+    rows = parse_rows(text) if text is not None else []
+    problems, seen = [], set()
+    for row in rows:
+        problems += row_problems(top, row, seen)
+        seen.add(row["id"].lower())
+    weakened = []
+    if args.base:
+        current = {r["id"]: r for r in rows if "bad" not in r}
+        for old in base_rows(top, merge_base(top, args.base), rel):
+            weakened += weakened_by(old, current.get(old["id"]))
+    print(json.dumps({"rows": len(rows), "problems": problems, "weakened": weakened}))
+    # Weakening ranks above malformed rows: a bare `retired` is both, and the owner's yes is what it lacks.
+    return 3 if weakened else 1 if problems else 0
+
+
+def changed_paths(top, sha):
+    # --no-renames lists both the old and the new path of a rename, so leaving a glob counts as touching it.
+    tracked = git(["diff", "--name-only", "--no-renames", "-z", sha], top)
+    others = git(["ls-files", "--others", "--exclude-standard", "-z"], top)
+    return {p for p in (tracked + "\0" + others).split("\0") if p}
+
+
+def affected(args):
+    top = repo_top()
+    rel = ledger_relpath(top, args.ledger)
+    text = read_text(os.path.join(top, rel))
+    base = merge_base(top, args.base)
+    paths = changed_paths(top, base)
+    rows = [r for r in (parse_rows(text) if text is not None else []) if "bad" not in r]
+    before = {r["id"]: r for r in base_rows(top, base, rel)}
+    rules, tests = [], set()
+    for row in rows:
+        if row["status"].startswith("retired"):
+            continue
+        hit = any(fnmatch.fnmatchcase(p, g) for p in paths for g in row["globs"])
+        if hit or before.get(row["id"]) != row:
+            rules.append({"id": row["id"], "tests": row["tests"]})
+            tests.update(row["tests"])
+    print(json.dumps({"rules": rules, "tests": sorted(tests)}))
+    return 0
+
+
+def plugin_version():
+    manifest = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".claude-plugin", "plugin.json")
+    try:
+        with open(manifest, encoding="utf-8") as fh:
+            return json.load(fh)["version"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return BAKED_VERSION
+
+
+def build_parser():
+    parser = JsonArgumentParser(prog="owner-rules", description=__doc__.strip().splitlines()[0])
+    parser.add_argument("--version", action="version", version=plugin_version())
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=JsonArgumentParser)
+    chk = sub.add_parser("check")
+    chk.add_argument("--ledger")
+    chk.add_argument("--base")
+    chk.set_defaults(run=check)
+    aff = sub.add_parser("affected")
+    aff.add_argument("base", nargs="?", default="main")
+    aff.add_argument("--ledger")
+    aff.set_defaults(run=affected)
+    return parser
+
+
+def main(argv):
+    try:
+        args = build_parser().parse_args(argv)
+        return args.run(args)
+    except Failure as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
