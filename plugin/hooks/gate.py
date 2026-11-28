@@ -118,11 +118,18 @@ GH_API_VALUE = {"--method", "--header", "--raw-field", "--field", "--input", "--
                 "--hostname", "--cache"}
 GH_API_BOOL = {"--include", "--paginate", "--slurp", "--silent", "--verbose", "--help"}
 GH_API_BODY = {"--raw-field", "--field", "--input"}  # any of these makes gh send POST unless a method is given
+# gh flags whose value is only text: a run-time value there cannot change which rule applies
+GH_TEXT_FLAGS = {"-b", "--body", "-t", "--title", "--subject", "-F", "--body-file", "-f", "--field", "--raw-field",
+                 "-q", "--jq", "--template", "-S", "--search"}
 API_ISSUES = re.compile(r"repos/[^/]+/[^/]+/issues(?:/.*)?", re.S)
 API_PLACEHOLDERS = ("{owner}", "{repo}", "{branch}")  # gh fills these in itself; the shell leaves them alone
 CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list"}
-CONFIG_WRITE_FLAGS = {"--add", "--unset", "--unset-all", "--replace-all", "--rename-section", "--remove-section", "-e",
-                      "--edit"}
+# The only options a reading `git config` may carry; any other option word (a bundle such as -lz, --comment, --value,
+# --url, --fixed-value, a write option) makes the call a write.
+CONFIG_READ_OPTIONS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list", "--global", "--local",
+                       "--system", "--worktree", "-f", "--file", "--blob", "--show-origin", "--show-scope", "-z",
+                       "--null", "--type", "--bool", "--int", "--bool-or-int", "--path", "--expiry-date", "--default",
+                       "--includes", "--no-includes", "--name-only", "--all", "--regexp", "--show-names"}
 CONFIG_WRITE_SUBS = {"set", "unset", "rename-section", "remove-section", "edit"}
 CONFIG_VALUE_OPTS = {"-f", "--file", "--blob", "--default", "--type"}
 GH_READ_VERBS = {"list", "view", "status", "diff", "checks", "download", "watch", "get", "browse", "checkout"}
@@ -214,8 +221,8 @@ def lex(text):
 
 def lex_marked(text):
     """lex plus two values. Fourth: the indexes of tokens the shell expands after the hook has judged them, because
-    they hold an unquoted brace, glob character, a leading ~ or =, or a ~ right after an unquoted = or : (one word
-    can become several at run time). Fifth, `dynamic`: the indexes of tokens whose text the shell fills in at run
+    they hold an unquoted brace, glob character, a leading ~ or =, a ~ right after an unquoted = or :, or a $, $(,
+    backtick, <( or >( outside all quotes (one word can become several at run time). Fifth, `dynamic`: the indexes of tokens whose text the shell fills in at run
     time, because they hold a $ or a backtick outside single and ANSI-C quotes, or a <( or >( substitution."""
     LEX_BUDGET[0] -= 1
     if LEX_BUDGET[0] < 0:  # bounds the substitution retries below on hostile input
@@ -334,7 +341,7 @@ def lex_marked(text):
         elif c == "`" or (c in "$<>" and nxt == "("):
             end = substitution(i)
             word.append(text[i:end])
-            started = filled = True
+            started = filled = expands = True  # unquoted: bash splits and globs the result
             i = end
         elif c == "\n":
             flush()
@@ -361,7 +368,7 @@ def lex_marked(text):
             tokens.extend((op, True) for op in OP_RE.findall(run))
             i = j
         else:  # bash also tilde-expands a ~ after an unquoted = or : (NAME=~/x, a:~/b)
-            expands = expands or c in "{}*?[" or (c in "~=" and not started) or (c == "~" and before in ("=", ":"))
+            expands = expands or c in "{}*?[$" or (c in "~=" and not started) or (c == "~" and before in ("=", ":"))
             filled = filled or c == "$"
             word.append(c)
             started, last = True, c
@@ -493,18 +500,21 @@ def remote_read(args):
 
 
 def config_read(args):
-    """True for a `git config` that only reads: a read option, the get or list subcommand, or exactly one key, and no
-    write option or write subcommand. Scope and output options (--global, --show-origin, -f FILE, ...) are no key."""
+    """True for a `git config` that only reads: a read option, the get or list subcommand, or exactly one key, with
+    every option word in CONFIG_READ_OPTIONS and no write subcommand. Scope and output options (--global,
+    --show-origin, -f FILE, ...) are no key."""
     flags, keys, skip = set(), [], False
     for a in args:
         if skip:
             skip = False
         elif a.startswith("-"):
+            if a.partition("=")[0] not in CONFIG_READ_OPTIONS:
+                return False
             flags.add(a.partition("=")[0])
             skip = a in CONFIG_VALUE_OPTS
         else:
             keys.append(a)
-    if flags & CONFIG_WRITE_FLAGS or (keys and keys[0] in CONFIG_WRITE_SUBS):
+    if keys and keys[0] in CONFIG_WRITE_SUBS:
         return False
     return bool(flags & CONFIG_READ_FLAGS) or keys[:1] in (["get"], ["list"]) or len(keys) == 1
 
@@ -648,7 +658,8 @@ def gh_api_repo_rule(endpoint, method, env, cwd, hostname):
             return EXTERNAL
         endpoint = url.group(2) or ""
     endpoint = "/" + endpoint.lstrip("/")
-    if ".." in endpoint.split("/") or "%" in endpoint or endpoint.startswith("/repositories/"):
+    segments = re.split(r"[?#]", endpoint, maxsplit=1)[0].split("/")
+    if any(s.startswith(".") for s in segments) or "%" in endpoint or endpoint.startswith("/repositories/"):
         return EXTERNAL  # a path that is rewritten, encoded or addressed by id cannot be compared with the origin
     match = API_REPO.match(endpoint)
     if not match:
@@ -726,10 +737,12 @@ def gh_api_endpoint(args):
 
 
 def plain_endpoint(word):
-    """True when the shell leaves this endpoint word as written: only gh placeholders hold braces, and no glob."""
+    """True when the shell leaves this endpoint word as written: only gh placeholders hold braces, no glob, and no
+    "/" after the first "?" (a ? glob there could reach into path segments)."""
     for placeholder in API_PLACEHOLDERS:
         word = word.replace(placeholder, "")
-    return not any(c in word for c in "{}*[") and not word.startswith(("-", "~", "=", "?"))
+    return not any(c in word for c in "{}*[") and not word.startswith(("-", "~", "=", "?")) \
+        and "/" not in word.partition("?")[2]
 
 
 def gh_api_rule(rest, env, cwd, state):
@@ -749,7 +762,7 @@ def gh_api_rule(rest, env, cwd, state):
         return EXTERNAL
     path = re.sub(r"^https?://api\.github\.com", "", re.split(r"[?#]", endpoint, maxsplit=1)[0], flags=re.I)
     path = path.lstrip("/")
-    if path.lower() == "graphql" or path.lower().endswith("/graphql"):
+    if path.lower() == "graphql":  # the exact path only: a REST path ending in /graphql takes the REST rule
         dynamic = state.get("dynamic") or set()
         unreadable = any(GRAPHQL_UNREADABLE.search(a) or a in dynamic for a in rest)
         return EXTERNAL if unreadable or any(GRAPHQL_MUTATION.search(a) for a in rest) else None
@@ -1111,6 +1124,17 @@ def command_name(word):
     return CLI_ALIASES.get(name, name)
 
 
+def run_time_value(name, args, k):
+    """True when the run-time word args[k] cannot pick the rule: for gh, the whole value of a text flag; for terraform
+    and tofu, a flag word (an unquoted one is already marked)."""
+    word = args[k]
+    if name != "gh":
+        return word.startswith("-")
+    name_part, equals, _ = word.partition("=")
+    return (k > 0 and args[k - 1] in GH_TEXT_FLAGS) or (bool(equals) and name_part.startswith("--")
+                                                         and name_part in GH_TEXT_FLAGS)
+
+
 def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False):
     findings = []
     words, assigns = unwrap(words, ctx, depth, findings)
@@ -1130,6 +1154,10 @@ def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False):
     if words[0] in marked or (name in ("gh", "terraform", "tofu") and any(
             a in marked and not (a == endpoint and plain_endpoint(a)) for a in args)):
         findings.append(("ask", what[:120], UNPARSED))  # a brace or glob can add a flag or pick the rule at run time
+    dynamic = state.get("dynamic") or set()
+    if name in ("gh", "terraform", "tofu") and any(
+            a in dynamic and not run_time_value(name, args, k) for k, a in enumerate(args)):
+        findings.append(("ask", what[:120], UNPARSED))  # a word filled in at run time can pick the rule
     if subagent in GH_ONLY and name != "gh":
         findings.append(("deny", what, GH_ONLY_WHY))
     first = (positionals(args)[:1] or [""])[0]
