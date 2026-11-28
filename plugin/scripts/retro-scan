@@ -6,8 +6,11 @@ Usage:
   retro-scan --due [--under DIR]
                                projects due for a retro: origin main moved since the last retro and 2+ sessions;
                                with --under, only DIR's own project or the projects up to 3 folders below DIR
-  retro-scan --project PATH [--since ISO] [--branch NAME] [--out FILE] [--no-github]
+  retro-scan --project PATH [--since ISO] [--branch NAME] [--out FILE] [--no-github] [--business-checks]
                                metrics for one project since its last retro (default: the last 7 days)
+  retro-scan --project PATH --approve-business-checks
+                               print the project's Business checks and record their hash as approved
+  Both business-check flags exit 2 under RETRO_HEADLESS=1; only an owner-started session may use them.
 
 A factory project is a folder holding docs/factory/status.md. Sessions in its worktrees (.claude/worktrees/*,
 .worktrees/*, or a live worktree anywhere) count for the parent repo. A session started in a folder up to 3 levels
@@ -25,10 +28,13 @@ import datetime
 import errno
 import fnmatch
 import functools
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
+import stat
 import statistics
 import subprocess
 import sys
@@ -80,6 +86,23 @@ TYPED_WORDS_CAP = 200  # a pasted text costs typing time only up to this many wo
 READ_WORDS_PER_MIN = 230
 TYPE_WORDS_PER_MIN = 35
 QUESTION_COST_MIN = 0.2  # attention a question or a rejected tool call costs the owner
+USAGE_FIELDS = {"input": "input_tokens", "cache_read": "cache_read_input_tokens",
+                "cache_write": "cache_creation_input_tokens", "output": "output_tokens"}
+AGENT_TOOLS = ("Agent", "Task")
+AGENT_ID = re.compile(r"agentId:\s*([\w-]+)")
+DEFAULT_EFFORT, UNKNOWN_EFFORT = "default", "unknown"
+MISTAKE = re.compile(r"-\s*(\d{4}-\d{2}-\d{2})\s*\|[^|]*\|\s*([a-z]+)\s*\|\s*([a-z0-9-]+)\s*\|")  # date | role | kind | theme
+TASK_TITLE = re.compile(r"T-\d+:")
+GH_ERRORS = (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired)
+FACTS_FILE = "docs/architecture/project-facts.md"
+APPROVED_FILE = "business-checks-approved.json"
+CHECKS_HEADER = re.compile(r"- Business checks:\s*$")
+CHECK_LINE = re.compile(r"\s+-\s+([^:`]+?):\s*`([^`]+)`\s*$")
+FACT_LINE = re.compile(r"- (Approvals|Prod targets|Non-prod targets):\s*(.*)$")
+TARGET_KINDS = ("branch", "tag", "dir", "workspace")
+COMMA_OUTSIDE_TICKS = re.compile(r",(?=(?:[^`]*`[^`]*`)*[^`]*$)")
+MAX_CHECKS = 10
+CHECK_TIMEOUT = 120
 
 
 def projects_dir():
@@ -394,12 +417,114 @@ def asked(tool_input, t):
     return found
 
 
-def scan_file(path, since, until, branch=None, globs=(), sub=False):
-    r = {"active": False, "first": None, "last": None, "tool_calls": 0, "messages": [], "touches": [], "questions": []}
+def new_scan():
+    r = {"active": False, "first": None, "last": None, "tool_calls": 0, "messages": [], "touches": [], "questions": [],
+         "usage": {}, "effort_of": {}}  # usage: message id -> tokens; effort_of: agentId -> effort of the Agent call
     r.update({k: collections.Counter() for k in COUNTERS})
-    calls = {}
-    cron_exact, cron_prefixes = set(), set()  # short prompts match whole, long ones by their first CRON_PREFIX characters
-    heard = 0  # words of the last assistant text the owner has not yet reacted to
+    return r
+
+
+def new_memory():
+    """What one file's scan carries from record to record."""
+    return {"calls": {},  # tool_use id -> (tool name, command)
+            "agents": {},  # Agent tool_use id -> its effort
+            "cron_exact": set(), "cron_prefixes": set(),  # short prompts match whole, long ones by their first CRON_PREFIX
+            "heard": 0}  # words of the last assistant text the owner has not yet reacted to
+
+
+def owner_texts(content):
+    if isinstance(content, str):
+        texts = [content]
+    else:
+        texts = [c.get("text") for c in content or [] if isinstance(c, dict) and c.get("type") == "text"]
+    return [x.strip() for x in texts if isinstance(x, str)]
+
+
+def record_owner_touches(r, mem, t, content):
+    for text in owner_texts(content):
+        if not text or cron_fire(text, mem["cron_exact"], mem["cron_prefixes"]):
+            continue
+        if text.startswith(COMPACT_COMMAND):
+            text = "/compact"
+        elif text.startswith("<"):
+            continue
+        r["touches"].append(touch(t, r["tool_calls"], mem["heard"], text))
+        mem["heard"] = 0
+        if len(text) < 600:
+            r["messages"].append(text)
+
+
+def record_usage(r, d, message):
+    """Tokens of an assistant message, keyed by its id so a message logged twice counts once."""
+    usage = message.get("usage") if isinstance(message, dict) else None
+    key = message.get("id") or d.get("uuid") if isinstance(message, dict) else None
+    if d.get("type") != "assistant" or not isinstance(usage, dict) or not key:
+        return
+    r["usage"][str(key)] = {name: usage[field] if isinstance(usage.get(field), int) else 0
+                            for name, field in USAGE_FIELDS.items()}
+
+
+def record_cron_prompt(mem, prompt):
+    prompt = prompt.strip()
+    if len(prompt) >= CRON_PREFIX:
+        mem["cron_prefixes"].add(prompt[:CRON_PREFIX])
+    elif len(prompt) >= CRON_MIN:
+        mem["cron_exact"].add(normalize(prompt))
+
+
+def record_bash(r, cmd, tool_input, globs):
+    off = bool(tool_input.get("dangerouslyDisableSandbox"))
+    if off:
+        r["sandbox_off"][shape(cmd)] += 1
+    rule = ask_match(cmd, globs)
+    if rule:
+        r["ask_hits"][rule] += 1
+    if is_gh_write(cmd):
+        r["gh_writes"]["sandbox-off" if off else ("ask-rule" if rule else "sandboxed")] += 1
+
+
+def record_tool_use(r, mem, c, t, globs, sub):
+    name = c.get("name") if isinstance(c.get("name"), str) and c.get("name") else "?"
+    tool_input = c.get("input") if isinstance(c.get("input"), dict) else {}
+    r["tool_calls"] += 1
+    if name == "AskUserQuestion" and not sub:
+        r["questions"] += asked(tool_input, t)
+    elif name == "CronCreate" and isinstance(tool_input.get("prompt"), str):
+        record_cron_prompt(mem, tool_input["prompt"])
+    elif name in AGENT_TOOLS and not sub:
+        mem["agents"][str(c.get("id"))] = str(tool_input.get("effort") or DEFAULT_EFFORT)
+    cmd = tool_input.get("command") if name == "Bash" else ""
+    cmd = cmd if isinstance(cmd, str) else ""
+    mem["calls"][str(c.get("id"))] = (name, cmd)
+    if name == "Bash":
+        record_bash(r, cmd, tool_input, globs)
+    elif name.startswith("mcp__github__") and re.search(r"write|add_|create|update|merge|push", name):
+        r["gh_writes"]["mcp"] += 1
+
+
+def record_tool_result(r, mem, c, t, sub):
+    use_id = str(c.get("tool_use_id"))
+    name, _ = mem["calls"].get(use_id, ("?", ""))
+    if name == "AskUserQuestion" and not sub and not c.get("is_error"):  # the owner answered
+        r["touches"].append(touch(t, r["tool_calls"], mem["heard"]))
+        mem["heard"] = 0
+    text = c.get("content")
+    text = text if isinstance(text, str) else json.dumps(text)
+    joined = AGENT_ID.search(text) if use_id in mem["agents"] else None
+    if joined:
+        r["effort_of"][joined.group(1)] = mem["agents"][use_id]
+    if c.get("is_error") or "doesn't want to proceed" in text:
+        cls = classify(text)
+        r["errors"][cls] += 1
+        r["errors_by_tool"][name] += 1
+        if cls in ("user-rejected", "classifier-denied"):
+            r["approvals"][cls] += 1
+        if cls == "hook-block":
+            r["hook_blocks"][hook_reason(text)] += 1
+
+
+def scan_file(path, since, until, branch=None, globs=(), sub=False):
+    r, mem = new_scan(), new_memory()
     for d in records(path):
         t = stamp(d.get("timestamp"))
         if t is None or t < since or t > until:
@@ -411,75 +536,33 @@ def scan_file(path, since, until, branch=None, globs=(), sub=False):
         r["last"] = t
         message = d.get("message")
         content = message.get("content") if isinstance(message, dict) else None
+        record_usage(r, d, message)
         if d.get("type") == "user" and not sub and owner_record(d):
-            if isinstance(content, str):
-                texts = [content]
-            else:
-                texts = [c.get("text") for c in content or [] if isinstance(c, dict) and c.get("type") == "text"]
-            for text in (x.strip() for x in texts if isinstance(x, str)):
-                if not text or cron_fire(text, cron_exact, cron_prefixes):
-                    continue
-                if text.startswith(COMPACT_COMMAND):
-                    text = "/compact"
-                elif text.startswith("<"):
-                    continue
-                r["touches"].append(touch(t, r["tool_calls"], heard, text))
-                heard = 0
-                if len(text) < 600:
-                    r["messages"].append(text)
+            record_owner_touches(r, mem, t, content)
         if not isinstance(content, list):
             continue
-        for c in content:
-            if not isinstance(c, dict):
-                continue
+        for c in (c for c in content if isinstance(c, dict)):
             if c.get("type") == "text" and d.get("type") == "assistant" and not sub:
-                heard = len(str(c.get("text") or "").split()) or heard
+                mem["heard"] = len(str(c.get("text") or "").split()) or mem["heard"]
             elif c.get("type") == "tool_use":
-                name = c.get("name") if isinstance(c.get("name"), str) and c.get("name") else "?"
-                tool_input = c.get("input") if isinstance(c.get("input"), dict) else {}
-                r["tool_calls"] += 1
-                if name == "AskUserQuestion" and not sub:
-                    r["questions"] += asked(tool_input, t)
-                elif name == "CronCreate" and isinstance(tool_input.get("prompt"), str):
-                    prompt = tool_input["prompt"].strip()
-                    if len(prompt) >= CRON_PREFIX:
-                        cron_prefixes.add(prompt[:CRON_PREFIX])
-                    elif len(prompt) >= CRON_MIN:
-                        cron_exact.add(normalize(prompt))
-                cmd = tool_input.get("command") if name == "Bash" else ""
-                cmd = cmd if isinstance(cmd, str) else ""
-                calls[str(c.get("id"))] = (name, cmd)
-                if name == "Bash":
-                    off = bool(tool_input.get("dangerouslyDisableSandbox"))
-                    if off:
-                        r["sandbox_off"][shape(cmd)] += 1
-                    rule = ask_match(cmd, globs)
-                    if rule:
-                        r["ask_hits"][rule] += 1
-                    if is_gh_write(cmd):
-                        r["gh_writes"]["sandbox-off" if off else ("ask-rule" if rule else "sandboxed")] += 1
-                elif name.startswith("mcp__github__") and re.search(r"write|add_|create|update|merge|push", name):
-                    r["gh_writes"]["mcp"] += 1
+                record_tool_use(r, mem, c, t, globs, sub)
             elif c.get("type") == "tool_result":
-                name, _ = calls.get(str(c.get("tool_use_id")), ("?", ""))
-                if name == "AskUserQuestion" and not sub and not c.get("is_error"):  # the owner answered
-                    r["touches"].append(touch(t, r["tool_calls"], heard))
-                    heard = 0
-                text = c.get("content")
-                text = text if isinstance(text, str) else json.dumps(text)
-                if c.get("is_error") or "doesn't want to proceed" in text:
-                    cls = classify(text)
-                    r["errors"][cls] += 1
-                    r["errors_by_tool"][name] += 1
-                    if cls in ("user-rejected", "classifier-denied"):
-                        r["approvals"][cls] += 1
-                    if cls == "hook-block":
-                        r["hook_blocks"][hook_reason(text)] += 1
+                record_tool_result(r, mem, c, t, sub)
     return r
 
 
 def p90(sorted_values):
     return sorted_values[min(len(sorted_values) - 1, int(len(sorted_values) * 0.9))]
+
+
+def effort_table(runs):
+    """Runs grouped by the effort their Agent call asked for: how many, their total tokens, errors per run."""
+    groups = collections.defaultdict(list)
+    for run in runs:
+        groups[run["effort"]].append(run)
+    return {level: {"n": len(group), "tokens": sum(run["tokens"] for run in group),
+                    "errors_per": round(sum(run["errors"] for run in group) / len(group), 1)}
+            for level, group in sorted(groups.items())}
 
 
 def dispatch_table(dispatches):
@@ -491,7 +574,8 @@ def dispatch_table(dispatches):
             "n": n, "models": dict(collections.Counter(run["model"] for run in runs)),
             "median_min": round(statistics.median(mins), 1), "p90_min": round(p90(mins), 1),
             "calls_per": round(sum(run["calls"] for run in runs) / n, 1),
-            "errors_per": round(sum(run["errors"] for run in runs) / n, 1)}
+            "errors_per": round(sum(run["errors"] for run in runs) / n, 1),
+            "by_effort": effort_table(runs)}
     return table
 
 
@@ -514,15 +598,24 @@ def median_of(values, why):
     return metric(round(statistics.median(values), 1) if values else None, why)
 
 
+def read_factory_file(project, name):
+    """Text of docs/factory/<name> (capped), or None for a missing file, a symlink or anything but a regular file. The
+    file is project content, not trusted: no link is followed and a FIFO never blocks the open."""
+    path = Path(project) / "docs" / "factory" / name
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            return None
+        return f.read(DECISIONS_MAX_BYTES).decode("utf-8", errors="ignore")
+
+
 def decided_questions(project):
     """Normalized questions the project's decisions.md already answers (its `Q:` lines)."""
-    path = Path(project) / "docs" / "factory" / "decisions.md"
-    try:
-        if path.is_symlink():  # a link could point at any file on the machine
-            return set()
-        with open(path, "rb") as f:
-            text = f.read(DECISIONS_MAX_BYTES).decode("utf-8", errors="ignore")
-    except OSError:
+    text = read_factory_file(project, "decisions.md")
+    if text is None:
         return set()
     found = set()
     for line in text.splitlines():
@@ -551,6 +644,12 @@ def run_gaps(mains):
     return gaps
 
 
+def attention_metric(touches, asked_n, rejected):
+    minutes = (sum(x["heard"] / READ_WORDS_PER_MIN + x["words"] / TYPE_WORDS_PER_MIN for x in touches)
+               + QUESTION_COST_MIN * (asked_n + rejected))
+    return metric(round(minutes, 2))
+
+
 def scorecard(mains, project):
     """The owner-attention metrics of the active main sessions of the window."""
     touches = [x for main in mains for x in main["touches"]]
@@ -558,8 +657,6 @@ def scorecard(mains, project):
     rejected = sum(main["approvals"]["user-rejected"] for main in mains)
     gaps = run_gaps(mains)
     asked_n = len(questions)
-    attention = (sum(x["heard"] / READ_WORDS_PER_MIN + x["words"] / TYPE_WORDS_PER_MIN for x in touches)
-                 + QUESTION_COST_MIN * (asked_n + rejected))
     return {
         "touches": metric(len(touches)),
         "ack_touches": metric(sum(x["ack"] for x in touches)),
@@ -567,11 +664,218 @@ def scorecard(mains, project):
         "questions": metric(asked_n),
         "avoidable_share": share(sum(q["recommended"] for q in questions), asked_n, "no questions"),
         "repeat_ask_rate": share(repeated_questions(questions, decided_questions(project)), asked_n, "no questions"),
-        "attention_min": metric(round(attention, 2)),
+        "attention_min": attention_metric(touches, asked_n, rejected),
         "autonomy_ratio": share(sum(len(m["touches"]) <= 1 for m in mains), len(mains), "no active sessions"),
         "median_run_min": median_of([g[0] for g in gaps], "no two touches in one session"),
         "median_run_calls": median_of([g[1] for g in gaps], "no two touches in one session"),
     }
+
+
+def merged_prs_why(gh_result):
+    """Why a per-PR metric has no value, or None when it has merged PRs to divide by."""
+    if "error" in gh_result:
+        return "github skipped" if gh_result["error"] == "skipped" else "github unavailable"
+    return None if gh_result.get("merged_prs") else "no merged PRs"
+
+
+def tokens_metric(usage, gh_result):
+    """Tokens of the window per merged PR, each message id counted once across the main and subagent files."""
+    why = merged_prs_why(gh_result)
+    if why:
+        return metric(None, why)
+    return metric({name: round(sum(u[name] for u in usage.values()) / gh_result["merged_prs"]) for name in USAGE_FIELDS})
+
+
+def mistake_lines(project):
+    """[(date, kind, theme)] of docs/factory/mistakes.md, or None when the file is missing or unreadable."""
+    text = read_factory_file(project, "mistakes.md")
+    if text is None:
+        return None
+    found = (MISTAKE.match(line[:DECISION_LINE_MAX]) for line in text.splitlines())
+    return [m.groups() for m in found if m]
+
+
+def mistake_metrics(project, since, until, gh_result):
+    """(defects_per_pr, repeat_rate): defect lines per merged PR, and window lines whose theme an earlier-dated line has."""
+    lines = mistake_lines(project)
+    if lines is None:
+        return metric(None, "no mistakes.md"), metric(None, "no mistakes.md")
+    first_seen = {}
+    for date, _kind, theme in sorted(lines):
+        first_seen.setdefault(theme, date)
+    window = [x for x in lines if iso(since)[:10] <= x[0] <= iso(until)[:10]]
+    defects = sum(kind == "defect" for _date, kind, _theme in window)
+    prs_why = merged_prs_why(gh_result)
+    per_pr = metric(None, prs_why) if prs_why else metric(round(defects / gh_result["merged_prs"], 2))
+    return per_pr, share(sum(first_seen[theme] < date for date, _kind, theme in window), len(window), "no mistakes in window")
+
+
+def done_hours(project, since, until):
+    """Hours from createdAt to closedAt of the T-NNN issues closed in the window."""
+    day = datetime.datetime.fromtimestamp(since, datetime.timezone.utc).date().isoformat()
+    issues = gh(project, "issue", "list", "--state", "closed", "--search", f"closed:>={day}", "--limit", str(LIST_LIMIT),
+                "--json", "title,createdAt,closedAt")
+    hours = []
+    for issue in issues:
+        opened, closed = stamp(issue.get("createdAt")), stamp(issue.get("closedAt"))
+        if TASK_TITLE.match(str(issue.get("title"))) and opened and closed and since <= closed <= until:
+            hours.append((closed - opened) / 3600)
+    return sorted(hours)
+
+
+def time_to_done_metric(project, since, until, with_github):
+    if not with_github:
+        return metric(None, "github skipped")
+    try:
+        hours = done_hours(project, since, until)
+    except GH_ERRORS:
+        return metric(None, "github unavailable")
+    if not hours:
+        return metric(None, "no T-NNN issues closed")
+    return metric({"median": round(statistics.median(hours), 1), "p90": round(p90(hours), 1)})
+
+
+def git_out(project, *args):
+    """Stdout of a local git command, or None when it fails. Never prompts for credentials."""
+    try:
+        r = subprocess.run(["git", "-C", project, *args], capture_output=True, text=True, timeout=REMOTE_TIMEOUT,
+                           env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def default_ref(project):
+    """`origin/<default branch>` from the local ref (no fetch), or None."""
+    return (git_out(project, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or "").strip() or None
+
+
+def target_valid(entry, prod_line):
+    kind, _, value = entry.strip().partition(":")
+    if kind == "cmd":
+        return prod_line and bool(re.fullmatch(r"`[^`]+`", value.strip()))
+    return kind in TARGET_KINDS and bool(value.strip())
+
+
+def facts_valid(text):
+    """The note's facts grammar (3.2): an unknown kind, an empty value or prose in a targets or Approvals line is invalid."""
+    for line in text.splitlines():
+        m = FACT_LINE.match(line)
+        if not m:
+            continue
+        key, value = m.groups()
+        if key == "Approvals":
+            ok = value.strip() in ("prod-only", "all")
+        else:
+            ok = all(target_valid(e, key == "Prod targets") for e in COMMA_OUTSIDE_TICKS.split(value))
+        if not ok:
+            return False
+    return True
+
+
+def parse_checks(text):
+    """[(name, command)] of the `- Business checks:` block: its indented `- name: `command`` lines."""
+    checks, inside = [], False
+    for line in text.splitlines():
+        if CHECKS_HEADER.match(line):
+            inside = True
+        elif inside and (m := CHECK_LINE.match(line)):
+            checks.append((m.group(1).strip(), m.group(2).strip()))
+        elif inside and line.strip() and not line[0].isspace():
+            break
+    return checks
+
+
+def business_block(project, ref):
+    """([(name, command)], None) from the default branch's facts file, never the working tree, or (None, why)."""
+    text = ref and git_out(project, "show", f"{ref}:{FACTS_FILE}")
+    if not text:
+        return None, "no committed facts"
+    if not facts_valid(text):
+        return None, "facts invalid"
+    checks = parse_checks(text)
+    return (checks, None) if checks else (None, "no business checks")
+
+
+def block_hash(checks):
+    return hashlib.sha256("\n".join(f"{name}\t{command}" for name, command in checks).encode()).hexdigest()
+
+
+def approved_hashes():
+    try:
+        data = json.loads((overlay.state_dir() / APPROVED_FILE).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def approve_business_checks(project):
+    """Print the default branch's checks and record their hash as approved. Returns the exit code."""
+    checks, why = business_block(project, default_ref(project))
+    if not checks:
+        print(json.dumps({"error": why}))
+        return 2
+    path = overlay.state_dir() / APPROVED_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    scratch = path.with_suffix(".tmp")
+    scratch.write_text(json.dumps({**approved_hashes(), project: block_hash(checks)}, indent=1) + "\n", encoding="utf-8")
+    os.replace(scratch, path)
+    print(json.dumps({"project": project, "sha256": block_hash(checks),
+                      "checks": [{"name": n, "command": c} for n, c in checks]}, indent=1))
+    return 0
+
+
+def project_script(project, ref, command):
+    """argv of a command whose first word is a relative path to a regular file committed on the default branch, else None."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    first = words[0] if words else ""
+    if first.startswith("/") or ".." in first.split("/") or "/" not in first.strip("/"):
+        return None
+    relative = os.path.normpath(first)
+    listed = git_out(project, "ls-tree", ref, "--", relative) or ""
+    full = os.path.join(project, relative)
+    inside = os.path.realpath(full).startswith(os.path.realpath(project) + os.sep)
+    if not listed.startswith("100") or not inside or not os.path.isfile(full):  # mode 100xxx: a file, not a link or folder
+        return None
+    return [full, *words[1:]]
+
+
+def run_check(project, ref, name, command):
+    argv = project_script(project, ref, command)
+    if argv is None:
+        return {"name": name, "passed": None, "exit": None, "seconds": 0, "why": "not a project script"}
+    started = time.monotonic()
+    try:  # only the exit code and the duration are kept, never the output
+        code = subprocess.run(argv, cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=CHECK_TIMEOUT).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        code = None
+    return {"name": name, "passed": code == 0, "exit": code, "seconds": round(time.monotonic() - started, 1)}
+
+
+def business_checks_metric(project, requested):
+    """Pass or fail of the project's business checks. Runs only with the flag, from the default branch's facts, and only
+    for the block the owner approved."""
+    if not requested:
+        return metric(None, "not requested")
+    ref = default_ref(project)
+    checks, why = business_block(project, ref)
+    if not checks:
+        return metric(None, why)
+    if approved_hashes().get(project) != block_hash(checks):
+        return metric(None, "checks not approved")
+    return metric([run_check(project, ref, name, command) for name, command in checks[:MAX_CHECKS]])
+
+
+def delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks):
+    """The metrics that need GitHub, mistakes.md or the project's own checks."""
+    defects, repeats = mistake_metrics(project, since, until, gh_result)
+    return {"tokens_per_pr": tokens_metric(usage, gh_result), "defects_per_pr": defects, "repeat_rate": repeats,
+            "time_to_done_h": time_to_done_metric(project, since, until, with_github),
+            "business_checks": business_checks_metric(project, run_checks)}
 
 
 def gh(project, *args):
@@ -611,12 +915,12 @@ def github(project, since):
             "ci_p90_min": round(p90(durations), 1) if durations else None}
 
 
-def measure(project, since, until=None, branch=None, with_github=True):
+def measure(project, since, until=None, branch=None, with_github=True, run_checks=False):
     until = until or time.time()
     globs = load_ask_globs()
     total = {k: collections.Counter() for k in COUNTERS}
     sessions = tool_calls = sub_errors = 0
-    messages, dispatches, mains = [], collections.defaultdict(list), []
+    messages, dispatches, mains, usage = [], collections.defaultdict(list), [], {}
     for path, _cwd, root, _modified in main_sessions(since):
         if root != project:
             continue
@@ -624,17 +928,21 @@ def measure(project, since, until=None, branch=None, with_github=True):
         runs = [main] if main["active"] else []
         sessions += 1 if main["active"] else 0
         mains += runs
+        usage.update(main["usage"])
         for sub in subagent_files(path, since):
             s = scan_file(sub, since, until, branch, globs, sub=True)
             if not s["active"]:
                 continue
             runs.append(s)
+            usage.update(s["usage"])
             errors = sum(s["errors"].values())
             sub_errors += errors
             meta = meta_of(sub)
             dispatches[meta.get("agentType") or "unknown"].append({
                 "model": meta.get("model") or "inherit", "minutes": (s["last"] - s["first"]) / 60,
-                "calls": s["tool_calls"], "errors": errors})
+                "calls": s["tool_calls"], "errors": errors,
+                "effort": main["effort_of"].get(sub.stem.removeprefix("agent-"), UNKNOWN_EFFORT),
+                "tokens": sum(sum(u.values()) for u in s["usage"].values())})
         for run in runs:
             tool_calls += run["tool_calls"]
             for k in COUNTERS:
@@ -649,6 +957,7 @@ def measure(project, since, until=None, branch=None, with_github=True):
                 samples[kind].append(text[:300])
     errors = sum(total["errors"].values())
     top = lambda c: dict(c.most_common(TOP))  # noqa: E731
+    gh_result = github(project, since) if with_github else {"error": "skipped"}
     return {
         "project": project, "window": {"since": iso(since), "until": iso(until), "branch": branch},
         "sessions": sessions, "tool_calls": tool_calls, "skipped_files": len(SKIPPED),
@@ -661,8 +970,9 @@ def measure(project, since, until=None, branch=None, with_github=True):
                      "hook_blocks": sum(total["hook_blocks"].values()), "sandbox_off": sum(total["sandbox_off"].values()),
                      "ask_hits": sum(total["ask_hits"].values()), "corrections": counts["correction"],
                      "dispatches": sum(len(v) for v in dispatches.values())},
-        "scorecard": scorecard(mains, project),
-        "github": github(project, since) if with_github else {"error": "skipped"},
+        "scorecard": {**scorecard(mains, project),
+                      **delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks)},
+        "github": gh_result,
     }
 
 
@@ -766,11 +1076,22 @@ def run(argv):
     ap.add_argument("--due-out", help="with --project: also write <folder>/due.json, as retro-daily does")
     ap.add_argument("--no-github", action="store_true")
     ap.add_argument("--under", help="with --due: only the projects a session opened in this folder covers")
+    ap.add_argument("--business-checks", action="store_true",
+                    help="with --project: run the approved Business checks (owner-started sessions only)")
+    ap.add_argument("--approve-business-checks", action="store_true",
+                    help="with --project: print the Business checks and record their hash as approved")
     a = ap.parse_args(argv)
     if a.due_out and not a.project:
         ap.error("--due-out needs --project")
     if a.under and not a.due:
         ap.error("--under needs --due")
+    if (a.business_checks or a.approve_business_checks) and not a.project:
+        ap.error("--business-checks and --approve-business-checks need --project")
+    if (a.business_checks or a.approve_business_checks) and os.environ.get("RETRO_HEADLESS") == "1":
+        print(json.dumps({"error": "business checks run only in a session the owner started, never headless"}))
+        return 2
+    if a.approve_business_checks:
+        return approve_business_checks(os.path.realpath(a.project))
     for target in (a.out, a.due_out and str(Path(a.due_out) / overlay.DUE_FILE)):
         problem = target and out_problem(target)
         if problem:
@@ -790,7 +1111,7 @@ def run(argv):
         since = window_start(root, a.since)
         if since is None:
             ap.error(f"--since is not an ISO time: {a.since}")
-        result = measure(root, since, branch=a.branch, with_github=not a.no_github)
+        result = measure(root, since, branch=a.branch, with_github=not a.no_github, run_checks=a.business_checks)
     if SKIPPED and not a.project:
         print(f"retro-scan: skipped {len(SKIPPED)} unreadable transcript file(s)", file=sys.stderr)
     under = os.path.realpath(a.under) if a.under else None
