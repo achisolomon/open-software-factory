@@ -655,5 +655,115 @@ class DueTests(unittest.TestCase):
         self.assertEqual([(d["project"], d["sessions"]) for d in due], [(self.repo, 2)])
 
 
+def assistant(t, cwd, text=None, *tools):
+    blocks = [{"type": "text", "text": text}] if text else []
+    blocks += [{"type": "tool_use", "id": i, "name": n, "input": inp} for i, n, inp in tools]
+    return {"type": "assistant", "timestamp": iso(t), "cwd": cwd, "gitBranch": "main", "message": {"content": blocks}}
+
+
+def question(text, *labels):
+    return {"question": text, "options": [{"label": x} for x in labels]}
+
+
+class ScorecardTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture()
+        self.repo = str(self.f.repo)
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def measure(self):
+        return self.f.run("--project", self.repo, "--since", iso(NOW - 3600), "--no-github")
+
+    def test_scheduled_prompt_is_not_a_correction(self):
+        r, t = self.repo, NOW - 600
+        flags = [{"isMeta": True}, {"promptSource": "system"}, {"turnOrigin": "scheduled"},
+                 {"turnOrigin": "task_notification"}, {"turnOrigin": "peer"}]
+        rows = [dict(user("no, stop, check the build again", t + i, r), **flag) for i, flag in enumerate(flags)]
+        rows.append(dict(user("no, wrong file", t + 9, r), turnOrigin="human"))
+        self.f.session(r, rows)
+        m = self.measure()
+        self.assertEqual(m["user_message_counts"], {"correction": 1})
+        self.assertEqual(m["scorecard"]["touches"], {"value": 1})
+
+    def test_a_legacy_cron_prompt_is_dropped_by_its_prefix(self):
+        r, t = self.repo, NOW - 600
+        prompt = "Nightly sweep: stop and report anything wrong with the build again, then wait"
+        self.f.session(r, [assistant(t, r, None, ("c1", "CronCreate", {"prompt": prompt})),
+                           user(prompt, t + 5, r), user("no, wrong file", t + 9, r)])
+        m = self.measure()
+        self.assertEqual(m["user_message_counts"], {"correction": 1})
+        self.assertEqual(m["scorecard"]["touches"], {"value": 1})
+
+    def write_decisions(self, *lines):
+        (self.f.repo / "docs" / "factory" / "decisions.md").write_text("# Decisions\n" + "\n".join(lines) + "\n")
+
+    def test_scorecard_values_for_one_hand_computed_session(self):
+        r, t0 = self.repo, NOW - 1800
+        self.write_decisions("- 2026-11-01 | db | Q: Which   BRANCH should merge? | A: main | by: owner",
+                             "- 2026-11-02 | ui | Q: Dark mode? | A: yes | by: owner")
+        q1 = ("q1", "AskUserQuestion", {"questions": [question("Which database?", "Postgres (Recommended)", "SQLite"),
+                                                     question("Which branch should merge?", "main", "dev")]})
+        q2 = ("q2", "AskUserQuestion", {"questions": [question("which database", "Postgres", "SQLite")]})
+        cron = "Nightly sweep: stop and report anything wrong with the build again, then wait"
+        rows = [
+            assistant(t0, r, "word " * 46, q1),                                 # 46 words read: 0.2 min
+            result("q1", "User has answered: Postgres", t0 + 60, r, error=False),   # touch 1 (answer), calls 1
+            user("ok", t0 + 120, r),                                           # touch 2 (ack), 1 word: 1/35
+            assistant(t0 + 180, r, "word " * 23, ("b1", "Bash", {"command": "ls"})),   # 23 words: 0.1 min
+            user("please rename the module to billing now", t0 + 240, r),      # touch 3, 7 words: 0.2 min, calls 2
+            assistant(t0 + 300, r, None, ("b2", "Bash", {"command": "ls"})),
+            user("<command-name>/compact</command-name>", t0 + 360, r),        # touch 4 (compact), calls 3, 1 word
+            assistant(t0 + 420, r, None, q2),
+            result("q2", "The user doesn't want to proceed with this tool use", t0 + 480, r),  # rejected: 0.2 min
+            assistant(t0 + 500, r, None, ("c1", "CronCreate", {"prompt": cron})),
+            user(cron, t0 + 540, r),                                           # legacy cron fire: dropped
+            dict(user("no, stop, check the build again", t0 + 600, r), isMeta=True, turnOrigin="scheduled"),
+        ]
+        self.f.session(r, rows)
+        self.f.session(r, [bash("z", "git status", NOW - 100, r)])             # a second session needing no one
+        m = self.measure()
+        self.assertEqual(m["scorecard"], {
+            "touches": {"value": 4},
+            "ack_touches": {"value": 1},
+            "compact_touches": {"value": 1},
+            "questions": {"value": 3},
+            "avoidable_share": {"value": 0.33},   # 1 of 3 offered a (Recommended) option
+            "repeat_ask_rate": {"value": 0.67},   # "which branch should merge" in decisions.md, "which database" again
+            "attention_min": {"value": 1.36},     # 0.2+1/35 + 0.1+0.2 + 1/35 + 0.2 per question (3) and rejection (1)
+            "autonomy_ratio": {"value": 0.5},     # the second session has 0 touches, the first 4
+            "median_run_min": {"value": 2.0},     # gaps of 1, 2 and 2 minutes
+            "median_run_calls": {"value": 1.0},   # gaps of 0, 1 and 1 tool calls
+        })
+        self.assertEqual(m["user_message_counts"], {})
+        self.assertEqual((m["headline"]["sessions"], m["headline"]["corrections"]), (2, 0))
+
+    def test_no_questions_gives_null_with_a_reason(self):
+        r = self.repo
+        self.f.session(r, [user("go ahead", NOW - 100, r)])
+        card = self.measure()["scorecard"]
+        self.assertEqual(card["repeat_ask_rate"], {"value": None, "why": "no questions"})
+        self.assertEqual(card["avoidable_share"], {"value": None, "why": "no questions"})
+        self.assertEqual(card["ack_touches"], {"value": 1})
+        self.assertEqual(card["median_run_min"]["value"], None)
+
+    def test_a_state_dir_the_sandbox_blocks_prints_the_fix_and_exits_2(self):
+        retros = self.f.state / "retros"
+        retros.mkdir(parents=True)
+        r = self.repo
+        self.f.session(r, [user("go", NOW - 100, r)])
+        retros.chmod(0o500)
+        try:
+            proc = subprocess.run([sys.executable, str(SCRIPT), "--project", r, "--since", iso(NOW - 3600),
+                                   "--no-github", "--out", str(retros / "x" / "scan.json")],
+                                  capture_output=True, text=True, env=self.f.env())
+        finally:
+            retros.chmod(0o700)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn(load_module().overlay.STATE_FIX, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

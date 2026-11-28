@@ -66,6 +66,15 @@ CORRECTION = re.compile(r"\b(no|don't|dont|do not|stop|why did|why are|wrong|ins
 PREFERENCE = re.compile(r"\b(i prefer|i want|i'd rather|from now on|always|please use|let's use)\b", re.I)
 PRAISE = re.compile(r"\b(great|perfect|thanks|thank you|nice|good job|well done|love it|works now)\b", re.I)
 HOOK_REASON = re.compile(r"(Blocked: [^.(\n]{0,80}|Software Factory[^:\n]*: [^.\n]{0,80})")
+HUMAN_ORIGINS = (None, "human")  # turnOrigin of a message the owner typed; scheduled, task_notification and peer are not
+CRON_PREFIX = 60  # older transcripts carry no flags on a cron prompt: match its first characters against CronCreate
+ACK = re.compile(r"(ok|yes|go|go ahead|continue|approved|lgtm|sure|merge when green)\W*", re.I)
+COMPACT = re.compile(r"\b(compact|handover|checkpoint)\b", re.I)
+COMPACT_COMMAND = "<command-name>/compact"
+DECISION_QUESTION = re.compile(r"\bQ:\s*(.+?)\s*(?:\|\s*A:|$)", re.M)
+READ_WORDS_PER_MIN = 230
+TYPE_WORDS_PER_MIN = 35
+QUESTION_COST_MIN = 0.2  # attention a question or a rejected tool call costs the owner
 
 
 def projects_dir():
@@ -345,10 +354,41 @@ def hook_reason(text):
     return re.sub(r"\s+", " ", m.group(1) if m else text[:80]).strip()
 
 
+def owner_record(d):
+    """True for a record the owner caused. Scheduled prompts, task notifications and peer messages are not."""
+    return not d.get("isMeta") and d.get("promptSource") != "system" and d.get("turnOrigin") in HUMAN_ORIGINS
+
+
+def normalize(text):
+    return re.sub(r"[^a-z0-9]+", " ", str(text).lower()).strip()
+
+
+def touch(t, calls, heard, text=""):
+    """One time the owner was needed: when, how many tool calls had run, how many words of assistant text they read
+    first, and what they typed."""
+    return {"t": t, "calls": calls, "heard": heard, "words": len(text.split()),
+            "ack": bool(ACK.fullmatch(text)), "compact": bool(COMPACT.search(text))}
+
+
+def asked(tool_input, t):
+    questions = tool_input.get("questions")
+    found = []
+    for q in questions if isinstance(questions, list) else []:
+        if not isinstance(q, dict):
+            continue
+        options = q.get("options") if isinstance(q.get("options"), list) else []
+        labels = [o.get("label") for o in options if isinstance(o, dict)]
+        found.append({"t": t, "text": normalize(q.get("question")),
+                      "recommended": any(isinstance(x, str) and "(Recommended)" in x for x in labels)})
+    return found
+
+
 def scan_file(path, since, until, branch=None, globs=(), sub=False):
-    r = {"active": False, "first": None, "last": None, "tool_calls": 0, "messages": []}
+    r = {"active": False, "first": None, "last": None, "tool_calls": 0, "messages": [], "touches": [], "questions": []}
     r.update({k: collections.Counter() for k in COUNTERS})
     calls = {}
+    cron_prefixes = set()
+    heard = 0  # words of the last assistant text the owner has not yet reacted to
     for d in records(path):
         t = stamp(d.get("timestamp"))
         if t is None or t < since or t > until:
@@ -360,22 +400,37 @@ def scan_file(path, since, until, branch=None, globs=(), sub=False):
         r["last"] = t
         message = d.get("message")
         content = message.get("content") if isinstance(message, dict) else None
-        if d.get("type") == "user" and not sub:
+        if d.get("type") == "user" and not sub and owner_record(d):
             if isinstance(content, str):
                 texts = [content]
             else:
                 texts = [c.get("text") for c in content or [] if isinstance(c, dict) and c.get("type") == "text"]
-            r["messages"] += [x.strip() for x in texts
-                              if isinstance(x, str) and x and not x.lstrip().startswith("<") and len(x) < 600]
+            for text in (x.strip() for x in texts if isinstance(x, str)):
+                if not text or text.startswith(tuple(cron_prefixes)):
+                    continue
+                if text.startswith(COMPACT_COMMAND):
+                    text = "/compact"
+                elif text.startswith("<"):
+                    continue
+                r["touches"].append(touch(t, r["tool_calls"], heard, text))
+                heard = 0
+                if len(text) < 600:
+                    r["messages"].append(text)
         if not isinstance(content, list):
             continue
         for c in content:
             if not isinstance(c, dict):
                 continue
-            if c.get("type") == "tool_use":
+            if c.get("type") == "text" and d.get("type") == "assistant" and not sub:
+                heard = len(str(c.get("text") or "").split()) or heard
+            elif c.get("type") == "tool_use":
                 name = c.get("name") if isinstance(c.get("name"), str) and c.get("name") else "?"
                 tool_input = c.get("input") if isinstance(c.get("input"), dict) else {}
                 r["tool_calls"] += 1
+                if name == "AskUserQuestion" and not sub:
+                    r["questions"] += asked(tool_input, t)
+                elif name == "CronCreate" and isinstance(tool_input.get("prompt"), str):
+                    cron_prefixes.add(tool_input["prompt"][:CRON_PREFIX])
                 cmd = tool_input.get("command") if name == "Bash" else ""
                 cmd = cmd if isinstance(cmd, str) else ""
                 calls[str(c.get("id"))] = (name, cmd)
@@ -392,6 +447,9 @@ def scan_file(path, since, until, branch=None, globs=(), sub=False):
                     r["gh_writes"]["mcp"] += 1
             elif c.get("type") == "tool_result":
                 name, _ = calls.get(str(c.get("tool_use_id")), ("?", ""))
+                if name == "AskUserQuestion" and not sub and not c.get("is_error"):  # the owner answered
+                    r["touches"].append(touch(t, r["tool_calls"], heard))
+                    heard = 0
                 text = c.get("content")
                 text = text if isinstance(text, str) else json.dumps(text)
                 if c.get("is_error") or "doesn't want to proceed" in text:
@@ -427,6 +485,68 @@ def message_kind(text):
         if rx.search(text):
             return name
     return None
+
+
+def metric(value, why=None):
+    return {"value": value} if value is not None else {"value": None, "why": why}
+
+
+def share(part, whole, why):
+    return metric(round(part / whole, 2) if whole else None, why)
+
+
+def median_of(values, why):
+    return metric(round(statistics.median(values), 1) if values else None, why)
+
+
+def decided_questions(project):
+    """Normalized questions the project's decisions.md already answers (its `Q:` lines)."""
+    try:
+        text = (Path(project) / "docs" / "factory" / "decisions.md").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return set()
+    return {normalize(m.group(1)) for m in DECISION_QUESTION.finditer(text)}
+
+
+def repeated_questions(questions, decided):
+    """How many questions equal an earlier one in the window or one decisions.md answers."""
+    seen, repeats = set(), 0
+    for q in sorted(questions, key=lambda q: q["t"]):
+        repeats += q["text"] in seen or q["text"] in decided
+        seen.add(q["text"])
+    return repeats
+
+
+def run_gaps(mains):
+    """(minutes, tool calls) between consecutive touches of each main session."""
+    gaps = []
+    for main in mains:
+        ordered = sorted(main["touches"], key=lambda x: x["t"])
+        gaps += [((b["t"] - a["t"]) / 60, b["calls"] - a["calls"]) for a, b in zip(ordered, ordered[1:])]
+    return gaps
+
+
+def scorecard(mains, project):
+    """The owner-attention metrics of the active main sessions of the window."""
+    touches = [x for main in mains for x in main["touches"]]
+    questions = [q for main in mains for q in main["questions"]]
+    rejected = sum(main["approvals"]["user-rejected"] for main in mains)
+    gaps = run_gaps(mains)
+    asked_n = len(questions)
+    attention = (sum(x["heard"] / READ_WORDS_PER_MIN + x["words"] / TYPE_WORDS_PER_MIN for x in touches)
+                 + QUESTION_COST_MIN * (asked_n + rejected))
+    return {
+        "touches": metric(len(touches)),
+        "ack_touches": metric(sum(x["ack"] for x in touches)),
+        "compact_touches": metric(sum(x["compact"] for x in touches)),
+        "questions": metric(asked_n),
+        "avoidable_share": share(sum(q["recommended"] for q in questions), asked_n, "no questions"),
+        "repeat_ask_rate": share(repeated_questions(questions, decided_questions(project)), asked_n, "no questions"),
+        "attention_min": metric(round(attention, 2)),
+        "autonomy_ratio": share(sum(len(m["touches"]) <= 1 for m in mains), len(mains), "no active sessions"),
+        "median_run_min": median_of([g[0] for g in gaps], "no two touches in one session"),
+        "median_run_calls": median_of([g[1] for g in gaps], "no two touches in one session"),
+    }
 
 
 def gh(project, *args):
@@ -471,13 +591,14 @@ def measure(project, since, until=None, branch=None, with_github=True):
     globs = load_ask_globs()
     total = {k: collections.Counter() for k in COUNTERS}
     sessions = tool_calls = sub_errors = 0
-    messages, dispatches = [], collections.defaultdict(list)
+    messages, dispatches, mains = [], collections.defaultdict(list), []
     for path, _cwd, root, _modified in main_sessions(since):
         if root != project:
             continue
         main = scan_file(path, since, until, branch, globs)
         runs = [main] if main["active"] else []
         sessions += 1 if main["active"] else 0
+        mains += runs
         for sub in subagent_files(path, since):
             s = scan_file(sub, since, until, branch, globs, sub=True)
             if not s["active"]:
@@ -515,6 +636,7 @@ def measure(project, since, until=None, branch=None, with_github=True):
                      "hook_blocks": sum(total["hook_blocks"].values()), "sandbox_off": sum(total["sandbox_off"].values()),
                      "ask_hits": sum(total["ask_hits"].values()), "corrections": counts["correction"],
                      "dispatches": sum(len(v) for v in dispatches.values())},
+        "scorecard": scorecard(mains, project),
         "github": github(project, since) if with_github else {"error": "skipped"},
     }
 
@@ -597,6 +719,16 @@ def out_problem(out):
 
 
 def main(argv=None):
+    try:
+        return run(argv)
+    except OSError as err:  # a state dir the sandbox does not allow: one line with the fix, never a traceback
+        if not overlay.state_problem(err):
+            raise
+        print(f"retro-scan: {overlay.STATE_FIX}", file=sys.stderr)
+        return 2
+
+
+def run(argv):
     ap = argparse.ArgumentParser(description="Measure Software Factory sessions for the Retro Engine.")
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--discover", action="store_true")
