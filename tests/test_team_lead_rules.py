@@ -31,7 +31,7 @@ class TeamLeadRulesTests(unittest.TestCase):
     def test_prod_only_lists_what_is_done_and_what_still_asks(self):
         self.assert_on_line("**Approvals: prod-only.**", [
             "do without asking: merge to a non-prod branch when CI is green and reviews passed",
-            "push task branches", "open PRs", "non-prod infra apply and deploy",
+            "push task branches", "open PRs", "non-prod deploy",
             "remove your own worktrees (a branch delete still asks)",
             "Still ask for: requirements", "anything that reaches prod", "promote, prod apply, store publish",
             "spending money", "contacting people", "deleting data",
@@ -65,6 +65,27 @@ class TeamLeadRulesTests(unittest.TestCase):
             "branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*`",
             "`Non-prod targets: branch:*`",
             "image promote", "`workspace:dev` as non-prod",
+        ])
+
+    def test_default_branch_is_a_literal_prod_entry(self):
+        self.assert_on_line("Migrate the approvals facts", [
+            "plus the repo's default branch as a literal `branch:<name>` entry",
+            "`gh repo view --json defaultBranchRef`", "a default branch named `stable` is prod",
+        ])
+
+    def test_nonprod_apply_needs_saved_plan_that_deletes_nothing(self):
+        self.assert_on_line("**Approvals: prod-only.**", ["non-prod infra apply from a saved plan that deletes nothing"])
+
+    def test_migration_is_marked_and_announced_once(self):
+        self.assert_on_line("Migrate the approvals facts", [
+            "mark the migrated lines with a comment `by: migration` so they are not mistaken for owner words",
+            "tell the owner once in the next status, with the facts line to change for `Approvals: all`",
+        ])
+
+    def test_facts_read_from_default_branch_never_unmerged_edit(self):
+        self.assert_on_line("**Approvals: prod-only.**", [
+            "as they are on the default branch (`git show origin/<default>:docs/architecture/project-facts.md`)",
+            "never from an unmerged edit", "if the two copies differ, treat the target as prod",
         ])
 
     def test_prod_match_wins_and_no_match_is_prod(self):
