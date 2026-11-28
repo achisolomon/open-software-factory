@@ -1273,11 +1273,36 @@ class CheckCliTests(unittest.TestCase):
 
     def test_publish_from_a_now_folder_writes_a_now_report_and_a_daily_run_does_not_clash(self):  # T-024 AC1
         self.publish()
-        self.slug = "acme-now"
+        self.start_now_run(self.project)
         self.publish()
         self.assertEqual(sorted(p.name for p in self.retros().iterdir()),
                          ["2026-11-14-abcdef1-now.md", "2026-11-14-abcdef1.md"])
         self.assertEqual([r["kind"] for r in self.history_rows()], ["daily", "now"])
+
+    def start_now_run(self, project):
+        out = self.check("now", "--project", project, "--day", "2026-11-14")
+        self.slug = Path(out["folder"]).name
+        return out
+
+    def test_a_project_named_x_now_and_a_project_x_get_separate_folders_and_the_right_kinds(self):  # #265, #262
+        for name in ("x", "x-now"):
+            (self.base / "work" / name / "docs" / "factory").mkdir(parents=True)
+        self.project = self.base / "work" / "x"
+        self.start_now_run(self.project)
+        self.publish()
+        self.project = self.base / "work" / "x-now"
+        self.slug = "x-now"  # the daily launcher's folder for the project named x-now
+        self.publish()
+        self.assertEqual(sorted(p.name for p in self.run_dir.parent.iterdir()), ["x-now", "x.now"])
+        self.assertEqual([r["kind"] for r in self.history_rows()], ["now", "daily"])
+        self.assertEqual([p.name for p in self.retros().iterdir()], ["2026-11-14-abcdef1.md"])
+        self.assertEqual([p.name for p in (self.base / "work" / "x" / "docs" / "factory" / "retros").iterdir()],
+                         ["2026-11-14-abcdef1-now.md"])
+
+    def test_a_folder_name_alone_never_makes_a_run_a_now_run(self):  # #265
+        self.slug = "acme.now"
+        self.publish()
+        self.assertEqual(self.history_rows()[0]["kind"], "daily")
 
     def test_publish_copies_the_scorecard_into_the_history_row_and_omits_it_when_absent(self):  # T-024 AC2
         self.publish()
@@ -1290,12 +1315,22 @@ class CheckCliTests(unittest.TestCase):
         inside = str(self.state / "overlay" / ".lock")
         with mock.patch.dict(os.environ, self.env):
             for errno_ in (errno.EPERM, errno.EACCES):
-                self.assertEqual(overlay.state_problem(PermissionError(errno_, "denied", inside)), overlay.STATE_FIX)
+                self.assertEqual(overlay.state_problem(PermissionError(errno_, "denied", inside)), self.state_fix)
             self.assertIsNone(overlay.state_problem(PermissionError(errno.EACCES, "denied", str(self.base / "elsewhere"))))
             self.assertIsNone(overlay.state_problem(OSError(errno.ENOENT, "missing", inside)))
             self.assertIsNone(overlay.state_problem(PermissionError(errno.EACCES, "denied")))
-        self.assertIn("sandbox.filesystem.allowWrite", overlay.STATE_FIX)
-        self.assertIn("~/.claude/settings.json", overlay.STATE_FIX)
+        self.assertIn("sandbox.filesystem.allowWrite", self.state_fix)
+        self.assertIn("~/.claude/settings.json", self.state_fix)
+
+    @property
+    def state_fix(self):
+        """What the fix line must say: the folder SOFTWARE_FACTORY_HOME names, not the default (#237)."""
+        with mock.patch.dict(os.environ, self.env):
+            return overlay.state_fix()
+
+    def test_the_fix_line_names_the_real_state_folder_not_the_default(self):  # #237, T-024 item 7
+        self.assertIn(str(self.state), self.state_fix)
+        self.assertNotIn(".software-factory", self.state_fix)
 
     def read_only_state(self):
         if os.geteuid() == 0:
@@ -1308,7 +1343,7 @@ class CheckCliTests(unittest.TestCase):
         r = subprocess.run([sys.executable, str(CHECK), "apply", str(self.write("c.jsonl", [plain()]))],
                            capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertEqual(json.loads(r.stdout)["fix"], overlay.STATE_FIX)
+        self.assertEqual(json.loads(r.stdout)["fix"], self.state_fix)
         self.assertNotIn("Traceback", r.stderr)
 
     def test_writable_is_true_on_a_writable_dir_and_leaves_no_probe_file(self):  # T-024 AC4
@@ -1318,7 +1353,7 @@ class CheckCliTests(unittest.TestCase):
 
     def test_writable_exits_1_with_the_fix_on_a_read_only_dir(self):  # T-024 AC4
         self.read_only_state()
-        self.assertEqual(self.check("writable", code=1), {"writable": False, "fix": overlay.STATE_FIX})
+        self.assertEqual(self.check("writable", code=1), {"writable": False, "fix": self.state_fix})
 
     def test_writable_takes_no_lock(self):  # T-024 AC4
         self.check("writable")
@@ -1356,10 +1391,35 @@ class CheckCliTests(unittest.TestCase):
         self.assertTrue(self.trend(0, history=(0, 0, 0, 0))["plateau"])
         self.assertFalse(self.trend(1, history=(0, 0, 0, 0))["plateau"])
 
-    def test_trend_skips_now_rows_and_non_numeric_cells(self):  # T-024 AC5
+    def test_trend_skips_now_rows_and_old_rows_with_no_numeric_value_for_the_key(self):  # #262 item 1
         self.seed_history(1, 2, kind="now")
-        out = self.trend(10, history=(10,), why_only=None)
-        self.assertEqual(out["previous"], [10])
+        self.seed_history(10)
+        project = str(self.project)
+        with open(self.state / "retro-metrics.jsonl", "a", encoding="utf-8") as f:
+            for row in ({"project": project, "scorecard": {"touches": {"value": None, "why": "none"}}},
+                        {"project": project, "scorecard": {"other": {"value": 3}}},
+                        {"project": project, "scorecard": {"touches": "bad"}},
+                        {"project": project, "headline": {}}):
+                f.write(json.dumps(row) + "\n")
+            f.write("{malformed\n")
+        self.assertEqual(self.trend(10)["previous"], [10])
+
+    def test_trend_looks_further_back_when_the_newest_rows_lack_the_key(self):  # #227, #262 item 3
+        self.seed_history(1, 2, 3, 4, 5)
+        with open(self.state / "retro-metrics.jsonl", "a", encoding="utf-8") as f:
+            f.writelines(json.dumps({"project": str(self.project), "scorecard": {"other": {"value": 9}}}) + "\n"
+                         for _ in range(2))
+        self.assertEqual(self.trend(6)["previous"], [2, 3, 4, 5])
+
+    def test_writable_says_what_failed_on_a_read_only_disk_without_the_sandbox_fix(self):  # #262 item 4
+        module = load_check()
+        failure = OSError(errno.EROFS, "Read-only file system", str(self.state))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(module.tempfile, "TemporaryFile", side_effect=failure), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(module.main(["writable"]), 1)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result, {"writable": False, "error": "cannot write the state folder: Read-only file system"})
 
     def test_trend_lists_only_numeric_keys_of_this_week(self):  # T-024 AC5
         self.report()

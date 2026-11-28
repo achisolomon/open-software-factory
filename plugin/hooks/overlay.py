@@ -83,17 +83,19 @@ def state_dir():
     return Path(chosen) if chosen else default
 
 
-STATE_FIX = ("The sandbox blocks writes to the retro state folder. Add ~/.software-factory to "
-             "sandbox.filesystem.allowWrite in ~/.claude/settings.json, then run it again.")
+def state_fix():
+    """The one fix line, naming the folder state_dir() returns now (SOFTWARE_FACTORY_HOME aware). Nothing edits settings."""
+    return (f"The sandbox blocks writes to the retro state folder. Add {state_dir()} to "
+            "sandbox.filesystem.allowWrite in ~/.claude/settings.json, then run it again.")
 
 
 def state_problem(err):
-    """STATE_FIX for an OSError with EPERM or EACCES on a path at or under state_dir(), else None."""
+    """state_fix() for an OSError with EPERM or EACCES on a path at or under state_dir(), else None."""
     if err.errno not in (errno.EPERM, errno.EACCES) or not err.filename:
         return None
     state = state_dir()
     path = Path(os.path.abspath(err.filename))
-    return STATE_FIX if path == state or state in path.parents else None
+    return state_fix() if path == state or state in path.parents else None
 
 
 def overlay_file(name):

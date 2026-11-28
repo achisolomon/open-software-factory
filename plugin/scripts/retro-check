@@ -43,10 +43,16 @@ Every command except check, lessons and scrub holds an exclusive lock on <state>
                                                         lesson is not [a-z0-9-]{1,40}, or when the report shares 8+
                                                         words in a row with a raw user message or PR comment sample in
                                                         a scan *.json in that folder
-                                                        A run folder named *-now writes <date>-<sha7>-now.md; the
-                                                        history row gets kind (now or daily) and the scan's scorecard
+                                                        A run folder made by "now" (it holds a kind marker only that
+                                                        command writes) publishes <date>-<sha7>-now.md; the history row
+                                                        gets kind (now or daily) and the scan's scorecard
+  retro-check now --project P [--day YYYY-MM-DD]        create the run folder <state>/retros/<day>/<slug>.now/ for a retro
+                                                        now and write its kind marker. A "." never occurs in a daily
+                                                        slug, so a now run can never share a folder with a daily run
   retro-check writable                                  no lock: exit 0 {"writable": true}, or exit 1 with "fix" when the
-                                                        state folder cannot be written (sandbox). Leaves no file behind
+                                                        sandbox blocks the state folder, or with "error" for any other
+                                                        write failure (read-only disk, full disk). Creates the state
+                                                        folder when missing; leaves no probe file behind
   retro-check trend --project P --metrics FILE          per numeric scorecard key: this_week, previous (up to 4 weekly
                                                         values, oldest first, "now" rows left out) and plateau (the
                                                         last 3 week-over-week moves are each under 5%). Read-only
@@ -86,7 +92,10 @@ REVIEW_HEADING = re.compile(r"^#{1,6}\s.*review", re.I | re.M)
 SHA = re.compile(r"[0-9a-f]{7,40}")
 USER_ONLY = ("approve", "drop", "retire", "keep")
 READ_ONLY = ("check", "lessons", "scrub", "draft-diff", "writable", "trend")  # every other command takes the overlay lock (shared with the SessionStart refresh)
-NOW_SUFFIX = "-now"  # a run folder (and so a report) made by "retro now" ends in this
+NOW_SUFFIX = "-now"  # a report made by a "retro now" run ends in this
+NOW_FOLDER_SUFFIX = ".now"  # "." is outside the daily slug alphabet (a-z0-9 and hyphen), so no daily folder can match
+KIND_FILE = "kind"  # in the run folder; only "retro-check now" writes it, the agent can write only work/
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 TREND_WEEKS = 4  # previous weekly rows shown
 PLATEAU_POINTS = 4  # 4 weekly values give the 3 week-over-week moves
 PLATEAU_MOVE = 0.05
@@ -403,6 +412,27 @@ def cmd_draft_diff(draft, repo):
     return {"extra": extra}, 1 if extra else 0
 
 
+def run_kind(run_dir):
+    """now when the run folder holds the marker "retro-check now" wrote, else daily. Never read from the folder name."""
+    marker = Path(run_dir) / KIND_FILE
+    if marker.is_file() and not marker.is_symlink() and marker.read_text(encoding="utf-8").strip() == "now":
+        return "now"
+    return "daily"
+
+
+def cmd_now(project, day):
+    day = day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if not DAY.fullmatch(day):
+        raise CheckError("--day must be YYYY-MM-DD")
+    if not Path(project).is_dir():
+        raise CheckError(f"{project} is not a folder")
+    slug = re.sub(r"[^a-z0-9]+", "-", Path(project).name.lower()).strip("-") or "project"
+    folder = overlay.state_dir() / overlay.RUNS_DIR / day / f"{slug}{NOW_FOLDER_SUFFIX}"
+    folder.mkdir(parents=True, exist_ok=True)
+    overlay.atomic_write(folder / KIND_FILE, b"now\n")
+    return {"folder": str(folder), "slug": slug, "kind": "now"}, 0
+
+
 def cmd_publish(report, project, sha, metrics_path, changes_path, verdicts_path):
     if not SHA.fullmatch(sha):
         raise CheckError("--sha must be 7 to 40 lowercase hex characters")
@@ -436,7 +466,7 @@ def cmd_publish(report, project, sha, metrics_path, changes_path, verdicts_path)
     if copied:
         raise CheckError(f"the report copies {COPY_WORDS}+ words of raw scan text on lines {copied}")
     retros = checked_retros_dir(project)
-    kind = "now" if run_dir.name.endswith(NOW_SUFFIX) else "daily"
+    kind = run_kind(run_dir)
     dest = retros / f"{date}-{sha[:7]}{NOW_SUFFIX if kind == 'now' else ''}.md"
     if dest.is_symlink() or dest.resolve().parent != retros.resolve():
         raise CheckError(f"{dest} is outside {retros} or a symlink")
@@ -463,9 +493,10 @@ def cmd_writable():
         with tempfile.TemporaryFile(dir=state):
             pass
     except OSError as err:
-        if not overlay.state_problem(err):
-            raise
-        return {"writable": False, "fix": overlay.STATE_FIX}, 1
+        fix = overlay.state_problem(err)
+        if fix:
+            return {"writable": False, "fix": fix}, 1
+        return {"writable": False, "error": f"cannot write the state folder: {err.strerror or err}"}, 1
     return {"writable": True}, 0
 
 
@@ -495,10 +526,11 @@ def cmd_trend(project, metrics_path):
     require_scan_of(metrics, project)
     # "now" rows are on-demand, not a week: they would distort the week-over-week moves
     rows = [r for r in overlay.read_jsonl(overlay.history_file())
-            if r.get("project") == project and r.get("kind") != "now" and isinstance(r.get("scorecard"), dict)]
+            if r.get("project") == project and r.get("kind") != "now"]
     out = {}
     for key, value in scorecard_values(metrics).items():
-        earlier = [scorecard_values(r)[key] for r in rows[-TREND_WEEKS:] if key in scorecard_values(r)]
+        # filter per key first, so a key missing from the newest rows looks further back for 4 values
+        earlier = [v[key] for v in map(scorecard_values, rows) if key in v][-TREND_WEEKS:]
         out[key] = {"this_week": value, "previous": earlier, "plateau": plateaued(earlier + [value])}
     return out, 0
 
@@ -529,6 +561,9 @@ def build_parser():
         p.add_argument(flag, required=True)
     p.add_argument("--verdicts")
     sub.add_parser("writable")
+    p = sub.add_parser("now")
+    p.add_argument("--project", required=True)
+    p.add_argument("--day")
     p = sub.add_parser("trend")
     p.add_argument("--project", required=True)
     p.add_argument("--metrics", required=True)
@@ -555,6 +590,8 @@ def run(a):
         return cmd_scrub(a.files, a.strict)
     if a.cmd == "draft-diff":
         return cmd_draft_diff(a.draft, a.repo)
+    if a.cmd == "now":
+        return cmd_now(str(Path(a.project).resolve()), a.day)
     if a.cmd == "writable":
         return cmd_writable()
     if a.cmd == "trend":
@@ -569,8 +606,9 @@ def main(argv=None):
             out, code = run(a)
     except (CheckError, OSError, ValueError) as err:  # a clear message and exit 2, never a traceback
         out, code = {"error": str(err)}, 2
-        if isinstance(err, OSError) and overlay.state_problem(err):
-            out["fix"] = overlay.STATE_FIX
+        fix = overlay.state_problem(err) if isinstance(err, OSError) else None
+        if fix:
+            out["fix"] = fix
     # check prints one line: the skill and the agent read it as a single verdict, the other commands print lists
     print(json.dumps(out, indent=None if a.cmd == "check" else 1, ensure_ascii=False))
     return code
