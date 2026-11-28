@@ -4,20 +4,26 @@ The fixture is a throwaway factory project (a git repo with an origin ref and co
 `terraform` and `tofu` programs on PATH in a folder outside the project. No network, no real cloud tools.
 """
 
+import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
+import warnings
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOKS = ROOT / "plugin" / "hooks"
+FIXTURES = ROOT / "tests" / "fixtures" / "tfplan"
 sys.path.insert(0, str(HOOKS))
 
 import approvals  # noqa: E402
@@ -33,7 +39,8 @@ DEFAULT_PROD = "branch:main, tag:*, dir:infra/prod, workspace:prod"
 DEFAULT_NONPROD = "branch:dev, branch:*, dir:infra/dev, workspace:dev"
 MERGE = "gh pr merge 12 --squash --match-head-commit abc123"
 APPLY = "terraform -chdir=infra/dev apply tfplan"
-MAIN_TF = 'terraform {\n  backend "s3" {}\n}\n'
+MAIN_TF = (FIXTURES / "main.tf").read_text()  # the code the golden dev and override plans were made from
+DEV_CONFIG = {"path": "dev.tfstate", "workspace_dir": None}
 NO_DELETE_PLAN = {"resource_changes": [{"change": {"actions": ["no-op"]}}, {"change": {"actions": ["update"]}}]}
 FAKE_GH = """#!/bin/sh
 [ -n "$FAKE_GH_SLEEP" ] && exec sleep "$FAKE_GH_SLEEP"
@@ -65,6 +72,68 @@ def pr_view(**changes):
             "files": [{"path": "src/app.py"}], "changedFiles": 1}
     view.update(changes)
     return view
+
+
+def varint(number):
+    out = b""
+    while number > 0x7F:
+        out, number = out + bytes([number & 0x7F | 0x80]), number >> 7
+    return out + bytes([number])
+
+
+def pb_field(number, payload, wire=2):
+    """One protobuf field: a varint value (wire 0) or length-delimited bytes (wire 2)."""
+    key = varint(number << 3 | wire)
+    return key + (varint(payload) if wire == 0 else varint(len(payload)) + payload)
+
+
+def mp(value):
+    """msgpack for the values a backend config holds: None, bool, small int, short str, list, dict."""
+    if value is None:
+        return b"\xc0"
+    if isinstance(value, bool):
+        return b"\xc3" if value else b"\xc2"
+    if isinstance(value, int):
+        return bytes([value])
+    if isinstance(value, str):
+        raw = value.encode()
+        return bytes([0xA0 | len(raw)]) + raw
+    if isinstance(value, list):
+        return bytes([0x90 | len(value)]) + b"".join(mp(item) for item in value)
+    return bytes([0x80 | len(value)]) + b"".join(mp(key) + mp(item) for key, item in value.items())
+
+
+def golden_entries(name="dev"):
+    """The tfconfig entries of a golden plan, as (entry name, bytes)."""
+    with zipfile.ZipFile(FIXTURES / f"{name}.tfplan") as archive:
+        return [(entry, archive.read(entry)) for entry in archive.namelist() if entry.startswith("tfconfig/")]
+
+
+def golden_tfplan(name="dev"):
+    with zipfile.ZipFile(FIXTURES / f"{name}.tfplan") as archive:
+        return archive.read("tfplan")
+
+
+def zip_bytes(entries):
+    """A zip from (name, bytes) pairs; a repeated name makes a duplicate entry, as a forged plan could."""
+    buffer = io.BytesIO()
+    with warnings.catch_warnings(), zipfile.ZipFile(buffer, "w") as archive:
+        warnings.simplefilter("ignore")  # zipfile warns about a duplicate name; making one on purpose is the point
+        for name, data in entries:
+            archive.writestr(name, data)
+    return buffer.getvalue()
+
+
+def build_plan(backend_type="local", config_msgpack=None, workspace="default", extra_fields=b"", backend_extra=b"",
+               version=3, backend=True, tfplan=None, entries=()):
+    """A saved-plan zip (bytes): the golden dev tfconfig snapshot plus a hand-encoded `tfplan` record."""
+    config = mp(DEV_CONFIG) if config_msgpack is None else config_msgpack
+    record = pb_field(1, version, wire=0)
+    if backend:
+        body = pb_field(1, backend_type.encode()) + pb_field(2, pb_field(1, config)) + pb_field(3, workspace.encode())
+        record += pb_field(13, body + backend_extra)
+    record += extra_fields
+    return zip_bytes([*golden_entries(), ("tfplan", record if tfplan is None else tfplan), *entries])
 
 
 def decision_of(result):
@@ -187,11 +256,11 @@ class ProjectFixture(unittest.TestCase):
         self.temp_roots = patcher.start()
         self.addCleanup(patcher.stop)
         dev = self.project / "infra" / "dev"
-        for stale in (dev / ".terraform" / "environment", dev / "extra.tf"):
+        for stale in (dev / ".terraform" / "environment", dev / "extra.tf", dev / "extra.tofu"):
             if stale.exists():
                 stale.unlink()
         (dev / "main.tf").write_text(MAIN_TF)
-        self.build_plan(dev)
+        self.install_golden(dev)
         self.default_file.write_text("main\n")
         self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
         self.write_facts(f"- Approvals: prod-only\n- Prod targets: {DEFAULT_PROD}\n"
@@ -212,16 +281,23 @@ class ProjectFixture(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         path.write_text(working)
 
-    def build_plan(self, directory, files=None, manifest=True, plan="tfplan"):
-        """A saved-plan zip in `directory`: the .tf files there as the `tfconfig/m-/` snapshot, or `files`."""
+    def install_golden(self, directory, plan="dev", record="dev"):
+        """Golden plan `plan` as `directory/tfplan` and golden init record `record` as DIR's `.terraform` record."""
         directory = Path(directory)
-        if files is None:
-            files = {p.name: p.read_bytes() for p in directory.iterdir() if p.name.endswith((".tf", ".tf.json"))}
-        with zipfile.ZipFile(directory / plan, "w") as archive:
-            if manifest:
-                archive.writestr("tfconfig/modules.json", '{"Modules":[]}')
-            for name, data in files.items():
-                archive.writestr(f"tfconfig/m-/{name}" if "/" not in name else name, data)
+        shutil.copy(FIXTURES / f"{plan}.tfplan", directory / "tfplan")
+        (directory / ".terraform").mkdir(exist_ok=True)
+        shutil.copy(FIXTURES / f"{record}.terraform.tfstate", directory / ".terraform" / "terraform.tfstate")
+
+    def write_plan(self, data, directory=None):
+        """A built plan (zip bytes) as `tfplan` in DIR (infra/dev by default)."""
+        (Path(directory or self.project / "infra" / "dev") / "tfplan").write_bytes(data)
+
+    def snapshot_plan(self, files=None, manifest=True):
+        """A plan whose `tfconfig/m-/` snapshot is `files` (the golden main.tf by default), with the dev backend."""
+        files = {"main.tf": MAIN_TF.encode()} if files is None else files
+        entries = [("tfconfig/modules.json", b'{"Modules":[]}')] if manifest else []
+        entries += [(name if "/" in name else f"tfconfig/m-/{name}", data) for name, data in files.items()]
+        self.write_plan(zip_bytes([*entries, ("tfplan", golden_tfplan())]))
 
     def facts_text(self, prod, nonprod, approvals_value="prod-only"):
         return f"- Approvals: {approvals_value}\n- Prod targets: {prod}\n- Non-prod targets: {nonprod}\n"
@@ -407,8 +483,8 @@ class FactsTrustTests(ProjectFixture):
 
 
 class TerraformTests(ProjectFixture):
-    def test_the_apply_of_a_plan_with_no_delete_is_allowed_for_terraform_and_tofu(self):
-        for command in (APPLY, "tofu -chdir=infra/dev apply -auto-approve -input=false tfplan"):
+    def test_the_apply_of_a_plan_with_no_delete_is_allowed_for_terraform(self):
+        for command in (APPLY, "terraform -chdir=infra/dev apply -auto-approve -input=false tfplan"):
             with self.subTest(command=command):
                 self.assertEqual(self.approvals_says(command), "allow")
                 self.assertIsNone(self.gate_says(command))
@@ -416,7 +492,7 @@ class TerraformTests(ProjectFixture):
     def test_the_apply_is_allowed_from_a_worktree_cwd_252(self):
         worktree = self.base / f"wt-{time.monotonic_ns()}"
         self.git("worktree", "add", "-q", "-b", worktree.name, str(worktree))
-        self.build_plan(worktree / "infra" / "dev")
+        self.install_golden(worktree / "infra" / "dev")
         self.assert_non_prod(APPLY, cwd=worktree)
 
     def test_a_plan_that_deletes_or_replaces_is_prod_252(self):
@@ -471,6 +547,7 @@ class TerraformTests(ProjectFixture):
                 self.assert_prod(APPLY, env=env)
 
     def test_a_listed_nonprod_workspace_is_allowed(self):
+        self.write_plan(build_plan(workspace="dev"))
         self.assert_non_prod(APPLY, env={"TF_WORKSPACE": "dev"})
 
 
@@ -643,8 +720,7 @@ class PlanBindingTests(ProjectFixture):
         self.assert_non_prod(APPLY)
 
     def test_a_backend_block_that_differs_by_one_byte_is_prod(self):
-        dev = self.project / "infra" / "dev"
-        self.build_plan(dev, files={"main.tf": MAIN_TF.replace("s3", "s4").encode()})
+        self.snapshot_plan(files={"main.tf": MAIN_TF.replace("dev.tfstate", "dev.tfstatf").encode()})
         self.assertIn("other configuration", self.assert_prod(APPLY))
 
     def test_an_extra_tf_file_in_dir_is_prod(self):
@@ -652,8 +728,7 @@ class PlanBindingTests(ProjectFixture):
         self.assertIn("other configuration", self.assert_prod(APPLY))
 
     def test_an_extra_snapshot_file_is_prod(self):
-        dev = self.project / "infra" / "dev"
-        self.build_plan(dev, files={"main.tf": MAIN_TF.encode(), "extra.tf": b"# only in the plan\n"})
+        self.snapshot_plan(files={"main.tf": MAIN_TF.encode(), "extra.tf": b"# only in the plan\n"})
         self.assertIn("other configuration", self.assert_prod(APPLY))
 
     def test_a_plan_that_is_not_a_zip_is_prod(self):
@@ -661,22 +736,165 @@ class PlanBindingTests(ProjectFixture):
         self.assertIn("not a readable zip", self.assert_prod(APPLY))
 
     def test_a_zip_without_a_root_snapshot_or_manifest_is_prod(self):
-        dev = self.project / "infra" / "dev"
-        self.build_plan(dev, files={})
+        self.snapshot_plan(files={})
         self.assert_prod(APPLY)
-        self.build_plan(dev, manifest=False)
+        self.snapshot_plan(manifest=False)
         self.assertIn("manifest", self.assert_prod(APPLY))
 
     def test_a_nested_file_in_the_root_snapshot_is_prod(self):
-        self.build_plan(self.project / "infra" / "dev", files={"main.tf": MAIN_TF.encode(),
-                                                               "tfconfig/m-/sub/x.tf": b"x"})
+        self.snapshot_plan(files={"main.tf": MAIN_TF.encode(), "tfconfig/m-/sub/x.tf": b"x"})
         self.assert_prod(APPLY)
 
     def test_tofu_also_reads_tofu_files(self):
-        dev = self.project / "infra" / "dev"
-        (dev / "extra.tofu").write_text("# tofu only\n")
+        (self.project / "infra" / "dev" / "extra.tofu").write_text("# tofu only\n")
         self.assert_non_prod(APPLY)  # terraform ignores .tofu files, so the snapshot without it still matches ...
-        self.assert_prod("tofu -chdir=infra/dev apply tfplan")  # ... while tofu counts it and the snapshot lacks it
+        self.assertIn("other configuration", self.assert_prod("tofu -chdir=infra/dev apply tfplan"))  # ... tofu counts it
+
+    def test_a_duplicate_entry_name_in_the_plan_is_prod(self):
+        self.write_plan(build_plan(entries=[("tfconfig/m-/main.tf", b"# the last duplicate wins in zipfile\n")]))
+        self.assertIn("same name", self.assert_prod(APPLY))
+
+
+class PlanBackendTests(ProjectFixture):
+    """Item 27 [275]: the plan's own backend and workspace must be those DIR is initialised with (closes R6)."""
+
+    def write_record(self, text, directory=None):
+        record = Path(directory or self.project / "infra" / "dev") / ".terraform" / "terraform.tfstate"
+        record.parent.mkdir(exist_ok=True)
+        record.write_text(text)
+
+    def record_text(self, config, backend_type="local", hash_value=0):
+        return json.dumps({"version": 3, "terraform_version": "1.16.6",
+                           "backend": {"type": backend_type, "config": config, "hash": hash_value}})
+
+    def assert_plan_asks(self, containing):
+        self.assertIn(containing, self.assert_prod(APPLY))
+        self.assertIsNone(self.approvals_says(APPLY))
+        self.assertEqual(self.gate_says(APPLY), "ask")
+
+    def test_plan_reader_golden(self):
+        self.assertEqual(approvals.read_backend(FIXTURES / "dev.tfplan"), ("local", DEV_CONFIG, "default"))
+        self.assertEqual(approvals.read_backend(FIXTURES / "override.tfplan"),
+                         ("local", {"path": "prod.tfstate", "workspace_dir": None}, "staging"))
+        self.assertEqual(approvals.read_backend(FIXTURES / "implicit.tfplan"),
+                         ("local", {"path": None, "workspace_dir": None}, "default"))
+
+    def test_build_plan_matches_golden(self):
+        self.write_plan(build_plan())
+        built = approvals.read_backend(self.project / "infra" / "dev" / "tfplan")
+        self.assertEqual(built, ("local", DEV_CONFIG, "default"))
+        self.assertEqual(built, approvals.read_backend(FIXTURES / "dev.tfplan"))
+
+    def test_backend_hash_input_format(self):
+        local = approvals.hash_input("local", DEV_CONFIG)
+        self.assertEqual(local, b'<"local";<"dev.tfstate";~;>;>')
+        self.assertEqual(zlib.crc32(local), 2664254278)
+        mixed = approvals.hash_input("t", {"d": None, "c": 5, "b": True, "a": ["x", "y"]})
+        self.assertEqual(mixed, b'<"t";<["x";"y";];T;5;~;>;>')
+
+    def test_golden_dev_plan_allowed(self):
+        self.install_golden(self.project / "infra" / "dev")
+        self.assert_non_prod(APPLY)
+        self.assertEqual(self.approvals_says(APPLY), "allow")
+        self.assertIsNone(self.gate_says(APPLY))
+
+    def test_copied_override_plan_asks(self):
+        self.install_golden(self.project / "infra" / "dev", plan="override", record="dev")
+        self.assert_plan_asks("differs from the folder's init record")
+
+    def test_partial_backend_config_at_init_asks(self):
+        self.install_golden(self.project / "infra" / "dev", plan="dev", record="override")
+        self.write_plan(build_plan(config_msgpack=mp({"path": "prod.tfstate", "workspace_dir": None})))
+        self.assert_plan_asks("partial backend settings")
+
+    def test_plan_backend_config_differs_asks(self):
+        self.write_plan(build_plan(config_msgpack=mp({"path": "prod.tfstate", "workspace_dir": None})))
+        self.assert_plan_asks("differs from the folder's init record")
+
+    def test_plan_backend_type_differs_asks(self):
+        self.write_plan(build_plan(backend_type="s3"))
+        self.assert_plan_asks("differs from the folder's init record")
+
+    def test_plan_workspace_bound(self):
+        environment = self.project / "infra" / "dev" / ".terraform" / "environment"
+        self.write_plan(build_plan(workspace="prod"))
+        self.assert_plan_asks("not the folder's workspace")
+        self.write_plan(build_plan(workspace="dev"))
+        self.assert_plan_asks("not the folder's workspace")  # no environment file: the folder is in `default`
+        self.write_plan(build_plan(workspace=""))
+        self.assert_plan_asks("not the folder's workspace")
+        environment.write_text("dev")
+        self.write_plan(build_plan(workspace="dev"))
+        self.assert_non_prod(APPLY)  # `workspace:dev` is listed in the default test facts
+
+    def test_implicit_local_backend(self):
+        dev = self.project / "infra" / "dev"
+        (dev / "main.tf").write_bytes((FIXTURES / "implicit.main.tf").read_bytes())
+        (dev / ".terraform" / "terraform.tfstate").unlink()
+        shutil.copy(FIXTURES / "implicit.tfplan", dev / "tfplan")
+        self.assert_non_prod(APPLY)
+        (dev / "main.tf").write_text(MAIN_TF)
+        self.write_plan(build_plan())  # a plan that names a path, with no init record to back it
+        self.assert_plan_asks("no init record")
+
+    def test_unreadable_plan_record_asks(self):
+        wire_three = varint(99 << 3 | 3)
+        cases = (
+            ("single `tfplan` entry", zip_bytes(golden_entries())),
+            ("same name", build_plan(entries=[("tfplan", golden_tfplan())])),
+            ("same name", build_plan(entries=[("tfconfig/m-/main.tf", MAIN_TF.encode())])),
+            ("format 3", build_plan(version=2)),
+            ("format 3", build_plan(extra_fields=pb_field(29, b""))),
+            ("format 3", build_plan(backend=False)),
+            ("twice", build_plan(extra_fields=pb_field(13, b""))),
+            ("unexpected field 4", build_plan(backend_extra=pb_field(4, b"x"))),
+            ("wire type 3", build_plan(extra_fields=wire_three)),
+            ("cut short", build_plan(extra_fields=b"\x80")),
+            ("msgpack tag 0xd4", build_plan(config_msgpack=b"\xd4\x00\x00")),
+            ("msgpack tag 0xc4", build_plan(config_msgpack=b"\xc4\x00")),
+            ("trailing bytes", build_plan(config_msgpack=mp(DEV_CONFIG) + b"\x00")),
+        )
+        for index, (containing, data) in enumerate(cases):
+            with self.subTest(case=index, containing=containing):
+                self.write_plan(data)
+                self.assert_plan_asks(containing)
+        with self.subTest(containing="too big"), mock.patch.object(approvals, "MAX_PLAN_BYTES", 10):
+            self.write_plan(build_plan())
+            self.assertIn("too big", self.assert_prod(APPLY))  # in-process: the hook subprocess keeps the real limit
+
+    def test_unreadable_init_record_asks(self):
+        float_config = {"path": 1.5, "workspace_dir": None}
+        float_msgpack = b"\x82" + mp("path") + b"\xcb" + struct.pack(">d", 1.5) + mp("workspace_dir") + b"\xc0"
+        cases = (
+            ("not valid JSON", "{", None),
+            ("plain backend record", json.dumps({"state_store": {}, "backend": {"type": "local"}}), None),
+            ("cannot hash", self.record_text(float_config), float_msgpack),
+            ("cannot hash", self.record_text({"path": "dév.tfstate"}), mp({"path": "dév.tfstate"})),
+            ("cannot hash", self.record_text({"path": {"a": "b"}}), mp({"path": {"a": "b"}})),
+            ("differs from the folder's init record", self.record_text({"x": 1}), mp({"x": True})),
+        )
+        for containing, text, config in cases:
+            with self.subTest(containing=containing, record=text[:40]):
+                self.write_record(text)
+                self.write_plan(build_plan(config_msgpack=config))
+                self.assert_plan_asks(containing)
+
+    def test_tofu_apply_planfile_asks(self):
+        self.assert_non_prod(APPLY)  # every other check passes for the same plan
+        command = "tofu -chdir=infra/dev apply tfplan"
+        self.assertIn("OpenTofu", self.assert_prod(command))
+        self.assertIsNone(self.approvals_says(command))
+        self.assertEqual(self.gate_says(command), "ask")
+
+    def test_golden_fixtures_hold_no_absolute_paths_or_user_names(self):
+        private = re.compile(rb"/Users/|/home/|/private/|/tmp/|/var/|[A-Za-z]:\\")
+        for path in FIXTURES.iterdir():
+            with self.subTest(fixture=path.name):
+                texts = [path.read_bytes()]
+                if path.suffix == ".tfplan":
+                    with zipfile.ZipFile(path) as archive:
+                        texts += [archive.read(name) for name in archive.namelist()]
+                self.assertFalse([text for text in texts if private.search(text)])
 
 
 class CmdEntryTests(ProjectFixture):

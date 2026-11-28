@@ -16,11 +16,13 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import time
 from urllib.parse import quote
 import zipfile
+import zlib
 
 from factory_scope import factory_roots
 
@@ -370,21 +372,29 @@ def workspace_of(directory, env):
         return "default"
 
 
+def open_plan(plan_path):
+    """The saved plan as a zip with no duplicate entry names (stdlib zipfile would return the last duplicate)."""
+    try:
+        archive = zipfile.ZipFile(plan_path)
+    except (zipfile.BadZipFile, OSError):
+        raise Prod("the plan file is not a readable zip")
+    names = archive.namelist()
+    if len(names) != len(set(names)):
+        archive.close()
+        raise Prod("the plan holds two entries with the same name")
+    return archive
+
+
 def verify_plan(plan_path, directory, program):
     """The plan must carry the configuration that sits in DIR now, so DIR's checks also bind the plan.
 
     A saved plan holds a snapshot of its root module at `tfconfig/m-/<file>` plus the manifest `tfconfig/modules.json`
     (Terraform and OpenTofu internal/plans/planfile/config_snapshot.go). The snapshot files must equal, by name and
     bytes, the .tf and .tf.json files directly in DIR (for tofu also .tofu and .tofu.json). Anything the hook cannot
-    read or verify is prod. shortcut: partial backend settings given at init and a plan made elsewhere from identical
-    code are not visible here (risk R6), upgrade by reading the plan's stored backend and workspace.
+    read or verify is prod. The plan's own backend and workspace are checked apart, by read_backend and verify_backend.
     """
     suffixes = (".tf", ".tf.json") + ((".tofu", ".tofu.json") if program == "tofu" else ())
-    try:
-        archive = zipfile.ZipFile(plan_path)
-    except (zipfile.BadZipFile, OSError):
-        raise Prod("the plan file is not a readable zip")
-    with archive:
+    with open_plan(plan_path) as archive:
         names = archive.namelist()
         if "tfconfig/modules.json" not in names:
             raise Prod("the plan has no configuration manifest")
@@ -400,6 +410,196 @@ def verify_plan(plan_path, directory, program):
              if entry.is_file(follow_symlinks=False) and entry.name.endswith(suffixes)}
     if not snapshot or snapshot != local:
         raise Prod("the plan was made from other configuration than the folder holds now")
+
+
+# The plan's own record of its backend and workspace, read with stdlib only (item 27). Terraform source paths:
+# internal/plans/planfile/{tfplan.go,planproto/planfile.proto}, internal/plans/{plan.go,dynamic_value.go},
+# internal/command/{meta_backend.go,workdir/backend_state.go}, go-cty cty/{msgpack,set_internals.go}.
+MAX_PLAN_BYTES = 64 << 20
+PLAN_FORMAT_VERSION = 3  # tfplanFormatVersion
+MSGPACK_NUMBERS = {0xCC: ">B", 0xCD: ">H", 0xCE: ">I", 0xCF: ">Q", 0xD0: ">b", 0xD1: ">h", 0xD2: ">i", 0xD3: ">q",
+                   0xCA: ">f", 0xCB: ">d"}
+MSGPACK_WIDTHS = {0xD9: 1, 0xDA: 2, 0xDB: 4, 0xDC: 2, 0xDD: 4, 0xDE: 2, 0xDF: 4}  # str, array, map length bytes
+
+
+def varint(data, i):
+    number = 0
+    for shift in range(0, 70, 7):
+        if i >= len(data):
+            raise Prod("the plan record is cut short")
+        byte, i = data[i], i + 1
+        number |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return number, i
+    raise Prod("the plan record holds an overlong number")
+
+
+def proto_fields(data):
+    """(field number, wire type, value) of each field of one protobuf message; a shape it cannot read is prod."""
+    found, i = [], 0
+    while i < len(data):
+        key, i = varint(data, i)
+        number, wire = key >> 3, key & 7
+        if wire == 0:
+            value, i = varint(data, i)
+        elif wire == 2:
+            size, i = varint(data, i)
+            value, i = data[i:i + size], i + size
+        elif wire in (1, 5):
+            value, i = None, i + (8 if wire == 1 else 4)
+        else:
+            raise Prod(f"the plan record uses wire type {wire}")
+        if i > len(data):
+            raise Prod("the plan record is cut short")
+        found.append((number, wire, value))
+    return found
+
+
+def proto_message(data, wanted, strict=False):
+    """{field number: value} of the wanted {number: wire type} fields, each at most once; strict forbids any other."""
+    out = {}
+    for number, wire, value in proto_fields(data):
+        if number not in wanted:
+            if strict:
+                raise Prod(f"the plan record holds the unexpected field {number}")
+            continue
+        if number in out or wire != wanted[number]:
+            raise Prod(f"the plan record holds field {number} twice or in the wrong form")
+        out[number] = value
+    return out
+
+
+def msgpack_value(data, i=0, depth=0):
+    """(value, next index): nil, bool, numbers, str, array, map with unique str keys. Ext, bin or any other tag is prod."""
+    def take(start, size):
+        if depth > 32 or start + size > len(data):
+            raise Prod("the plan's backend settings are unreadable")
+        return data[start:start + size]
+
+    tag, i = take(i, 1)[0], i + 1
+    if tag <= 0x7F or tag >= 0xE0:
+        return (tag if tag <= 0x7F else tag - 0x100), i
+    if tag in (0xC0, 0xC2, 0xC3):
+        return {0xC0: None, 0xC2: False, 0xC3: True}[tag], i
+    if tag in MSGPACK_NUMBERS:
+        size = struct.calcsize(MSGPACK_NUMBERS[tag])
+        return struct.unpack(MSGPACK_NUMBERS[tag], take(i, size))[0], i + size
+    if not (0x80 <= tag <= 0xBF or tag in MSGPACK_WIDTHS):
+        raise Prod(f"the plan's backend settings use the msgpack tag {tag:#04x}")
+    is_text = 0xA0 <= tag <= 0xBF or tag in (0xD9, 0xDA, 0xDB)
+    is_map = 0x80 <= tag <= 0x8F or tag in (0xDE, 0xDF)
+    count = tag & 0x1F if is_text else tag & 0x0F  # a fix tag holds its own length
+    if tag in MSGPACK_WIDTHS:
+        count, i = int.from_bytes(take(i, MSGPACK_WIDTHS[tag]), "big"), i + MSGPACK_WIDTHS[tag]
+    if is_text:
+        try:
+            return take(i, count).decode("utf-8"), i + count
+        except UnicodeDecodeError:
+            raise Prod("the plan's backend settings hold invalid text")
+    items = []
+    for _ in range(count * (2 if is_map else 1)):  # a map is a flat run of key, value, key, value
+        item, i = msgpack_value(data, i, depth + 1)
+        items.append(item)
+    if not is_map:
+        return items, i
+    keys = items[::2]
+    if not all(isinstance(key, str) for key in keys) or len(set(keys)) != len(keys):
+        raise Prod("the plan's backend settings hold a bad map key")
+    return dict(zip(keys, items[1::2])), i
+
+
+def read_backend(plan_path):
+    """(type, config, workspace) the plan recorded for its backend. Plans from Terraform and OpenTofu share the
+    `Backend backend = 13` message; a plan of any other shape (state store, other version, extra fields) is prod."""
+    with open_plan(plan_path) as archive:
+        if archive.namelist().count("tfplan") != 1:
+            raise Prod("the plan has no single `tfplan` entry")
+        if archive.getinfo("tfplan").file_size > MAX_PLAN_BYTES:
+            raise Prod("the plan record is too big to read")
+        raw = archive.read("tfplan")
+    top = proto_message(raw, {1: 0, 13: 2, 29: 2})
+    if top.get(1) != PLAN_FORMAT_VERSION or 29 in top or 13 not in top:
+        raise Prod("the plan is not format 3 with exactly one backend and no state store")
+    backend = proto_message(top[13], {1: 2, 2: 2, 3: 2}, strict=True)
+    msgpack = proto_message(backend.get(2, b""), {1: 2}).get(1, b"")
+    config, end = msgpack_value(msgpack)
+    if end != len(msgpack):
+        raise Prod("the plan's backend settings have trailing bytes")
+    return backend.get(1, b"").decode(), config, backend.get(3, b"").decode()
+
+
+def hash_part(value):
+    """One value as go-cty writes it into a set hash (cty/set_internals.go appendSetHashBytes); a form the hook does
+    not reproduce exactly (floats, big numbers, non-ASCII text, objects) is prod, so a wrong guess only adds asks."""
+    if value is None:
+        return "~"
+    if isinstance(value, bool):
+        return "T" if value else "F"
+    if isinstance(value, int) and abs(value) < 10 ** 10:
+        return str(value)
+    if isinstance(value, str) and all(0x20 <= ord(char) <= 0x7E for char in value):
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    if isinstance(value, list):
+        return "[" + "".join(hash_part(item) + ";" for item in value) + "]"
+    raise Prod("a backend setting has a form the hook cannot hash")
+
+
+def hash_input(backend_type, config):
+    """The bytes Terraform hashes for DIR's `backend.hash`: the tuple [type, config object], attributes sorted."""
+    attributes = "".join(hash_part(config[name]) + ";" for name in sorted(config))
+    return f"<{hash_part(backend_type)};<{attributes}>;>".encode()
+
+
+def same_value(left, right):
+    """Equality that keeps types apart: True is not 1, and 1 is not 1.0."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(same_value(left[key], right[key]) for key in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(map(same_value, left, right))
+    return left == right
+
+
+def init_record(directory):
+    """(type, config, hash) from DIR's `.terraform/terraform.tfstate`, or None when DIR has no backend record."""
+    try:
+        record = json.loads((Path(directory) / ".terraform" / "terraform.tfstate").read_text())
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        raise Prod("the folder's init record is not valid JSON")
+    if not isinstance(record, dict) or "state_store" in record:
+        raise Prod("the folder's init record is not a plain backend record")
+    backend = record.get("backend")
+    if backend is None:
+        return None
+    if not isinstance(backend, dict) or not isinstance(backend.get("type", ""), str):
+        raise Prod("the folder's init record has an unreadable backend")
+    if not backend.get("type"):
+        return None
+    return backend["type"], backend.get("config"), backend.get("hash")
+
+
+def verify_backend(plan, directory, workspace):
+    """The plan's backend and workspace must be the ones DIR is initialised with, so DIR's own facts checks cover
+    the state the apply writes. `plan` is read_backend's answer, `workspace` the folder's current workspace."""
+    plan_type, plan_config, plan_workspace = plan
+    if not isinstance(plan_config, dict):
+        raise Prod("the plan's backend settings are not an object")
+    record = init_record(directory)
+    if record is None:  # Terraform uses the local backend without writing a record for it
+        if plan_type != "local" or any(value is not None for value in plan_config.values()):
+            raise Prod("the folder has no init record and the plan does not use the implicit local backend")
+    else:
+        record_type, record_config, record_hash = record
+        if plan_type != record_type or not same_value(plan_config, record_config):
+            raise Prod("the plan's backend differs from the folder's init record")
+        if type(record_hash) is not int or zlib.crc32(hash_input(record_type, record_config)) != record_hash:
+            raise Prod("the folder's backend settings do not match its code hash: "
+                       "partial backend settings given at init")
+    if not plan_workspace or plan_workspace != workspace:
+        raise Prod(f"the plan's workspace `{plan_workspace}` is not the folder's workspace `{workspace}`")
 
 
 def apply_verdict(program, args, tool, cwd, env, working, root, deadline):
@@ -424,8 +624,13 @@ def apply_verdict(program, args, tool, cwd, env, working, root, deadline):
         raise Prod("the plan is not a file inside the Terraform folder")
     verify_plan(plan_path, directory, program)
     workspace = workspace_of(directory, env)
+    verify_backend(read_backend(plan_path), directory, workspace)
     if workspace != "default" and not all(is_non_prod(f, "workspace", workspace) for f in facts):
         raise Prod(f"the workspace `{workspace}` is not listed as non-prod (or is also prod)")
+    # shortcut: OpenTofu backend blocks may use variables and its plans may be encrypted, so a tofu apply is never
+    # allowed; upgrade when an owner needs non-prod tofu applies.
+    if program == "tofu":
+        raise Prod("an OpenTofu apply of a saved plan is always prod: its backend can come from -var, its plan encrypted")
     shown = json.loads(run([tool, f"-chdir={directory}", "show", "-json", plan_path], cwd, env, deadline))
     for change in shown.get("resource_changes") or []:
         if "delete" in change["change"]["actions"]:
