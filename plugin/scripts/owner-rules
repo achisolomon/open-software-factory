@@ -76,7 +76,8 @@ def normalize_glob(glob):
 def parse_rows(text):
     """Return one dict per table row (header and separator skipped). A row that cannot be read keeps `bad`."""
     rows = []
-    for line in text.splitlines():
+    # Editors on Windows add a UTF-8 BOM; it covers the working tree and the `git show` base text alike.
+    for line in text.removeprefix("﻿").splitlines():
         line = line.strip()
         if not line.startswith("|"):
             # A line with a row's worth of pipes but no leading one is a row, not prose: report it, never drop it.

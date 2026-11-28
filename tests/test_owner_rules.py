@@ -315,6 +315,17 @@ class RowParsingTests(RepoTestCase):
         self.write(LEDGER, HEADER + row() + "Notes: a | b\n")
         self.assertEqual(self.run_cli("check")[0], 0)
 
+    def test_utf8_bom_ledger_is_read_by_check_and_affected(self):
+        path = Path(self.tmp, LEDGER)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\xef\xbb\xbf" + (HEADER + row()).encode())
+        self.commit("bom ledger")
+        self.git("checkout", "-q", "-b", "work")
+        self.write("scripts/build-new.sh", "x\n")
+        self.assertEqual(self.run_cli("check", "--base", "main"), (0, {"rows": 1, "problems": [], "weakened": []}))
+        code, out = self.run_cli("affected", "main")
+        self.assertEqual((code, [r["id"] for r in out["rules"]]), (0, ["OR-01"]))
+
     def test_ids_repeat_case_insensitively(self):
         self.ledger(row(rid="OR-01"), row(rid="or-01"))
         code, out = self.run_cli("check")
