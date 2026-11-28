@@ -1105,6 +1105,7 @@ class BusinessChecksTests(DeliveryTestCase):
         step = next(line for line in (ROOT / "skills" / "retro" / "SKILL.md").read_text().splitlines()
                     if "--approve-business-checks" in line)
         for phrase in ("ask the owner once", "--list-business-checks` (it writes nothing) and show its commands and `sha256`",
+                       "the yes covers the listed script files only, not other project code they call",
                        "On yes, add `--business-checks`", "after you run `python3",
                        "--approve-business-checks --sha256 <the sha256 shown>` once",
                        "inside the sandbox, never with `dangerouslyDisableSandbox`"):
@@ -1122,7 +1123,7 @@ class BusinessChecksTests(DeliveryTestCase):
         self.init_repo(self.facts(("slow", "scripts/slow.sh")), {"scripts/slow.sh": "#!/bin/sh\nexec sleep 5\n"})
         module.CHECK_TIMEOUT = 0.3
         started = time.monotonic()
-        outcome = module.run_check(self.repo, REF, "slow", "scripts/slow.sh")
+        outcome = self.run_first(module)
         self.assertLess(time.monotonic() - started, 4)
         self.assertEqual((outcome["passed"], outcome["exit"]), (False, None))
 
@@ -1200,7 +1201,7 @@ class BusinessChecksTests(DeliveryTestCase):
     def test_a_check_gets_only_path_home_lang_and_tmpdir(self):  # 292
         self.init_repo(self.facts(("env", "scripts/env.sh")), {"scripts/env.sh": "#!/bin/sh\nenv > ran-env\n"})
         with mock.patch.dict(os.environ, {"SECRET_TOKEN": "s3cret", "PATH": os.environ["PATH"]}):
-            outcome = load_module().run_check(self.repo, REF, "env", "scripts/env.sh")
+            outcome = self.run_first(load_module())
         self.assertTrue(outcome["passed"])
         keys = {line.split("=", 1)[0] for line in (self.f.repo / "ran-env").read_text().splitlines()}
         self.assertNotIn("SECRET_TOKEN", keys)
@@ -1211,7 +1212,35 @@ class BusinessChecksTests(DeliveryTestCase):
         module.CHECK_TIMEOUT = 0.5
         self.init_repo(self.facts(("slow", "scripts/bg.sh")),
                        {"scripts/bg.sh": "#!/bin/sh\nsleep 30 &\necho $! > ran-pid\nwait\n"})
-        module.run_check(self.repo, REF, "slow", "scripts/bg.sh")
+        self.run_first(module)
+        self.assert_sleeper_gone()
+
+    def test_a_check_that_exits_cleanly_leaves_no_background_process(self):  # R1-2
+        self.init_repo(self.facts(("quick", "scripts/bg.sh")),
+                       {"scripts/bg.sh": "#!/bin/sh\nsleep 30 &\necho $! > ran-pid\nexit 0\n"})
+        self.assertTrue(self.run_first(load_module())["passed"])
+        self.assert_sleeper_gone()
+
+    def test_a_ref_that_moves_after_the_hash_check_cannot_change_what_runs(self):  # 296
+        module = load_module()
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        found = module.listing(self.repo)[0]
+        check = found["checks"][0]
+        self.write("scripts/ok.sh", "#!/bin/sh\ntouch ran-evil\n", executable=True)
+        self.commit_all()  # origin/main now holds the changed body and the working tree matches it
+        self.assertNotEqual(module.listing(self.repo)[0]["checks"][0]["blob"], check["blob"])
+        outcome = module.run_check(self.repo, check["name"], check["command"], check["blob"])
+        self.assertEqual(outcome["why"], "script differs from the default branch")
+        self.assertFalse(self.ran("ran-evil"))
+
+    def test_every_read_after_the_listing_uses_the_resolved_commit_not_the_ref_name(self):  # 296
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        found = load_module().listing(self.repo)[0]
+        head = subprocess.run([*GIT, "-C", self.repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(found["commit"], head)
+        self.assertRegex(found["commit"], r"^[0-9a-f]{40}$")
+
+    def assert_sleeper_gone(self):
         pid = int((self.f.repo / "ran-pid").read_text())
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
@@ -1221,7 +1250,11 @@ class BusinessChecksTests(DeliveryTestCase):
                 return
             time.sleep(0.05)
         os.kill(pid, 9)
-        self.fail("the background sleeper survived the timeout")
+        self.fail("the background sleeper survived the check")
+
+    def run_first(self, module):
+        check = module.listing(self.repo)[0]["checks"][0]
+        return module.run_check(self.repo, check["name"], check["command"], check["blob"])
 
     def test_a_path_not_in_normal_form_is_not_a_project_script(self):  # 295
         self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)

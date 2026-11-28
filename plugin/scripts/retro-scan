@@ -814,10 +814,9 @@ def business_block(project, ref):
     return (checks, None) if checks else (None, "no business checks")
 
 
-def committed_script(project, ref, command):
-    """(path in normal form, words, blob id) when the command's first word is a relative path to a regular file committed
-    on the default branch, else None. A bare program name, an absolute path, `..` and a path not in normal form (trailing
-    slash, `//`, `./` inside) are refused."""
+def script_words(command):
+    """(path in normal form, words) when the command's first word is a relative path, else None. A bare program name, an
+    absolute path, `..` and a path not in normal form (trailing slash, `//`, `./` inside) are refused."""
     try:
         words = shlex.split(command)
     except ValueError:
@@ -827,7 +826,16 @@ def committed_script(project, ref, command):
     if ("/" not in first or os.path.isabs(relative) or ".." in relative.split("/") or not relative
             or os.path.normpath(relative) != relative):
         return None
-    listed = (git_out(project, "ls-tree", ref, "--", relative) or "").split()
+    return relative, words
+
+
+def committed_script(project, commit, command):
+    """(path, words, blob id) when the command runs a regular file committed in `commit`, else None."""
+    parsed = script_words(command)
+    if parsed is None:
+        return None
+    relative, words = parsed
+    listed = (git_out(project, "ls-tree", commit, "--", relative) or "").split()
     if len(listed) < 4 or not listed[0].startswith("100") or listed[1] != "blob":  # mode 100xxx: a file, not a link or folder
         return None
     return relative, words, listed[2]
@@ -844,14 +852,15 @@ def block_hash(entries):
 
 
 def listing(project):
-    """(what the owner is asked to approve, None) read from the default branch, or (None, why)."""
+    """(what the owner is asked to approve, None) read from the default branch, or (None, why). The ref is resolved to a
+    commit once and every read uses that commit, so a ref that moves mid-run cannot change what was hashed (CWE-367)."""
     ref = default_ref(project)
-    checks, why = business_block(project, ref)
+    commit = (ref and (git_out(project, "rev-parse", "--verify", f"{ref}^{{commit}}") or "").strip()) or None
+    checks, why = business_block(project, commit)
     if not checks:
         return None, why
-    entries = block_entries(project, ref, checks)
-    return {"project": project, "ref": ref, "commit": (git_out(project, "rev-parse", ref) or "").strip(),
-            "sha256": block_hash(entries),
+    entries = block_entries(project, commit, checks)
+    return {"project": project, "ref": ref, "commit": commit, "sha256": block_hash(entries),
             "checks": [{"name": n, "command": c, "blob": b} for n, c, b in entries]}, None
 
 
@@ -898,7 +907,8 @@ def working_script(project, relative, blob):
 
 def run_script(argv, project):
     """Exit code of the script (None when it could not start or timed out). It gets a minimal environment and its own
-    process group, killed whole on timeout. Only the code and the duration are kept, never the output."""
+    process group, killed whole after every run so no background process outlives the check. Only the code and the
+    duration are kept, never the output."""
     env = {key: os.environ[key] for key in CHECK_ENV if key in os.environ}
     try:
         proc = subprocess.Popen(argv, cwd=project, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -906,20 +916,23 @@ def run_script(argv, project):
     except OSError:
         return None
     try:
-        return proc.wait(timeout=CHECK_TIMEOUT)
+        code = proc.wait(timeout=CHECK_TIMEOUT)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
+        code = None
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):  # the group is already gone, or only a zombie is left
             os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
-        return None
+    return code
 
 
-def run_check(project, ref, name, command):
+def run_check(project, name, command, blob):
+    """Run one listed check. `blob` is the script's blob id from the hashed listing, so no second read of the ref."""
     skipped = {"name": name, "passed": None, "exit": None, "seconds": 0}
-    found = committed_script(project, ref, command)
-    if found is None:
+    parsed = script_words(command)
+    if parsed is None or blob is None:
         return dict(skipped, why="not a project script")
-    relative, words, blob = found
+    relative, words = parsed
     full = working_script(project, relative, blob)
     if full is None:
         return dict(skipped, why="script differs from the default branch")
@@ -938,7 +951,7 @@ def business_checks_metric(project, requested):
         return metric(None, why)
     if approved_hashes().get(project) != found["sha256"]:
         return metric(None, "checks not approved")
-    return metric([run_check(project, found["ref"], c["name"], c["command"]) for c in found["checks"][:MAX_CHECKS]])
+    return metric([run_check(project, c["name"], c["command"], c["blob"]) for c in found["checks"][:MAX_CHECKS]])
 
 
 def delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks):
