@@ -171,6 +171,12 @@ class RetroDailyTests(unittest.TestCase):
         scan_cmd = self.scans[0]
         self.assertEqual(scan_cmd[2:], ["--project", "/w/alpha", "--since", "2026-11-01", "--out", str(run_dir / "alpha.json")])
 
+    def test_the_launchers_retro_scan_argv_never_carries_a_business_check_flag(self):  # #255
+        self.run_main(["/w/alpha", "/w/beta"], [0, 0])
+        self.assertEqual(len(self.scans), 2)
+        for scan_cmd in self.scans:
+            self.assertFalse([word for word in scan_cmd if "business-checks" in word], scan_cmd)
+
     def test_child_env_marks_headless_and_drops_the_scrub_variable(self):  # #193 spike
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}):
             _, calls = self.run_main(["/w/alpha"], [0])
