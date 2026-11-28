@@ -33,12 +33,20 @@ class RuleLineTestCase(unittest.TestCase):
 class TestEngineerRulesTests(RuleLineTestCase):
     def test_verify_mode_runs_owner_rules_and_lists_the_tests(self):
         self.assertRuleLine(TEST_ENGINEER, "**Owner rules.**", [
-            "`owner-rules check --base <base>`", "`owner-rules affected <base>`",
+            "`${CLAUDE_PLUGIN_ROOT}/scripts/owner-rules check --base <base>`", "`owner-rules affected <base>`",
+            "passing `<base>` as one quoted ref name",
             "Run every test `affected` lists", "list them in the report"])
 
     def test_owner_rules_exit_1_or_3_is_a_blocker_and_weakening_needs_the_owner(self):
         self.assertRuleLine(TEST_ENGINEER, "**Owner rules.**", [
             "Exit 1 or 3 is a Blocker", "A weakened rule needs the owner's yes"])
+
+    def test_owner_rules_exit_2_is_not_a_pass(self):
+        self.assertRuleLine(TEST_ENGINEER, "**Owner rules.**", ["exit 2 is not a pass"])
+
+    def test_ledger_test_refs_run_through_the_test_runner_not_a_shell_string(self):
+        self.assertRuleLine(TEST_ENGINEER, "**Owner rules.**", [
+            "Run ledger test refs through the project's test runner", "never as a shell string"])
 
     def test_mobile_environments_run_both_platforms_before_pinning_on_dev(self):
         self.assertRuleLine(TEST_ENGINEER, "Mobile projects run the iOS simulator", [
@@ -54,6 +62,10 @@ class DeveloperRulesTests(RuleLineTestCase):
     def test_owner_rule_gets_ledger_row_and_test_in_the_same_task(self):
         self.assertRuleLine(DEVELOPER, "An owner rule gets a row and its test in the same task", [
             "`docs/testing/owner-rules.md`", "with the test that proves it"])
+
+    def test_ledger_row_lists_all_six_columns(self):
+        self.assertRuleLine(DEVELOPER, "An owner rule gets a row and its test in the same task", [
+            "(ID, Rule, Files, Test, Added, Status)"])
 
     def test_no_hotfix_skips_local_checks(self):
         self.assertRuleLine(DEVELOPER, "No hotfix skips the local checks", [
@@ -80,14 +92,21 @@ class RetroRulesTests(RuleLineTestCase):
     def test_report_template_has_the_scorecard_table_with_trend_and_plateau(self):
         self.assertIn("    ## Scorecard\n    | Metric | This week | 4-week trend | Plateau |", text(RETRO))
 
-    def test_scorecard_is_copied_from_retro_check_trend(self):
+    def test_scorecard_comes_from_retro_check_trend(self):
         self.assertRuleLine(RETRO, "`retro-check trend --project <project>", ["--metrics <RUN>/<slug>.json`"])
-        self.assertRuleLine(RETRO, "Copy the Scorecard table from the trend output", ["never compute it"])
 
     def test_retro_reads_both_logs_whole_clusters_and_names_a_target(self):
         self.assertRuleLine(RETRO, "**Read the scorecard and the logs.**", [
             "`docs/factory/mistakes.md`", "`docs/factory/decisions.md`", "whole",
             "Cluster the mistakes by theme", "a hook or check", "a brain note", "an overlay line"])
+
+    def test_cluster_targets_respect_the_two_change_cap(self):
+        self.assertRuleLine(RETRO, "**Read the scorecard and the logs.**", [
+            "The 2-change cap in step 5 still holds", "only the clusters you choose there become changes"])
+
+    def test_scorecard_table_is_built_from_the_trend_json_keys(self):
+        self.assertRuleLine(RETRO, "Build the Scorecard table from the trend JSON", [
+            "one row per key", "`this_week`", "`previous`", "`plateau`", "Copy the numbers, never compute them"])
 
     def test_business_checks_are_reported_pass_or_fail(self):
         self.assertRuleLine(RETRO, "Report each business check", ["pass or fail"])
@@ -141,8 +160,10 @@ class RetroSkillRulesTests(RuleLineTestCase):
             "`<STATE>/retros/<today>/<slug>/` for a daily run",
             "`<STATE>/retros/<today>/<slug>.now/` that `retro-check now` returns for a run now"])
 
-    def test_retro_now_scan_runs_business_checks(self):
-        self.assertRuleLine(RETRO_SKILL, "retro-scan --project", ["--business-checks"])
+    def test_retro_now_scan_asks_the_owner_before_business_checks(self):
+        self.assertRuleLine(RETRO_SKILL, "retro-scan --project", [
+            "list the check names and commands from the project's facts file and ask the owner once",
+            "On yes, add `--business-checks`", "On no, run without it", "the report says \"not run\""])
 
     def test_skill_shows_the_state_dir_fix_line(self):
         self.assertRuleLine(RETRO_SKILL, "`~/.software-factory`", [
