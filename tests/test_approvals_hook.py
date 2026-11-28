@@ -1649,7 +1649,8 @@ class ReviewedBackendTests(ProjectFixture):
         record_path.write_text(json.dumps(record))
         plan = build_plan(config_msgpack=mp({"path": "prod.tfstate", "workspace_dir": None}))
         self.write_plan(plan)
-        approvals.verify_backend(approvals.read_backend(plan), self.project / "infra" / "dev", "default")  # item 27 passes
+        # item 27 passes
+        approvals.verify_backend(approvals.read_backend(plan), self.project / "infra" / "dev", "default")
         self.assertIn("not the backend in the reviewed code", self.assert_prod(APPLY))
 
     def test_partial_backend_config_still_asks(self):
