@@ -80,6 +80,12 @@ class DevOpsRulesTests(RuleLineTestCase):
             "every script and style it references fetches",
             "an upload works without a content length", "an action returns 202"])
 
+    def test_hard_rule_allows_non_prod_apply_on_a_delegation_quoting_the_facts_lines(self):
+        self.assertRuleLine(DEVOPS, "**Never** run `apply`", [
+            "contract rule 9.7", "a saved plan that deletes nothing",
+            "delegation that quotes the `Approvals: prod-only` and `Non-prod targets:` facts lines",
+            "Prod targets, and any target the facts do not list, still need the user's quoted approval"])
+
     def test_failed_smoke_rolls_back_and_blocks_promote(self):
         self.assertRuleLine(DEVOPS, "**CD pipeline**", ["A failed smoke rolls back and blocks promote"])
 
@@ -99,6 +105,10 @@ class RetroRulesTests(RuleLineTestCase):
         self.assertRuleLine(RETRO, "**Read the scorecard and the logs.**", [
             "`docs/factory/mistakes.md`", "`docs/factory/decisions.md`", "whole",
             "Cluster the mistakes by theme", "a hook or check", "a brain note", "an overlay line"])
+
+    def test_retro_never_edits_mistakes_and_the_team_lead_marks_promoted(self):
+        self.assertRuleLine(RETRO, "**Read the scorecard and the logs.**", [
+            "Never edit `docs/factory/mistakes.md`", "the Team Lead marks promoted lines `promoted:`"])
 
     def test_cluster_targets_respect_the_two_change_cap(self):
         self.assertRuleLine(RETRO, "**Read the scorecard and the logs.**", [
