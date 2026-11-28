@@ -748,6 +748,60 @@ class ScorecardTests(unittest.TestCase):
         self.assertEqual(card["ack_touches"], {"value": 1})
         self.assertEqual(card["median_run_min"]["value"], None)
 
+    def touches_after_cron(self, prompt, *owner_texts):
+        r, t = self.repo, NOW - 600
+        rows = [assistant(t, r, None, ("c1", "CronCreate", {"prompt": prompt}))]
+        rows += [user(text, t + 1 + i, r) for i, text in enumerate(owner_texts)]
+        self.f.session(r, rows)
+        return self.measure()["scorecard"]["touches"]["value"]
+
+    def test_a_short_cron_prompt_drops_only_an_exact_match(self):
+        prompt = "check the deploy status daily"
+        self.assertEqual(self.touches_after_cron(prompt, prompt.upper() + "."), 0)
+
+    def test_an_owner_message_quoting_a_short_cron_prompt_plus_a_comment_is_kept(self):
+        prompt = "check the deploy status daily"
+        self.assertEqual(self.touches_after_cron(prompt, prompt + ", and also fix the footer"), 1)
+
+    def test_a_cron_prompt_under_20_characters_does_not_drop_a_longer_message(self):
+        self.assertEqual(self.touches_after_cron("check status", "check status of the deploy please"), 1)
+
+    def test_a_cron_prompt_under_20_characters_drops_nothing_even_when_equal(self):
+        self.assertEqual(self.touches_after_cron("check status", "check status"), 1)
+
+    def test_an_empty_cron_prompt_drops_nothing(self):
+        self.assertEqual(self.touches_after_cron("", "hello there"), 1)
+
+    def test_a_short_ack_that_starts_with_an_ack_phrase_counts(self):
+        r = self.repo
+        texts = ["yes, go ahead", "Merge when green.", "yes please go ahead and do all of it now", "okay then"]
+        self.f.session(r, [user(x, NOW - 100 + i, r) for i, x in enumerate(texts)])
+        card = self.measure()["scorecard"]
+        self.assertEqual((card["touches"]["value"], card["ack_touches"]["value"]), (4, 2))
+
+    def test_typing_time_counts_at_most_200_words_per_touch(self):
+        r = self.repo
+        self.f.session(r, [user("word " * 300, NOW - 100, r)])
+        self.assertEqual(self.measure()["scorecard"]["attention_min"], {"value": 5.71})  # 200 / 35
+
+    def test_decisions_md_with_a_huge_whitespace_line_is_read_fast(self):
+        self.write_decisions("- Q:" + " " * 900_000 + "x", "- 2026-11-01 | db | Q: Which db? | A: pg | by: owner")
+        started = time.monotonic()
+        found = load_module().decided_questions(self.repo)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIn("which db", found)
+
+    def test_decisions_md_is_read_capped_and_a_symlink_is_skipped(self):
+        module = load_module()
+        self.write_decisions("x" * module.DECISIONS_MAX_BYTES, "- Q: Past the cap? | A: no")
+        self.assertEqual(module.decided_questions(self.repo), set())
+        path = self.f.repo / "docs" / "factory" / "decisions.md"
+        elsewhere = self.f.base / "elsewhere.md"
+        elsewhere.write_text("- Q: Which db? | A: pg\n")
+        path.unlink()
+        path.symlink_to(elsewhere)
+        self.assertEqual(module.decided_questions(self.repo), set())
+
     def test_a_state_dir_the_sandbox_blocks_prints_the_fix_and_exits_2(self):
         retros = self.f.state / "retros"
         retros.mkdir(parents=True)

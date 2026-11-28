@@ -68,10 +68,15 @@ PRAISE = re.compile(r"\b(great|perfect|thanks|thank you|nice|good job|well done|
 HOOK_REASON = re.compile(r"(Blocked: [^.(\n]{0,80}|Software Factory[^:\n]*: [^.\n]{0,80})")
 HUMAN_ORIGINS = (None, "human")  # turnOrigin of a message the owner typed; scheduled, task_notification and peer are not
 CRON_PREFIX = 60  # older transcripts carry no flags on a cron prompt: match its first characters against CronCreate
-ACK = re.compile(r"(ok|yes|go|go ahead|continue|approved|lgtm|sure|merge when green)\W*", re.I)
+CRON_MIN = 20  # a shorter prompt is too generic to match anything
+ACK = re.compile(r"(ok|yes|go|go ahead|continue|approved|lgtm|sure|merge when green)\b", re.I)
+ACK_WORDS = 5
 COMPACT = re.compile(r"\b(compact|handover|checkpoint)\b", re.I)
 COMPACT_COMMAND = "<command-name>/compact"
-DECISION_QUESTION = re.compile(r"\bQ:\s*(.+?)\s*(?:\|\s*A:|$)", re.M)
+DECISION_Q = re.compile(r"(?:^|\s)Q:\s*")
+DECISIONS_MAX_BYTES = 1_000_000  # decisions.md is read-capped: it is project content, not trusted input
+DECISION_LINE_MAX = 2000
+TYPED_WORDS_CAP = 200  # a pasted text costs typing time only up to this many words per touch
 READ_WORDS_PER_MIN = 230
 TYPE_WORDS_PER_MIN = 35
 QUESTION_COST_MIN = 0.2  # attention a question or a rejected tool call costs the owner
@@ -366,8 +371,14 @@ def normalize(text):
 def touch(t, calls, heard, text=""):
     """One time the owner was needed: when, how many tool calls had run, how many words of assistant text they read
     first, and what they typed."""
-    return {"t": t, "calls": calls, "heard": heard, "words": len(text.split()),
-            "ack": bool(ACK.fullmatch(text)), "compact": bool(COMPACT.search(text))}
+    words = len(text.split())
+    return {"t": t, "calls": calls, "heard": heard, "words": min(words, TYPED_WORDS_CAP),
+            "ack": words <= ACK_WORDS and bool(ACK.match(text)), "compact": bool(COMPACT.search(text))}
+
+
+def cron_fire(text, exact, prefixes):
+    """True for the text of a scheduled prompt in a transcript that carries no flags (see CRON_PREFIX)."""
+    return normalize(text) in exact or text.startswith(tuple(prefixes))
 
 
 def asked(tool_input, t):
@@ -387,7 +398,7 @@ def scan_file(path, since, until, branch=None, globs=(), sub=False):
     r = {"active": False, "first": None, "last": None, "tool_calls": 0, "messages": [], "touches": [], "questions": []}
     r.update({k: collections.Counter() for k in COUNTERS})
     calls = {}
-    cron_prefixes = set()
+    cron_exact, cron_prefixes = set(), set()  # short prompts match whole, long ones by their first CRON_PREFIX characters
     heard = 0  # words of the last assistant text the owner has not yet reacted to
     for d in records(path):
         t = stamp(d.get("timestamp"))
@@ -406,7 +417,7 @@ def scan_file(path, since, until, branch=None, globs=(), sub=False):
             else:
                 texts = [c.get("text") for c in content or [] if isinstance(c, dict) and c.get("type") == "text"]
             for text in (x.strip() for x in texts if isinstance(x, str)):
-                if not text or text.startswith(tuple(cron_prefixes)):
+                if not text or cron_fire(text, cron_exact, cron_prefixes):
                     continue
                 if text.startswith(COMPACT_COMMAND):
                     text = "/compact"
@@ -430,7 +441,11 @@ def scan_file(path, since, until, branch=None, globs=(), sub=False):
                 if name == "AskUserQuestion" and not sub:
                     r["questions"] += asked(tool_input, t)
                 elif name == "CronCreate" and isinstance(tool_input.get("prompt"), str):
-                    cron_prefixes.add(tool_input["prompt"][:CRON_PREFIX])
+                    prompt = tool_input["prompt"].strip()
+                    if len(prompt) >= CRON_PREFIX:
+                        cron_prefixes.add(prompt[:CRON_PREFIX])
+                    elif len(prompt) >= CRON_MIN:
+                        cron_exact.add(normalize(prompt))
                 cmd = tool_input.get("command") if name == "Bash" else ""
                 cmd = cmd if isinstance(cmd, str) else ""
                 calls[str(c.get("id"))] = (name, cmd)
@@ -501,11 +516,21 @@ def median_of(values, why):
 
 def decided_questions(project):
     """Normalized questions the project's decisions.md already answers (its `Q:` lines)."""
+    path = Path(project) / "docs" / "factory" / "decisions.md"
     try:
-        text = (Path(project) / "docs" / "factory" / "decisions.md").read_text(encoding="utf-8", errors="ignore")
+        if path.is_symlink():  # a link could point at any file on the machine
+            return set()
+        with open(path, "rb") as f:
+            text = f.read(DECISIONS_MAX_BYTES).decode("utf-8", errors="ignore")
     except OSError:
         return set()
-    return {normalize(m.group(1)) for m in DECISION_QUESTION.finditer(text)}
+    found = set()
+    for line in text.splitlines():
+        m = DECISION_Q.search(line[:DECISION_LINE_MAX])
+        if m:
+            found.add(normalize(line[m.end():DECISION_LINE_MAX].split("| A:", 1)[0]))
+    found.discard("")
+    return found
 
 
 def repeated_questions(questions, decided):
