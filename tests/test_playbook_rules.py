@@ -286,9 +286,11 @@ class HealthSkillTests(unittest.TestCase):
         self.skill = text("skills/health/SKILL.md")
         self.line = line_with(self.skill, "**Approval prompts.**")
 
-    def test_warns_when_prod_only_and_an_ask_rule_matches_merge_or_apply(self):
-        for fragment in ("`Approvals: prod-only`", "`gh pr merge`", "`terraform ... apply`", "is `warn`"):
+    def test_warns_when_prod_only_and_an_ask_rule_matches_merge_but_keeps_apply_rules(self):
+        for fragment in ("`Approvals: prod-only`", "`gh pr merge`", "is `warn`",
+                         "Ask rules for `terraform` and `tofu` apply are not a warning", "they should stay"):
             self.assertIn(fragment, self.line)
+        self.assertNotIn("`terraform ... apply`", self.line)
 
     def test_quotes_the_lines_to_remove_and_stays_read_only(self):
         self.assertIn("Quote the exact lines to remove", self.line)
