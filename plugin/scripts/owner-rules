@@ -8,7 +8,7 @@ Usage:
 
 Ledger rows: | ID | Rule | Files | Test | Added | Status |
   Files   comma-separated globs from the repo top (`*` also matches `/`)
-  Test    comma-separated `path` or `path::name` refs. In a .py file the name must be a def or class (ast; a file
+  Test    comma-separated `path` or `path::name` refs. In a .py file the name must be a top-level def or class, or A::B with B directly in class A (ast; a file
           that does not parse is a problem). In any other file the name must occur as a word (a word search, so
           a name that appears only in a comment or string still passes: a known limit, design D-4)
   Status  active | retired (owner yes YYYY-MM-DD) | changed (owner yes YYYY-MM-DD)
@@ -151,15 +151,33 @@ def test_problem(top, ref):
     return None
 
 
+def definitions(body):
+    """The defs and classes written directly in `body` (a list of statements), by name."""
+    return {n.name: n for n in body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+
+
+def is_defined(tree, parts):
+    """`parts` is a path: a top-level def or class, then each next part directly in the previous class's body.
+    A bare name also matches a method of a top-level class (ledgers name unittest methods that way)."""
+    scope = tree.body
+    for part in parts:
+        node = definitions(scope).get(part)
+        if node is None:
+            break
+        scope = node.body if isinstance(node, ast.ClassDef) else []
+    else:
+        return True
+    return len(parts) == 1 and any(parts[0] in definitions(c.body) for c in definitions(tree.body).values()
+                                   if isinstance(c, ast.ClassDef))
+
+
 def python_test_problem(path, name, body):
-    """A Python test name must be a def or class in the file; a comment, string or call never counts.
-    `Class::test` is accepted: each part must be defined somewhere in the file."""
+    """A Python test name must be defined by structure in the file; a comment, string or call never counts."""
     try:
         tree = ast.parse(body)
     except (SyntaxError, ValueError) as exc:
         return f"test file {path} does not parse as Python: {exc}"
-    defined = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
-    if not set(name.split("::")) <= defined:
+    if not is_defined(tree, name.split("::")):
         return f"test name {name} is not defined in {path}"
     return None
 
