@@ -9,10 +9,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: test (${{ matrix.python }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -40,6 +44,7 @@ jobs:
           command -v nc
 
       - name: Set a git identity for tests that commit
+        shell: bash
         run: |
           git config --global user.name "ci"
           git config --global user.email "ci@example.invalid"
@@ -47,12 +52,15 @@ jobs:
       - name: Run the offline tests
         shell: bash
         run: |
-          rc=0
-          python3 -m unittest discover -s tests > "$RUNNER_TEMP/unittest.log" 2>&1 || rc=$?
-          cat "$RUNNER_TEMP/unittest.log"
-          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
-          # unittest prints "OK (skipped=N)" when any test skipped; a skip means a tool is missing.
-          if grep -q "skipped=" "$RUNNER_TEMP/unittest.log"; then
-            echo "A test was skipped. CI must run every test." >&2
+          # bash runs with -e -o pipefail, so a failing test exits with its own code through tee.
+          python3 -m unittest discover -s tests 2>&1 | tee "$RUNNER_TEMP/unittest.log"
+          # The summary line must be plain "OK": "OK (skipped=N)" or "OK (expected failures=N)" fails.
+          summary=$(grep -v '^$' "$RUNNER_TEMP/unittest.log" | tail -n 1)
+          if [ "$summary" != "OK" ]; then
+            echo "Unexpected summary line: $summary (skips and expected failures are not allowed)" >&2
+            exit 1
+          fi
+          if grep -q '^Ran 0 tests' "$RUNNER_TEMP/unittest.log"; then
+            echo "No tests ran." >&2
             exit 1
           fi
