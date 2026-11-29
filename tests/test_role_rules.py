@@ -76,7 +76,7 @@ class DevOpsRulesTests(RuleLineTestCase):
     def test_cd_pipeline_smokes_the_public_hostname(self):
         self.assertRuleLine(DEVOPS, "**CD pipeline**", [
             "smoke the public hostname, never the tag URL", "the page loads",
-            "HTML is served with `no-cache` or a `max-age` of 300 seconds or less",
+            "entry HTML is served with `no-cache` or a `max-age` of 300 seconds or less",
             "the platform push check passes when the project has one",
             "every script and style it references fetches",
             "an upload works without a content length", "an action returns 202"])
@@ -92,8 +92,8 @@ class DevOpsRulesTests(RuleLineTestCase):
 
     def test_smoke_skip_rule_and_limits_point_at_the_team_lead_section(self):
         self.assertRuleLine(DEVOPS, "**CD pipeline**", [
-            "marked `n/a` with a one-line reason",
-            "rollback target, test-data limits and migration rule are in `reference/team-lead-phases.md`"])
+            "marked `n/a` with a one-line reason", "Checks 1 to 3 (page, assets, cache) are never `n/a`",
+            "rollback target, test-data limits and migration rule are in `reference/team-lead-phases.md`, section 5"])
 
     def test_ci_runs_the_vendored_owner_rules_check(self):
         self.assertRuleLine(DEVOPS, "**CD pipeline**", [
@@ -156,8 +156,27 @@ class RetroRulesTests(RuleLineTestCase):
 class DevOpsVendoringTests(RuleLineTestCase):
     def test_vendoring_replaces_baked_version_and_fetches_full_history(self):
         self.assertRuleLine(DEVOPS, "**CD pipeline**", [
-            "copying the plugin `scripts/owner-rules` to `scripts/factory/owner-rules`",
-            "replacing `BAKED_VERSION` with the plugin version", "check out full history"])
+            "Vendor it in a Claude session, not in CI",
+            "copy `${CLAUDE_PLUGIN_ROOT}/scripts/owner-rules` to the project's `scripts/factory/owner-rules`",
+            "read the version from `${CLAUDE_PLUGIN_ROOT}/.claude-plugin/plugin.json`",
+            "plain semver (digits and dots only) before you write it",
+            "replace the `BAKED_VERSION = \"unknown\"` line with the Edit tool",
+            "Do not use `sed -i`", "check out full history"])
+
+    def test_vendoring_never_uses_sed_in_place(self):
+        self.assertNotIn("sed -i '", text(DEVOPS))
+
+    def test_ci_job_is_read_only_and_keeps_no_credentials(self):
+        self.assertRuleLine(DEVOPS, "**CD pipeline**", [
+            "`on: pull_request` (plus push to the default branch if wanted)",
+            "`permissions: contents: read`", "`persist-credentials: false`"])
+
+    def test_missing_base_copy_skips_only_when_the_pr_adds_the_file(self):
+        self.assertRuleLine(DEVOPS, "**CD pipeline**", [
+            "Skip the check only when the base has no copy "
+            "(`git cat-file -e origin/<default>:scripts/factory/owner-rules` fails) and the PR adds that file",
+            "in every other case a missing base copy fails the check"])
+        self.assertEqual(text(DEVOPS).count("first PR that vendors"), 0)
 
     def test_vendoring_steps_are_runnable(self):
         self.assertRuleLine(DEVOPS, "**CD pipeline**", [
@@ -165,9 +184,6 @@ class DevOpsVendoringTests(RuleLineTestCase):
             "`python3 \"$RUNNER_TEMP/owner-rules\" check --base \"origin/main\"`",
             "has no exec bit",
             "`fetch-depth: 0`",
-            "`sed -i 's/^BAKED_VERSION = .*/BAKED_VERSION = \"<plugin version>\"/' scripts/factory/owner-rules`",
-            "`plugin/.claude-plugin/plugin.json`",
-            "skip the check in the first PR that vendors the file",
             "`owner-rules --version`"])
 
     def test_ci_runs_the_base_branch_copy_with_one_quoted_base_ref(self):
