@@ -121,9 +121,10 @@ class ReleaseFilesTests(unittest.TestCase):
     def test_prod_only_note_says_opt_in_and_lists_the_known_limits(self):
         for name in ("README.md", "plugin/README.md"):
             note = next(line for line in read(name).splitlines() if line.startswith("- **Fewer prompts with"))
+            self.assertNotIn("ruleset or branch protection", note, name)
             for fragment in (
                 "opt-in",
-                "base branch can be changed in the second between the hook's check and the merge, unless the Prod branches have a ruleset or branch protection",
+                "base branch can be changed in the second between the hook's check and the merge, unless the Prod branches require an approving review",
                 "cannot see shell aliases, or edits to `.git/config` made through file edits",
                 "state folder (including its overlay) stays writable by the session",
                 "edits both local copies of the project facts can remove the facts' `cmd:` asks",
