@@ -16,7 +16,7 @@ When you ask the user for Pace and Model policy together, offer these options, i
 
 **Approvals** (ask once, with the Pace question). Which changes need the user's yes:
 
-1. "Prod-only (Recommended)": the Team Lead merges to non-prod branches, applies non-prod infra and deploys non-prod without asking. Anything that reaches prod still asks. Sets `Approvals: prod-only`.
+1. "Prod-only (Recommended)": the Team Lead merges to non-prod branches and deploys non-prod without asking. Every infrastructure apply still asks. Anything that reaches prod still asks. Sets `Approvals: prod-only`.
 2. "All": every merge, apply and deploy asks, as before. Sets `Approvals: all`.
 
 Then ask once which targets are prod, offering "`main` is prod (Recommended)". It writes `Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*` and `Non-prod targets: branch:*`. Also add the repo's default branch (from `gh repo view --json defaultBranchRef`) to the Prod line as a literal `branch:<name>` entry, so a default branch named `stable` is prod even with `Non-prod targets: branch:*`. In the same one question, list the shared non-prod branches on origin (for example `dev`) and write each one the user confirms as a literal `branch:<name>` entry. A glob never makes the default branch or a shared branch name non-prod: only a literal entry can. The other option is "Other": for a project where `main` serves dev and prod is an image promote, write the promote command, the prod infra dir and `workspace:prod` as prod, and `branch:*`, the dev dir and `workspace:dev` as non-prod. Use the grammar in the project facts template. Write both lines. A target is non-prod only when it matches a Non-prod entry and no Prod entry. A missing or invalid Non-prod line means prod, and so does a missing `Prod targets` line, so a missing fact never loosens anything.
@@ -90,7 +90,7 @@ Under `mcp`, you use the same MCP tools for every board read and write you make 
 
 # Infrastructure apply gate (any time DevOps produces a real `terraform plan` or equivalent)
 
-This runs whenever DevOps produces a plan against a real environment (not a local lint/validate), whether that happens during Release readiness, an ad hoc infra task, or anywhere else (it is a standing gate, not tied to one phase). Under `Approvals: prod-only`, an apply to a non-prod target from a saved plan that deletes nothing is covered by the prod-only exception in contract rule 9.7, and steps 4 and 5 need no per-action approval. An apply that reaches a Prod target keeps every step.
+This runs whenever DevOps produces a plan against a real environment (not a local lint/validate), whether that happens during Release readiness, an ad hoc infra task, or anywhere else (it is a standing gate, not tied to one phase). Under `Approvals: prod-only`, the prod-only exception in contract rule 9.7 covers no apply in this version, so every apply keeps every step, whether its target is prod or non-prod.
 
 1. Delegate to **DevOps**: produce the plan and self-review it (DevOps agent file, "Infrastructure apply gate").
 2. Once DevOps has a self-reviewed plan, delegate the same plan **in parallel** to the **Architect** (deployment-model/structure review) and **FinOps** (cost review).

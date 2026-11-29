@@ -104,6 +104,12 @@ class ReviewRouteTests(unittest.TestCase):
             self.assertEqual(out["depth"], "deep", path)
             self.assertIn(f"deep: {path}", out["reasons"])
 
+    def test_policy_paths_under_the_plugin_folder_are_deep(self):
+        for path in ("plugin/hooks/gate.py", "plugin/agents/team-lead.md", "plugin/reference/x.md"):
+            out = route_json([{"path": path, "added": ["x"]}])
+            self.assertEqual(out["depth"], "deep", path)
+            self.assertIn(f"deep: {path}", out["reasons"])
+
     def test_incomplete_evidence_is_deep_and_unresolved(self):
         out = route_json([{"path": "assets/logo.png", "binary": True}])
         self.assertEqual(out["depth"], "deep")

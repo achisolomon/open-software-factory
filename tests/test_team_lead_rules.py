@@ -73,8 +73,10 @@ class TeamLeadRulesTests(unittest.TestCase):
             "`gh repo view --json defaultBranchRef`", "a default branch named `stable` is prod",
         ])
 
-    def test_nonprod_apply_needs_saved_plan_that_deletes_nothing(self):
-        self.assert_on_line("**Approvals: prod-only.**", ["non-prod infra apply from a saved plan that deletes nothing"])
+    def test_no_apply_is_freed_by_prod_only(self):
+        line = self.line_with("**Approvals: prod-only.**")
+        self.assertNotIn("non-prod infra apply", line)
+        self.assertIn("every infrastructure apply (the hook asks on each one in this version)", line)
 
     def test_migration_is_marked_and_announced_once(self):
         self.assert_on_line("Migrate the approvals facts", [
@@ -109,8 +111,7 @@ class TeamLeadRulesTests(unittest.TestCase):
             "you do not retry around the ask",
         ])
 
-    def test_paid_apply_asks_and_delegation_quotes_facts_line(self):
-        self.assert_on_line("**Approvals: prod-only.**", ["a non-prod apply that creates paid resources asks"])
+    def test_delegation_quotes_facts_line(self):
         self.assert_on_line("- **Approvals**:", ["quote the facts line (\"Approvals: prod-only; target X is non-prod\")"])
 
     def test_model_table_has_effort_column(self):
