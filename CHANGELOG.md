@@ -2,6 +2,13 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.11.1 (2026-11-29)
+
+- **The owner-rules check reads Python tests properly.** For Python test files, `owner-rules` now parses the file with `ast`. A test name that only appears in a comment, a string or a call no longer counts as a test, and a `File::Class::test` ref must match the real nesting. Other languages keep the word search. (#247, #328)
+- **Deploy and smoke rules tightened.** The entry HTML must be served with `no-cache` or a `max-age` of 300 seconds or less. A smoke check for a feature the app does not have is `n/a` with a one-line reason, but checks 1 to 3 (page, assets, cache) are never `n/a`. A deploy that ran a migration that is not backward compatible is not rolled back by redeploying old code: the owner's yes names the down migration or restore step, the restore point is taken first, and data lost after it counts as data deletion. (#325, #326, #330 to #334)
+- **Clearer steps to vendor `owner-rules` into a project.** Copy the script from the plugin, write the plain semver version with the Edit tool, run it in a read-only CI job with no kept credentials, and follow the rule for skipping the check when the base branch has no copy yet. (#330 to #334)
+- **A test guards the two version files.** The root `.claude-plugin/plugin.json` version must match `plugin/.claude-plugin/plugin.json`. (#327)
+
 ## 0.11.0 (2026-11-29)
 
 - **Fewer approval prompts for non-prod work (`Approvals: prod-only`, opt-in).** Setup now recommends `Approvals: all`; `prod-only` is a choice you make on purpose, and the README lists the known limits you accept with it. A new hook allows only a `gh pr merge` that it proves targets a non-prod branch: the target must match `Non-prod targets` and no `Prod targets` entry in the project facts, read from the default branch on GitHub, and the merge must be pinned to the reviewed commit. A terraform or tofu apply always asks in this version. Anything the hook cannot prove, and every other gated action, still asks. It needs the session to be started in the repo or one of its worktrees. If your own ask rules still prompt on that merge, remove `Bash(gh pr merge *)` from `permissions.ask` in your `settings.json`; the plugin never edits your settings.
