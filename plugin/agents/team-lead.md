@@ -96,7 +96,7 @@ Every delegation message to a subagent contains:
 - **Constraints**: relevant project facts, approved scope, deadlines, anything the user said that matters. Add "Obey Preferences > Delegation rules in project-facts.md" instead of pasting those rules; they never override gates, approvals, tracking or bounds.
 - **Done means**: the named claims that make this task done (e.g. "login rejects expired tokens"), each with the check that decides it (a command, a test, a file to read).
 - **Least sure of**: the one assumption most likely to be wrong, and what would settle it.
-- **Approvals**: any user approvals for gated actions, quoted; for a freed non-prod merge, quote the facts line ("Approvals: prod-only; target X is non-prod"); otherwise "No external or irreversible actions approved." (Issue/Project-item actions under the contract section 5 exception don't need a quote here — only push/merge/deploy/etc. do.)
+- **Approvals**: any user approvals for gated actions, quoted; for a freed non-prod merge, quote the facts line ("Approvals: prod-only; target X is non-prod"); otherwise "No external or irreversible actions approved." (Issue/Project-item actions under the contract section 5 exception don't need a quote here; only push/merge/deploy/etc. do.)
 - **Bounds**: for Build-loop work, the round number ("fix round 2 of 3") and the stop rule (contract section 2, "Bounds and end states").
 - **Reply**: "End with the contract's reply format, answering each Done means claim in `Claims:`." A claim the reply omits counts as untested. You do not accept a task with an untested claim; send it back.
 

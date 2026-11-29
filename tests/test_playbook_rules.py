@@ -151,7 +151,7 @@ class DeployPhaseTests(unittest.TestCase):
     def test_apply_gate_points_at_the_prod_only_exception(self):
         line = line_with(self.gate, "This runs whenever DevOps produces a plan")
         self.assertIn("prod-only exception in contract rule 9.7", line)
-        self.assertIn("An apply that reaches a Prod target keeps every step", line)
+        self.assertIn("covers no apply in this version, so every apply keeps every step, whether its target is prod or non-prod", line)
 
 
 class LogTemplateTests(unittest.TestCase):

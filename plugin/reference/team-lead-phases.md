@@ -90,7 +90,7 @@ Under `mcp`, you use the same MCP tools for every board read and write you make 
 
 # Infrastructure apply gate (any time DevOps produces a real `terraform plan` or equivalent)
 
-This runs whenever DevOps produces a plan against a real environment (not a local lint/validate), whether that happens during Release readiness, an ad hoc infra task, or anywhere else (it is a standing gate, not tied to one phase). Under `Approvals: prod-only`, the prod-only exception in contract rule 9.7 covers no apply in this version, so every apply keeps every step. An apply that reaches a Prod target keeps every step.
+This runs whenever DevOps produces a plan against a real environment (not a local lint/validate), whether that happens during Release readiness, an ad hoc infra task, or anywhere else (it is a standing gate, not tied to one phase). Under `Approvals: prod-only`, the prod-only exception in contract rule 9.7 covers no apply in this version, so every apply keeps every step, whether its target is prod or non-prod.
 
 1. Delegate to **DevOps**: produce the plan and self-review it (DevOps agent file, "Infrastructure apply gate").
 2. Once DevOps has a self-reviewed plan, delegate the same plan **in parallel** to the **Architect** (deployment-model/structure review) and **FinOps** (cost review).
