@@ -8,6 +8,7 @@ What changed in each release of the Software Factory plugin, newest first. Back 
 - **Deploy and smoke rules tightened.** The entry HTML must be served with `no-cache` or a `max-age` of 300 seconds or less. A smoke check for a feature the app does not have is `n/a` with a one-line reason, but checks 1 to 3 (page, assets, cache) are never `n/a`. A deploy that ran a migration that is not backward compatible is not rolled back by redeploying old code: the owner's yes names the down migration or restore step, the restore point is taken first, and data lost after it counts as data deletion. (#325, #326, #330 to #334)
 - **Clearer steps to vendor `owner-rules` into a project.** Copy the script from the plugin, write the plain semver version with the Edit tool, run it in a read-only CI job with no kept credentials, and follow the rule for skipping the check when the base branch has no copy yet. (#330 to #334)
 - **A test guards the two version files.** The root `.claude-plugin/plugin.json` version must match `plugin/.claude-plugin/plugin.json`. (#327)
+- **The repo now runs its offline tests on every pull request and push to `main`.** A `ci` workflow runs the suite on Python 3.9 and 3.13 with a read-only token and commit-pinned actions, and fails if any test is skipped. (#21)
 
 ## 0.11.0 (2026-11-29)
 

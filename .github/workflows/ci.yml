@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: tests/requirements-ci.txt
+
+      - name: Install test requirements
+        run: python3 -m pip install -r tests/requirements-ci.txt
+
+      - name: Guard that the tools tests need exist
+        shell: bash
+        run: |
+          python3 -c "import yaml"
+          command -v git
+          command -v nc
+
+      - name: Set a git identity for tests that commit
+        run: |
+          git config --global user.name "ci"
+          git config --global user.email "ci@example.invalid"
+
+      - name: Run the offline tests
+        shell: bash
+        run: |
+          rc=0
+          python3 -m unittest discover -s tests > "$RUNNER_TEMP/unittest.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/unittest.log"
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          # unittest prints "OK (skipped=N)" when any test skipped; a skip means a tool is missing.
+          if grep -q "skipped=" "$RUNNER_TEMP/unittest.log"; then
+            echo "A test was skipped. CI must run every test." >&2
+            exit 1
+          fi
