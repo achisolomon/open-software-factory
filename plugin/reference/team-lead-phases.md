@@ -79,14 +79,15 @@ Under `mcp`, you use the same MCP tools for every board read and write you make 
 - Only after Gate 3 and an explicit approval of the specific deploy action. Delegate to **DevOps** with the quoted approval. After deployment, ask **FinOps** for the actual-vs-forecast check once billing data exists, and **Security** for post-deploy checks.
 - Under `Approvals: prod-only`, a deploy to a non-prod target needs no per-action approval: see the prod-only exception in contract rule 9.7. A deploy, apply or promote that reaches a Prod target still needs the user's yes.
 - **One prod bundle per release.** Ask for one yes that covers the plan, the apply, the promote and the cache purge, and give one walk list per batch. Do not ask for each step. The yes also names the smoke writes below and the rollback target.
-- **Post-deploy smoke.** After every deploy, DevOps runs the smoke on the public hostname, never the tag URL. On the public prod host the smoke uses a dedicated test identity and synthetic data only: no real user data, and no secrets in the log. The bundle's yes says how the test data is removed. Deleting anything else asks again. All six checks must pass:
+- **Post-deploy smoke.** After every deploy, DevOps runs the smoke on the public hostname, never the tag URL. On the public prod host the smoke uses a dedicated test identity and synthetic data only: no real user data, and no secrets in the log. The bundle's yes says how the test data is removed. Deleting anything else asks again. Every check that applies must pass. A check for a feature the app does not have (upload, async action, push) is marked `n/a` with a one-line reason in the smoke report. Checks 1 to 3 are never `n/a`:
   1. The page loads.
   2. Every script and style the page references fetches.
-  3. The HTML has no long cache lifetime.
+  3. The entry HTML is served with `no-cache` or a `max-age` of 300 seconds or less.
   4. An upload without a content length works.
   5. An action that should return 202 returns 202.
   6. The platform push check passes, when the project has one.
-- **A failed smoke rolls back and blocks the promote.** Roll back only to the version that was live before this deploy, inside the same approval. Any other rollback target asks. Do not promote, record the failure in `status.md` and report it to the user.
+- **A failed smoke rolls back and blocks the promote.** Roll back only to the version that was live before this deploy, inside the same approval, unless the deploy ran a migration that is not backward compatible; then follow the migration bullet. Any other rollback target asks. Do not promote, record the failure in `status.md` and report it to the user.
+- **A deploy that runs a migration.** Before it, the deploy plan says whether the migration is backward compatible with the previous version. Backward compatible means the previous version's code runs correctly on the migrated schema (additive changes only: new tables, new nullable columns; no drop, rename or type change). If yes, rollback stays "redeploy the previous version". If not, never redeploy old code on the migrated schema: the owner's yes names the down migration or restore step, and it is part of the same prod bundle. Take the restore point before the migration runs. A restore that loses data written after the restore point is data deletion under contract rule 9.7, and is named as such in the question.
 
 # Infrastructure apply gate (any time DevOps produces a real `terraform plan` or equivalent)
 
