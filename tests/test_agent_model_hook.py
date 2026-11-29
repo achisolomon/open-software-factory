@@ -95,6 +95,29 @@ class NoFableUnlessAskedTests(unittest.TestCase):
             self.assertEqual(self.dispatch("fable", cwd=plain).returncode, 0)
 
 
+class NoLowEffortForCodeAgentsTests(unittest.TestCase):
+    def dispatch(self, agent, effort=None):
+        tool_input = {"subagent_type": agent, "model": "sonnet", "prompt": "Build T-3"}
+        if effort is not None:
+            tool_input["effort"] = effort
+        return run_hook(tool_input)
+
+    def test_blocks_low_and_minimal_on_code_agents_case_insensitively(self):
+        for agent in ("software-factory:software-developer", "test-automation-engineer"):
+            for effort in ("low", "minimal", "LOW", "Minimal"):
+                result = self.dispatch(agent, effort)
+                self.assertEqual(result.returncode, 2, (agent, effort))
+                self.assertIn("effort", result.stderr)
+
+    def test_allows_low_on_other_agents(self):
+        for agent in ("software-factory:software-architect", "software-factory:triage-classifier"):
+            self.assertEqual(self.dispatch(agent, "low").returncode, 0, agent)
+
+    def test_allows_no_effort_and_higher_effort(self):
+        for effort in (None, "", "high"):
+            self.assertEqual(self.dispatch("software-factory:software-developer", effort).returncode, 0, effort)
+
+
 class AgentModelHookTests(unittest.TestCase):
     def test_blocks_factory_agent_without_model(self):
         for agent in ("software-factory:software-architect", "software-architect"):

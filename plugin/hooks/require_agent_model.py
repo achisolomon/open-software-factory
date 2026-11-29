@@ -23,6 +23,8 @@ FACTORY_AGENTS = {path.stem for path in (Path(__file__).resolve().parents[1] / "
 LOOKUP_AGENTS = {"Explore"}
 WHY_NOT_HAIKU = re.compile(r"why not haiku\s*:\s*\S", re.I)
 FABLE_REQUESTED = re.compile(r"fable requested by user\s*:\s*\S", re.I)
+NO_LOW_EFFORT_AGENTS = {"software-developer", "test-automation-engineer"}
+LOW_EFFORTS = {"low", "minimal"}
 
 
 def main():
@@ -60,6 +62,14 @@ def main():
     prefix, _, name = agent.rpartition(":")
     if prefix not in ("", "software-factory") or name not in FACTORY_AGENTS:
         return 0
+    effort = str(tool_input.get("effort") or "").strip().lower()
+    if name in NO_LOW_EFFORT_AGENTS and effort in LOW_EFFORTS:
+        print(
+            f"Blocked: {agent} on effort `{effort}`. Code and test work never runs below the default effort. "
+            "Retry with the `effort` parameter omitted (the Effort column in agents/team-lead.md).",
+            file=sys.stderr,
+        )
+        return 2
     if model:
         return 0
     print(
