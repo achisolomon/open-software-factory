@@ -82,7 +82,7 @@ CI_PATH = re.compile(
     r"|(^|/)azure-pipelines\.ya?ml$|(^|/)bitbucket-pipelines\.ya?ml$|(^|/)\.buildkite/"
 )
 POLICY_PATH = re.compile(
-    r"^(agents|reference|hooks|skills)/|(^|/)\.(claude|agents)/|(^|/)(claude|agents)\.md$"
+    r"^(plugin/)?(agents|reference|hooks|skills)/|(^|/)\.(claude|agents)/|(^|/)(claude|agents)\.md$"
 )
 # Files a coding agent reads as instructions: a planted or changed one is a prompt-injection risk.
 AGENT_INSTRUCTIONS = re.compile(

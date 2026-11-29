@@ -9,6 +9,8 @@ ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugin"
 
 
+STATE_FIX = "add the state folder (`~/.software-factory`) to `sandbox.filesystem.allowWrite` in `~/.claude/settings.json`"
+
 AGENT_DISPLAY_NAMES = {
     "team-lead": "Team Lead",
     "triage-classifier": "Triage Classifier",
@@ -70,11 +72,11 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assertIn("json.dumps", review)
         self.assertIn("`withdrawn`", review)
         self.assertIn("`<CHECK> scrub <changed files> --strict`", review)
-        self.assertIn("--due-out <STATE>/retros/<today>/<slug>-now/`", skill)
+        self.assertIn("--due-out <folder>/`", skill)
         self.assertIn("must sit inside `<STATE>/retros/`", skill)
         self.assertIn("never a worktree path", skill)
-        self.assertIn("reach only `<STATE>/retros/<today>/<slug>-now/work/` and `<STATE>/upstream/`", skill)
-        self.assertIn("Run folder `<STATE>/retros/<today>/<slug>-now/`", skill)
+        self.assertIn("reach only `<folder>/work/` and `<STATE>/upstream/`", skill)
+        self.assertIn("Run folder `<folder>`", skill)
         self.assertIn("retro-scan --project <project> [--branch <branch>] [--since <since>] --out", skill)  # #203
         self.assertIn("Add `--branch <branch>` only when the user named a branch", skill)
         self.assertIn("`--since <since>` only when the user gave a start date", skill)
@@ -103,8 +105,42 @@ class ReleaseFilesTests(unittest.TestCase):
         for needle in ("tester-army/e2e", "2026-11-02", "Apache-2.0"):
             self.assertIn(needle, provenance)
 
+    def test_both_readmes_show_the_state_folder_fix(self):
+        for name in ("README.md", "plugin/README.md"):
+            self.assertIn(STATE_FIX, read(name), name)
+
+    def test_prod_only_note_allows_only_a_merge_and_names_no_apply_in_its_allow_list(self):
+        for name in ("README.md", "plugin/README.md"):
+            note = next(line for line in read(name).splitlines() if line.startswith("- **Fewer prompts with"))
+            allowed = note.split("It allows ", 1)[1].split(".", 1)[0]
+            self.assertIn("`gh pr merge`", allowed, name)
+            self.assertNotIn("apply", allowed, name)
+            self.assertIn("A terraform or tofu apply always asks", note, name)
+            self.assertIn("`Bash(gh pr merge *)`", note, name)
+
+    def test_prod_only_note_says_opt_in_and_lists_the_known_limits(self):
+        for name in ("README.md", "plugin/README.md"):
+            note = next(line for line in read(name).splitlines() if line.startswith("- **Fewer prompts with"))
+            self.assertNotIn("ruleset or branch protection", note, name)
+            for fragment in (
+                "opt-in",
+                "base branch can be changed in the second between the hook's check and the merge, unless the Prod branches require an approving review",
+                "cannot see shell aliases, or edits to `.git/config` made through file edits",
+                "state folder (including its overlay) stays writable by the session",
+                "edits both local copies of the project facts can remove the facts' `cmd:` asks",
+                "xargs chained with another wrapper",
+                "known gaps",
+            ):
+                self.assertIn(fragment, note, f"{name}: {fragment}")
+
+    def test_status_row_is_event_driven_and_names_the_cadence_setting(self):
+        row = next(line for line in read("README.md").splitlines() if line.startswith("| `/software-factory:status`"))
+        self.assertNotIn("every 15 minutes", row)
+        self.assertIn("row change or a gate", row)
+        self.assertIn("`Status cadence`", row)
+
     def test_release_files_contain_no_em_dash(self):
-        for name in ("CHANGELOG.md", "README.md", "docs/provenance.md"):
+        for name in ("CHANGELOG.md", "README.md", "plugin/README.md", "docs/TRUST.md", "docs/provenance.md"):
             self.assertNotIn("\N{EM DASH}", read(name), name)
 
 

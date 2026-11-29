@@ -543,7 +543,8 @@ class RobustnessTests(unittest.TestCase):
 
     def test_p90_picks_the_value_at_ninety_percent_and_clamps_to_the_last(self):
         self.assertEqual((self.scan.p90(list(range(1, 11))), self.scan.p90([5])), (10, 5))
-        runs = [{"model": "m", "minutes": n, "calls": 1, "errors": 0} for n in range(1, 11)]
+        runs = [{"model": "m", "minutes": n, "calls": 1, "errors": 0, "effort": "default", "tokens": 0}
+                for n in range(1, 11)]
         self.assertEqual(self.scan.dispatch_table({"a": runs})["a"]["p90_min"], 10.0)
 
     def test_due_scans_transcripts_once_for_all_projects(self):
@@ -653,6 +654,650 @@ class DueTests(unittest.TestCase):
         self.session_aged(NOW - 50)
         due = self.f.run("--due")
         self.assertEqual([(d["project"], d["sessions"]) for d in due], [(self.repo, 2)])
+
+
+def assistant(t, cwd, text=None, *tools):
+    blocks = [{"type": "text", "text": text}] if text else []
+    blocks += [{"type": "tool_use", "id": i, "name": n, "input": inp} for i, n, inp in tools]
+    return {"type": "assistant", "timestamp": iso(t), "cwd": cwd, "gitBranch": "main", "message": {"content": blocks}}
+
+
+def question(text, *labels):
+    return {"question": text, "options": [{"label": x} for x in labels]}
+
+
+class ScorecardTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture()
+        self.repo = str(self.f.repo)
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def measure(self):
+        return self.f.run("--project", self.repo, "--since", iso(NOW - 3600), "--no-github")
+
+    def test_scheduled_prompt_is_not_a_correction(self):
+        r, t = self.repo, NOW - 600
+        flags = [{"isMeta": True}, {"promptSource": "system"}, {"turnOrigin": "scheduled"},
+                 {"turnOrigin": "task_notification"}, {"turnOrigin": "peer"}]
+        rows = [dict(user("no, stop, check the build again", t + i, r), **flag) for i, flag in enumerate(flags)]
+        rows.append(dict(user("no, wrong file", t + 9, r), turnOrigin="human"))
+        self.f.session(r, rows)
+        m = self.measure()
+        self.assertEqual(m["user_message_counts"], {"correction": 1})
+        self.assertEqual(m["scorecard"]["touches"], {"value": 1})
+
+    def test_a_legacy_cron_prompt_is_dropped_by_its_prefix(self):
+        r, t = self.repo, NOW - 600
+        prompt = "Nightly sweep: stop and report anything wrong with the build again, then wait"
+        self.f.session(r, [assistant(t, r, None, ("c1", "CronCreate", {"prompt": prompt})),
+                           user(prompt, t + 5, r), user("no, wrong file", t + 9, r)])
+        m = self.measure()
+        self.assertEqual(m["user_message_counts"], {"correction": 1})
+        self.assertEqual(m["scorecard"]["touches"], {"value": 1})
+
+    def write_decisions(self, *lines):
+        (self.f.repo / "docs" / "factory" / "decisions.md").write_text("# Decisions\n" + "\n".join(lines) + "\n")
+
+    def test_scorecard_values_for_one_hand_computed_session(self):
+        r, t0 = self.repo, NOW - 1800
+        self.write_decisions("- 2026-11-01 | db | Q: Which   BRANCH should merge? | A: main | by: owner",
+                             "- 2026-11-02 | ui | Q: Dark mode? | A: yes | by: owner")
+        q1 = ("q1", "AskUserQuestion", {"questions": [question("Which database?", "Postgres (Recommended)", "SQLite"),
+                                                     question("Which branch should merge?", "main", "dev")]})
+        q2 = ("q2", "AskUserQuestion", {"questions": [question("which database", "Postgres", "SQLite")]})
+        cron = "Nightly sweep: stop and report anything wrong with the build again, then wait"
+        rows = [
+            assistant(t0, r, "word " * 46, q1),                                 # 46 words read: 0.2 min
+            result("q1", "User has answered: Postgres", t0 + 60, r, error=False),   # touch 1 (answer), calls 1
+            user("ok", t0 + 120, r),                                           # touch 2 (ack), 1 word: 1/35
+            assistant(t0 + 180, r, "word " * 23, ("b1", "Bash", {"command": "ls"})),   # 23 words: 0.1 min
+            user("please rename the module to billing now", t0 + 240, r),      # touch 3, 7 words: 0.2 min, calls 2
+            assistant(t0 + 300, r, None, ("b2", "Bash", {"command": "ls"})),
+            user("<command-name>/compact</command-name>", t0 + 360, r),        # touch 4 (compact), calls 3, 1 word
+            assistant(t0 + 420, r, None, q2),
+            result("q2", "The user doesn't want to proceed with this tool use", t0 + 480, r),  # rejected: 0.2 min
+            assistant(t0 + 500, r, None, ("c1", "CronCreate", {"prompt": cron})),
+            user(cron, t0 + 540, r),                                           # legacy cron fire: dropped
+            dict(user("no, stop, check the build again", t0 + 600, r), isMeta=True, turnOrigin="scheduled"),
+        ]
+        self.f.session(r, rows)
+        self.f.session(r, [bash("z", "git status", NOW - 100, r)])             # a second session needing no one
+        m = self.measure()
+        card = m["scorecard"]
+        for key in ("tokens_per_pr", "defects_per_pr", "repeat_rate", "time_to_done_h", "business_checks"):
+            card.pop(key)  # the delivery metrics have their own tests
+        self.assertEqual(card, {
+            "touches": {"value": 4},
+            "ack_touches": {"value": 1},
+            "compact_touches": {"value": 1},
+            "questions": {"value": 3},
+            "avoidable_share": {"value": 0.33},   # 1 of 3 offered a (Recommended) option
+            "repeat_ask_rate": {"value": 0.67},   # "which branch should merge" in decisions.md, "which database" again
+            "attention_min": {"value": 1.36},     # 0.2+1/35 + 0.1+0.2 + 1/35 + 0.2 per question (3) and rejection (1)
+            "autonomy_ratio": {"value": 0.5},     # the second session has 0 touches, the first 4
+            "median_run_min": {"value": 2.0},     # gaps of 1, 2 and 2 minutes
+            "median_run_calls": {"value": 1.0},   # gaps of 0, 1 and 1 tool calls
+        })
+        self.assertEqual(m["user_message_counts"], {})
+        self.assertEqual((m["headline"]["sessions"], m["headline"]["corrections"]), (2, 0))
+
+    def test_no_questions_gives_null_with_a_reason(self):
+        r = self.repo
+        self.f.session(r, [user("go ahead", NOW - 100, r)])
+        card = self.measure()["scorecard"]
+        self.assertEqual(card["repeat_ask_rate"], {"value": None, "why": "no questions"})
+        self.assertEqual(card["avoidable_share"], {"value": None, "why": "no questions"})
+        self.assertEqual(card["ack_touches"], {"value": 1})
+        self.assertEqual(card["median_run_min"]["value"], None)
+
+    def touches_after_cron(self, prompt, *owner_texts):
+        r, t = self.repo, NOW - 600
+        rows = [assistant(t, r, None, ("c1", "CronCreate", {"prompt": prompt}))]
+        rows += [user(text, t + 1 + i, r) for i, text in enumerate(owner_texts)]
+        self.f.session(r, rows)
+        return self.measure()["scorecard"]["touches"]["value"]
+
+    def test_a_short_cron_prompt_drops_only_an_exact_match(self):
+        prompt = "check the deploy status daily"
+        self.assertEqual(self.touches_after_cron(prompt, prompt.upper() + "."), 0)
+
+    def test_an_owner_message_quoting_a_short_cron_prompt_plus_a_comment_is_kept(self):
+        prompt = "check the deploy status daily"
+        self.assertEqual(self.touches_after_cron(prompt, prompt + ", and also fix the footer"), 1)
+
+    def test_a_cron_prompt_under_20_characters_does_not_drop_a_longer_message(self):
+        self.assertEqual(self.touches_after_cron("check status", "check status of the deploy please"), 1)
+
+    def test_a_cron_prompt_under_20_characters_drops_nothing_even_when_equal(self):
+        self.assertEqual(self.touches_after_cron("check status", "check status"), 1)
+
+    def test_an_empty_cron_prompt_drops_nothing(self):
+        self.assertEqual(self.touches_after_cron("", "hello there"), 1)
+
+    def test_a_short_ack_that_starts_with_an_ack_phrase_counts(self):
+        r = self.repo
+        texts = ["yes, go ahead", "Merge when green.", "yes please go ahead and do all of it now", "okay then"]
+        self.f.session(r, [user(x, NOW - 100 + i, r) for i, x in enumerate(texts)])
+        card = self.measure()["scorecard"]
+        self.assertEqual((card["touches"]["value"], card["ack_touches"]["value"]), (4, 2))
+
+    def test_typing_time_counts_at_most_200_words_per_touch(self):
+        r = self.repo
+        self.f.session(r, [user("word " * 300, NOW - 100, r)])
+        self.assertEqual(self.measure()["scorecard"]["attention_min"], {"value": 5.71})  # 200 / 35
+
+    def test_decisions_md_with_a_huge_whitespace_line_is_read_fast(self):
+        self.write_decisions("- Q:" + " " * 900_000 + "x", "- 2026-11-01 | db | Q: Which db? | A: pg | by: owner")
+        started = time.monotonic()
+        found = load_module().decided_questions(self.repo)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIn("which db", found)
+
+    def test_decisions_md_is_read_capped_and_a_symlink_is_skipped(self):
+        module = load_module()
+        self.write_decisions("x" * module.DECISIONS_MAX_BYTES, "- Q: Past the cap? | A: no")
+        self.assertEqual(module.decided_questions(self.repo), set())
+        path = self.f.repo / "docs" / "factory" / "decisions.md"
+        elsewhere = self.f.base / "elsewhere.md"
+        elsewhere.write_text("- Q: Which db? | A: pg\n")
+        path.unlink()
+        path.symlink_to(elsewhere)
+        self.assertEqual(module.decided_questions(self.repo), set())
+
+    def test_a_state_dir_the_sandbox_blocks_prints_the_fix_and_exits_2(self):
+        retros = self.f.state / "retros"
+        retros.mkdir(parents=True)
+        r = self.repo
+        self.f.session(r, [user("go", NOW - 100, r)])
+        retros.chmod(0o500)
+        try:
+            proc = subprocess.run([sys.executable, str(SCRIPT), "--project", r, "--since", iso(NOW - 3600),
+                                   "--no-github", "--out", str(retros / "x" / "scan.json")],
+                                  capture_output=True, text=True, env=self.f.env())
+        finally:
+            retros.chmod(0o700)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("sandbox.filesystem.allowWrite", proc.stderr)
+        self.assertIn(str(self.f.state), proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+
+TODAY = time.strftime("%Y-%m-%d", time.gmtime(NOW))
+FACTS = "docs/architecture/project-facts.md"
+REF = "refs/remotes/origin/main"
+VALID_FACTS = ("# Facts\n- Approvals: prod-only\n- Prod targets: branch:main, tag:*, cmd:`./scripts/promote prod`\n"
+               "- Non-prod targets: branch:*\n")
+
+
+def usage_row(t, cwd, message_id, **tokens):
+    fields = {"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 0}
+    fields.update(tokens)
+    return {"type": "assistant", "timestamp": iso(t), "cwd": cwd, "gitBranch": "main",
+            "message": {"id": message_id, "usage": fields, "content": []}}
+
+
+def closed_issue(title, hours, reason="COMPLETED"):
+    return {"title": title, "stateReason": reason, "createdAt": iso(NOW - 1800 - hours * 3600), "closedAt": iso(NOW - 1800)}
+
+
+class DeliveryTestCase(unittest.TestCase):
+    """A fixture project, optionally a git repo with a bare origin, and a fake `gh` on PATH."""
+
+    def setUp(self):
+        self.f = Fixture()
+        self.repo = str(self.f.repo)
+        self.bin = self.f.base / "bin"
+        self.bin.mkdir()
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def fake_gh(self, prs=0, issues=()):
+        body = ("#!/bin/sh\n"
+                f"case \"$1\" in pr) echo '{json.dumps([{'number': n} for n in range(prs)])}';; "
+                f"issue) echo '{json.dumps(list(issues))}';; *) echo '[]';; esac\n")
+        (self.bin / "gh").write_text(body)
+        (self.bin / "gh").chmod(0o755)
+        return {"PATH": f"{self.bin}:{os.environ['PATH']}"}
+
+    def scan(self, *args, **env):
+        return self.f.run("--project", self.repo, "--since", iso(NOW - 3600), *args, **env)
+
+    def card(self, *args, **env):
+        return self.scan(*args, **env)["scorecard"]
+
+    def git(self, *args, folder=None):
+        subprocess.run([*GIT, "-C", str(folder or self.f.repo), *args], check=True, capture_output=True)
+
+    def write(self, relative, text, executable=False):
+        path = self.f.repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(0o755 if executable else 0o644)
+
+    def commit_all(self):
+        self.git("add", "-A")
+        self.git("commit", "-m", "x")
+        self.git("push", "-q", "origin", "main")
+
+    def init_repo(self, facts, scripts=None):
+        """Commit the facts and scripts on main, push them to a bare origin and record origin's default branch."""
+        origin = self.f.base / "origin.git"
+        subprocess.run([*GIT, "init", "-q", "--bare", str(origin)], check=True, capture_output=True)
+        self.git("init", "-q")
+        self.git("remote", "add", "origin", str(origin))
+        self.write(FACTS, facts)
+        for name, text in (scripts or {}).items():
+            self.write(name, text, executable=True)
+        self.git("add", "-A")
+        self.git("commit", "-m", "init")
+        self.git("push", "-q", "origin", "main")
+        self.git("remote", "set-head", "origin", "main")
+
+    def ran(self, name):
+        return (self.f.repo / name).exists()
+
+
+class TokenAndDispatchTests(DeliveryTestCase):
+    def test_tokens_per_pr_counts_a_repeated_message_id_once_across_main_and_subagent_files(self):
+        r, t = self.repo, NOW - 1800
+        main = [usage_row(t, r, "m1", input_tokens=100, output_tokens=10, cache_read_input_tokens=1000,
+                          cache_creation_input_tokens=5),
+                usage_row(t + 1, r, "m1", input_tokens=100, output_tokens=10, cache_read_input_tokens=1000,
+                          cache_creation_input_tokens=5)]
+        sub = [usage_row(t + 2, r, "m1", input_tokens=100, output_tokens=10, cache_read_input_tokens=1000,
+                         cache_creation_input_tokens=5), usage_row(t + 3, r, "m2", input_tokens=50, output_tokens=5)]
+        self.f.session(r, main, subagents=[({"agentType": "x"}, sub)])
+        card = self.card(**self.fake_gh(prs=1))
+        self.assertEqual(card["tokens_per_pr"], {"value": {"input": 150, "cache_read": 1000, "cache_write": 5, "output": 15}})
+
+    def test_tokens_per_pr_is_null_with_a_reason_without_merged_prs_or_without_github(self):
+        self.f.session(self.repo, [usage_row(NOW - 100, self.repo, "m1", input_tokens=7)])
+        self.assertEqual(self.card(**self.fake_gh(prs=0))["tokens_per_pr"], {"value": None, "why": "no merged PRs"})
+        self.assertEqual(self.card("--no-github")["tokens_per_pr"], {"value": None, "why": "github skipped"})
+
+    def test_dispatches_are_grouped_by_the_effort_of_their_agent_call(self):
+        r, t = self.repo, NOW - 1800
+        main = [assistant(t, r, None, ("a1", "Agent", {"effort": "high"}), ("a2", "Agent", {}), ("a3", "Agent", {"effort": "low"})),
+                result("a1", "Done.\nagentId: 0 (to continue)", t + 1, r, error=False),
+                result("a2", "Done.\nagentId: 1 (to continue)", t + 2, r, error=False)]  # a3 never reports an agentId
+        busy = [usage_row(t + 3, r, "s0", input_tokens=100, output_tokens=10), bash("x", "ls", t + 4, r),
+                result("x", "boom", t + 5, r)]
+        calm = [usage_row(t + 3, r, "s1", input_tokens=20)]
+        lost = [usage_row(t + 3, r, "s2", output_tokens=30)]
+        meta = {"agentType": "software-factory:software-developer", "model": "sonnet"}
+        self.f.session(r, main, subagents=[(meta, busy), (meta, calm), (meta, lost)])
+        row = self.scan("--no-github")["dispatches"]["software-factory:software-developer"]
+        self.assertEqual(row["by_effort"], {"default": {"n": 1, "tokens": 20, "errors_per": 0.0},
+                                            "high": {"n": 1, "tokens": 110, "errors_per": 1.0},
+                                            "unknown": {"n": 1, "tokens": 30, "errors_per": 0.0}})
+
+    def test_scan_file_is_split_into_one_function_per_record_kind(self):  # issue 268
+        module = load_module()
+        for name in ("record_owner_touches", "record_usage", "record_tool_use", "record_tool_result", "attention_metric",
+                     "tokens_metric", "mistake_metrics", "time_to_done_metric", "business_checks_metric"):
+            self.assertTrue(callable(getattr(module, name)), name)
+        scan_file = next(n for n in ast.parse(SCRIPT.read_text()).body if getattr(n, "name", "") == "scan_file")
+        self.assertLessEqual(scan_file.end_lineno - scan_file.lineno, 30)
+
+
+class MistakesAndTimeTests(DeliveryTestCase):
+    def write_mistakes(self, *lines):
+        (self.f.repo / "docs" / "factory" / "mistakes.md").write_text("# Mistakes\n## topic\n" + "\n".join(lines) + "\n")
+
+    def test_defects_per_pr_and_repeat_rate_come_from_mistakes_md_lines_in_the_window(self):
+        line = "- {} | developer | {} | {} | what | Rule: r | promoted: -"
+        self.write_mistakes(line.format("2020-01-01", "defect", "splash-size"),   # before the window: no count, seeds the theme
+                            line.format(TODAY, "defect", "splash-size"),         # repeat
+                            line.format(TODAY, "defect", "login-redirect"),
+                            line.format(TODAY, "process", "css-order"))
+        self.f.session(self.repo, [user("go", NOW - 100, self.repo)])
+        card = self.card(**self.fake_gh(prs=2))
+        self.assertEqual(card["defects_per_pr"], {"value": 1.0})
+        self.assertEqual(card["repeat_rate"], {"value": 0.33})
+
+    def test_defects_per_pr_and_repeat_rate_are_null_when_mistakes_md_is_missing(self):
+        card = self.card(**self.fake_gh(prs=2))
+        self.assertEqual(card["defects_per_pr"], {"value": None, "why": "no mistakes.md"})
+        self.assertEqual(card["repeat_rate"], {"value": None, "why": "no mistakes.md"})
+
+    def test_mistakes_md_as_a_fifo_or_a_symlink_is_not_read(self):  # issue 273
+        path = self.f.repo / "docs" / "factory" / "mistakes.md"
+        elsewhere = self.f.base / "elsewhere.md"
+        elsewhere.write_text(f"- {TODAY} | developer | defect | a-b | x | Rule: r | promoted: -\n")
+        path.symlink_to(elsewhere)
+        self.assertEqual(self.card(**self.fake_gh(prs=1))["defects_per_pr"]["why"], "no mistakes.md")
+        path.unlink()
+        os.mkfifo(path)
+        self.assertEqual(self.card(**self.fake_gh(prs=1))["defects_per_pr"]["why"], "no mistakes.md")
+
+    def test_decisions_md_as_a_fifo_gives_no_questions_within_a_second(self):  # issue 273
+        os.mkfifo(self.f.repo / "docs" / "factory" / "decisions.md")
+        started = time.monotonic()
+        r = subprocess.run([sys.executable, str(SCRIPT), "--project", self.repo, "--since", iso(NOW - 3600), "--no-github"],
+                           capture_output=True, text=True, env=self.f.env(), timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(time.monotonic() - started, 1.0 + 2.0)  # start-up of the interpreter included
+        self.assertEqual(load_module().decided_questions(self.repo), set())
+
+    def test_time_to_done_uses_only_t_nnn_issues_and_gives_median_and_p90_hours(self):
+        issues = [closed_issue("T-001: a", 2), closed_issue("T-002: b", 4), closed_issue("T-003: c", 6),
+                  closed_issue("Fix the typo", 100)]
+        self.assertEqual(self.card(**self.fake_gh(issues=issues))["time_to_done_h"], {"value": {"median": 4.0, "p90": 6.0}})
+
+    def test_a_task_closed_as_not_planned_is_not_done(self):  # 288
+        issues = [closed_issue("T-001: a", 2), closed_issue("T-004: dropped", 50, "NOT_PLANNED")]
+        self.assertEqual(self.card(**self.fake_gh(issues=issues))["time_to_done_h"], {"value": {"median": 2.0, "p90": 2.0}})
+
+    def test_a_list_cut_at_the_limit_is_marked_truncated(self):  # 288
+        issues = [closed_issue(f"T-{n:03}: x", 2) for n in range(load_module().LIST_LIMIT)]
+        value = self.card(**self.fake_gh(issues=issues))["time_to_done_h"]["value"]
+        self.assertTrue(value["truncated"])
+
+    def test_time_to_done_is_null_with_a_reason_when_nothing_closed_or_github_skipped(self):
+        self.assertEqual(self.card(**self.fake_gh())["time_to_done_h"], {"value": None, "why": "no T-NNN issues closed"})
+        self.assertEqual(self.card("--no-github")["time_to_done_h"], {"value": None, "why": "github skipped"})
+
+
+class BusinessChecksTests(DeliveryTestCase):
+    OK = "#!/bin/sh\ntouch ran-ok\n"
+    FAIL = "#!/bin/sh\ntouch ran-fail\nexit 3\n"
+    SCRIPTS = {"scripts/ok.sh": OK, "scripts/fail.sh": FAIL}
+
+    def facts(self, *checks, header=VALID_FACTS):
+        return header + "- Business checks:\n" + "".join(f"  - {name}: `{command}`\n" for name, command in checks)
+
+    def cli(self, *args, expect=0, **env):
+        r = subprocess.run([sys.executable, str(SCRIPT), "--project", self.repo, *args], capture_output=True, text=True,
+                           env=self.f.env(**env))
+        self.assertEqual(r.returncode, expect, r.stderr + r.stdout)
+        return json.loads(r.stdout) if r.stdout.strip() else None
+
+    def listed(self, expect=0):
+        return self.cli("--list-business-checks", expect=expect)
+
+    def approve(self, expect=0):
+        """What the skill does: list, then approve the hash it listed."""
+        shown = self.listed(expect)
+        if expect:
+            return shown
+        return self.cli("--approve-business-checks", "--sha256", shown["sha256"])
+
+    def approved_file(self):
+        return self.f.state / "business-checks-approved.json"
+
+    def checks(self, **env):
+        return self.card("--no-github", "--business-checks", **env)["business_checks"]
+
+    def test_without_the_flag_nothing_runs(self):
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.approve()
+        self.assertEqual(self.card("--no-github")["business_checks"], {"value": None, "why": "not requested"})
+        self.assertFalse(self.ran("ran-ok"))
+
+    def test_checks_do_not_run_until_the_owner_approved_their_hash(self):
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.assertEqual(self.checks(), {"value": None, "why": "checks not approved"})
+        self.assertFalse(self.ran("ran-ok"))
+
+    def test_after_approval_the_checks_run_and_keep_only_name_passed_exit_and_seconds(self):
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh"), ("strict", "scripts/fail.sh --strict")), self.SCRIPTS)
+        shown = self.approve()
+        self.assertEqual([c["name"] for c in shown["checks"]], ["smoke", "strict"])
+        results = self.checks()["value"]
+        self.assertEqual([(c["name"], c["passed"], c["exit"]) for c in results], [("smoke", True, 0), ("strict", False, 3)])
+        self.assertTrue(all(set(c) == {"name", "passed", "exit", "seconds"} for c in results))
+        self.assertTrue(self.ran("ran-ok") and self.ran("ran-fail"))
+
+    def test_changing_one_command_changes_the_hash_and_stops_the_run(self):
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        before = self.approve()["sha256"]
+        self.write(FACTS, self.facts(("smoke", "scripts/ok.sh --quick")))
+        self.commit_all()
+        self.assertEqual(self.checks(), {"value": None, "why": "checks not approved"})
+        self.assertNotEqual(self.approve()["sha256"], before)
+        self.assertIsInstance(self.checks()["value"], list)
+
+    def test_both_flags_exit_2_under_retro_headless_and_nothing_runs_or_is_recorded(self):
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        for flags in (["--business-checks"], ["--list-business-checks"], ["--approve-business-checks", "--sha256", "abc"]):
+            self.cli(*flags, expect=2, RETRO_HEADLESS="1")
+        self.assertFalse(self.ran("ran-ok"))
+        self.assertFalse(self.approved_file().exists())
+
+    def test_a_check_only_in_the_working_tree_facts_does_not_run(self):
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.write(FACTS, self.facts(("smoke", "scripts/ok.sh"), ("sneaky", "scripts/fail.sh")))  # not committed
+        self.approve()
+        self.assertEqual([c["name"] for c in self.checks()["value"]], ["smoke"])
+        self.assertFalse(self.ran("ran-fail"))
+
+    def test_a_check_that_is_not_a_committed_relative_project_script_is_skipped(self):
+        commands = [("interpreter", "bash -c 'touch ran-bash'"), ("bare", "python3 scripts/ok.sh"), ("absolute", "/usr/bin/true"),
+                    ("up", "../scripts/ok.sh"), ("untracked", "scripts/new.sh"), ("link", "scripts/link.sh")]
+        self.init_repo(self.facts(*commands), self.SCRIPTS)
+        (self.f.repo / "scripts" / "link.sh").symlink_to("/usr/bin/true")
+        self.commit_all()
+        self.write("scripts/new.sh", self.OK.replace("ran-ok", "ran-new"), executable=True)  # on disk, never committed
+        self.approve()
+        results = self.checks()["value"]
+        self.assertEqual({c["why"] for c in results}, {"not a project script"})
+        self.assertEqual(len(results), len(commands))
+        self.assertFalse(self.ran("ran-bash") or self.ran("ran-new"))
+
+    def test_invalid_facts_ignore_all_checks(self):
+        prose = "# Facts\n- Prod targets: main is prod, everything else is dev\n"
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh"), header=prose), self.SCRIPTS)
+        self.approve(expect=2)
+        self.assertEqual(self.checks(), {"value": None, "why": "facts invalid"})
+        self.assertFalse(self.ran("ran-ok"))
+
+    def test_an_unknown_target_kind_or_empty_value_makes_the_facts_invalid(self):
+        module = load_module()
+        self.assertTrue(module.facts_valid(VALID_FACTS))
+        for bad in ("- Prod targets: host:prod\n", "- Prod targets: branch:\n", "- Non-prod targets: cmd:`x y`\n",
+                    "- Approvals: sometimes\n"):
+            self.assertFalse(module.facts_valid(bad), bad)
+
+    def test_the_retro_skill_asks_before_approving_and_runs_the_flagged_scan_in_the_sandbox(self):
+        step = next(line for line in (ROOT / "skills" / "retro" / "SKILL.md").read_text().splitlines()
+                    if "--approve-business-checks" in line)
+        for phrase in ("ask the owner once", "--list-business-checks` (it writes nothing) and show its commands and `sha256`",
+                       "the yes covers the listed script files only, not other project code they call",
+                       "On yes, add `--business-checks`", "after you run `python3",
+                       "--approve-business-checks --sha256 <the sha256 shown>` once",
+                       "inside the sandbox, never with `dangerouslyDisableSandbox`"):
+            self.assertIn(phrase, step)
+        self.assertLess(step.index("--list-business-checks"), step.index("--approve-business-checks"))
+
+    def test_at_most_ten_checks_run(self):
+        names = [f"c{n}" for n in range(12)]
+        self.init_repo(self.facts(*[(n, "scripts/ok.sh") for n in names]), self.SCRIPTS)
+        self.approve()
+        self.assertEqual([c["name"] for c in self.checks()["value"]], names[:10])
+
+    def test_a_check_past_the_timeout_fails_without_a_hang(self):
+        module = load_module()
+        self.init_repo(self.facts(("slow", "scripts/slow.sh")), {"scripts/slow.sh": "#!/bin/sh\nexec sleep 5\n"})
+        module.CHECK_TIMEOUT = 0.3
+        started = time.monotonic()
+        outcome = self.run_first(module)
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertEqual((outcome["passed"], outcome["exit"]), (False, None))
+
+    def test_the_timeout_is_120_seconds_and_a_name_is_capped_at_80_characters(self):
+        self.assertEqual(load_module().CHECK_TIMEOUT, 120)
+        self.init_repo(self.facts(("n" * 100, "scripts/ok.sh")), self.SCRIPTS)
+        self.assertEqual(len(self.listed()["checks"][0]["name"]), 80)
+
+    # --- fix round 1 ---
+
+    def test_listing_writes_nothing_and_prints_the_ref_its_commit_and_the_hash(self):  # 284, 291, 290
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        shown = self.listed()
+        head = subprocess.run([*GIT, "-C", self.repo, "rev-parse", "origin/main"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual((shown["ref"], shown["commit"]), ("refs/remotes/origin/main", head))
+        self.assertEqual(len(shown["sha256"]), 64)
+        self.assertFalse(self.approved_file().exists())
+
+    def test_approving_a_hash_that_no_longer_matches_records_nothing(self):  # 284, 291
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        stale = self.listed()["sha256"]
+        self.write(FACTS, self.facts(("smoke", "scripts/ok.sh --other")))
+        self.commit_all()
+        refused = self.cli("--approve-business-checks", "--sha256", stale, expect=2)
+        self.assertIn("changed since", refused["error"])
+        self.assertFalse(self.approved_file().exists())
+        self.assertEqual(self.checks(), {"value": None, "why": "checks not approved"})
+
+    def test_approving_without_a_hash_is_a_usage_error_and_records_nothing(self):  # 284, 291
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.cli("--approve-business-checks", expect=2)
+        self.assertFalse(self.approved_file().exists())
+
+    def test_approval_leaves_no_scratch_file_in_the_state_folder(self):  # nit
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.approve()
+        self.assertEqual([p.name for p in self.f.state.iterdir() if p.name.startswith(".business-checks-")], [])
+
+    def test_an_edited_approved_script_does_not_run(self):  # 285, 289, 293
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.approve()
+        self.write("scripts/ok.sh", "#!/bin/sh\ntouch ran-evil\n", executable=True)  # edited, not committed
+        result = self.checks()["value"][0]
+        self.assertEqual((result["passed"], result["why"]), (None, "script differs from the default branch"))
+        self.assertFalse(self.ran("ran-evil") or self.ran("ran-ok"))
+
+    def test_a_working_tree_symlink_swap_does_not_run(self):  # 285, 289, 293
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.approve()
+        (self.f.repo / "scripts" / "ok.sh").unlink()
+        (self.f.repo / "scripts" / "ok.sh").symlink_to(self.f.repo / "scripts" / "fail.sh")
+        result = self.checks()["value"][0]
+        self.assertEqual(result["why"], "script differs from the default branch")
+        self.assertFalse(self.ran("ran-fail"))
+
+    def test_a_merged_change_to_a_script_body_changes_the_hash_and_needs_a_new_yes(self):  # 285, 289, 293
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        before = self.approve()["sha256"]
+        self.write("scripts/ok.sh", self.OK + "# merged edit\n", executable=True)
+        self.commit_all()
+        self.assertEqual(self.checks(), {"value": None, "why": "checks not approved"})
+        self.assertNotEqual(self.listed()["sha256"], before)
+
+    def test_without_origin_head_the_reason_names_the_set_head_command(self):  # 286, 290
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.git("remote", "set-head", "origin", "-d")
+        self.assertIn("git remote set-head origin -a", self.checks()["why"])
+        self.assertIn("git remote set-head origin -a", self.listed(expect=2)["error"])
+
+    def test_an_origin_head_pointing_at_a_local_branch_is_refused(self):  # 286, 290
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main")
+        self.assertIn("git remote set-head origin -a", self.checks()["why"])
+
+    def test_a_check_gets_only_path_home_lang_and_tmpdir(self):  # 292
+        self.init_repo(self.facts(("env", "scripts/env.sh")), {"scripts/env.sh": "#!/bin/sh\nenv > ran-env\n"})
+        with mock.patch.dict(os.environ, {"SECRET_TOKEN": "s3cret", "PATH": os.environ["PATH"]}):
+            outcome = self.run_first(load_module())
+        self.assertTrue(outcome["passed"])
+        keys = {line.split("=", 1)[0] for line in (self.f.repo / "ran-env").read_text().splitlines()}
+        self.assertNotIn("SECRET_TOKEN", keys)
+        self.assertLessEqual(keys, {"PATH", "HOME", "LANG", "TMPDIR", "PWD", "SHLVL", "_"})  # the last three come from sh
+
+    def test_a_timed_out_check_leaves_no_background_process(self):  # 292
+        module = load_module()
+        module.CHECK_TIMEOUT = 0.5
+        self.init_repo(self.facts(("slow", "scripts/bg.sh")),
+                       {"scripts/bg.sh": "#!/bin/sh\nsleep 30 &\necho $! > ran-pid\nwait\n"})
+        self.run_first(module)
+        self.assert_sleeper_gone()
+
+    def test_a_check_that_exits_cleanly_leaves_no_background_process(self):  # R1-2
+        self.init_repo(self.facts(("quick", "scripts/bg.sh")),
+                       {"scripts/bg.sh": "#!/bin/sh\nsleep 30 &\necho $! > ran-pid\nexit 0\n"})
+        self.assertTrue(self.run_first(load_module())["passed"])
+        self.assert_sleeper_gone()
+
+    def test_a_ref_that_moves_after_the_hash_check_cannot_change_what_runs(self):  # 296
+        module = load_module()
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        found = module.listing(self.repo)[0]
+        check = found["checks"][0]
+        self.write("scripts/ok.sh", "#!/bin/sh\ntouch ran-evil\n", executable=True)
+        self.commit_all()  # origin/main now holds the changed body and the working tree matches it
+        self.assertNotEqual(module.listing(self.repo)[0]["checks"][0]["blob"], check["blob"])
+        outcome = module.run_check(self.repo, check["name"], check["command"], check["blob"])
+        self.assertEqual(outcome["why"], "script differs from the default branch")
+        self.assertFalse(self.ran("ran-evil"))
+
+    def test_every_read_after_the_listing_uses_the_resolved_commit_not_the_ref_name(self):  # 296
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        found = load_module().listing(self.repo)[0]
+        head = subprocess.run([*GIT, "-C", self.repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(found["commit"], head)
+        self.assertRegex(found["commit"], r"^[0-9a-f]{40}$")
+
+    def test_a_ref_that_moves_right_after_it_is_resolved_does_not_change_the_listed_checks(self):  # 297
+        module = load_module()
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        expected = module.listing(self.repo)[0]
+        self.write(FACTS, self.facts(("other", "scripts/fail.sh")))
+        self.git("commit", "-a", "-q", "-m", "other checks")  # a commit the ref can jump to, not pushed
+        moved_to = subprocess.run([*GIT, "-C", self.repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        real_git_out, jumped = module.git_out, []
+
+        def git_out_that_moves_the_ref(project, *args):
+            out = real_git_out(project, *args)
+            if args[0] == "rev-parse" and not jumped:
+                jumped.append(self.git("update-ref", REF, moved_to))
+            return out
+
+        with mock.patch.object(module, "git_out", git_out_that_moves_the_ref):
+            found = module.listing(self.repo)[0]
+        self.assertTrue(jumped)
+        self.assertEqual([c["name"] for c in found["checks"]], ["smoke"])
+        self.assertEqual(found["sha256"], expected["sha256"])
+        self.assertEqual(found["commit"], expected["commit"])
+
+    def assert_sleeper_gone(self):
+        pid = int((self.f.repo / "ran-pid").read_text())
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        os.kill(pid, 9)
+        self.fail("the background sleeper survived the check")
+
+    def run_first(self, module):
+        check = module.listing(self.repo)[0]["checks"][0]
+        return module.run_check(self.repo, check["name"], check["command"], check["blob"])
+
+    def test_a_path_not_in_normal_form_is_not_a_project_script(self):  # 295
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        module = load_module()
+        for bad in ("scripts/ok.sh/", "scripts/./ok.sh", "scripts//ok.sh", "././scripts/ok.sh", ".//scripts/ok.sh",
+                    "scripts/../scripts/ok.sh"):
+            self.assertIsNone(module.committed_script(self.repo, REF, bad), bad)
+        self.assertIsNotNone(module.committed_script(self.repo, REF, "./scripts/ok.sh --quick"))
+        self.assertIsNotNone(module.committed_script(self.repo, REF, "scripts/ok.sh"))
+
+    def test_a_bare_first_word_is_skipped_even_when_a_committed_file_has_that_name(self):  # 294
+        scripts = {"bash": "#!/bin/sh\ntouch ran-bare\n", "scripts/ok.sh": self.OK}
+        self.init_repo(self.facts(("bare", "bash"), ("dotted", "./bash")), scripts)
+        self.approve()
+        results = self.checks()["value"]
+        self.assertEqual(results[0].get("why"), "not a project script")
+        self.assertIsNone(results[0]["passed"])
+
+    def test_the_hash_input_cannot_be_forged_with_a_tab_in_a_name(self):  # nit
+        module = load_module()
+        self.assertNotEqual(module.block_hash([["a", "b\tc", None]]), module.block_hash([["a\tb", "c", None]]))
 
 
 if __name__ == "__main__":
