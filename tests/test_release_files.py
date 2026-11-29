@@ -39,6 +39,11 @@ class ReleaseFilesTests(unittest.TestCase):
         newest = re.search(r"^## (\d+\.\d+\.\d+)", read("CHANGELOG.md"), re.M).group(1)
         self.assertEqual(version, newest)
 
+    def test_root_version_pointer_matches_plugin_version(self):
+        plugin = json.loads(read("plugin/.claude-plugin/plugin.json"))["version"]
+        root = json.loads(read(".claude-plugin/plugin.json"))["version"]
+        self.assertEqual(root, plugin)
+
     def test_readme_current_version_matches_plugin(self):
         version = json.loads(read("plugin/.claude-plugin/plugin.json"))["version"]
         self.assertIn(f"Current version: {version}.", read("README.md"))

@@ -113,7 +113,7 @@ class DeployPhaseTests(unittest.TestCase):
         for check in (
             "The page loads.",
             "Every script and style the page references fetches.",
-            "The HTML has no long cache lifetime.",
+            "The entry HTML is served with `no-cache` or a `max-age` of 300 seconds or less",
             "An upload without a content length works.",
             "returns 202",
             "The platform push check passes, when the project has one.",
@@ -141,6 +141,34 @@ class DeployPhaseTests(unittest.TestCase):
         line = line_with(self.deploy, "**A failed smoke rolls back and blocks the promote.**")
         self.assertIn("only to the version that was live before this deploy", line)
         self.assertIn("Any other rollback target asks", line)
+
+    def test_smoke_skips_only_a_check_for_a_feature_the_app_lacks(self):
+        line = line_with(self.deploy, "**Post-deploy smoke.**")
+        self.assertIn("Every check that applies must pass", line)
+        self.assertIn("marked `n/a` with a one-line reason in the smoke report", line)
+        self.assertNotIn("All six checks must pass", self.deploy)
+        self.assertIn("Checks 1 to 3 are never `n/a`", line)
+
+    def test_a_migration_deploy_has_a_rollback_plan_in_the_same_bundle(self):
+        line = line_with(self.deploy, "**A deploy that runs a migration.**")
+        for fragment in (
+            "says whether the migration is backward compatible with the previous version",
+            "Backward compatible means the previous version's code runs correctly on the migrated schema",
+            "additive changes only: new tables, new nullable columns; no drop, rename or type change",
+            "rollback stays \"redeploy the previous version\"",
+            "never redeploy old code on the migrated schema",
+            "Take the restore point before the migration runs",
+            "the owner's yes names the down migration or restore step",
+            "part of the same prod bundle",
+            "loses data written after the restore point is data deletion under contract rule 9.7",
+            "named as such in the question",
+        ):
+            self.assertIn(fragment, line)
+
+    def test_failed_smoke_rollback_defers_to_the_migration_bullet(self):
+        line = line_with(self.deploy, "**A failed smoke rolls back and blocks the promote.**")
+        self.assertIn(
+            "unless the deploy ran a migration that is not backward compatible; then follow the migration bullet", line)
 
     def test_one_prod_bundle_per_release(self):
         line = line_with(self.deploy, "**One prod bundle per release.**")

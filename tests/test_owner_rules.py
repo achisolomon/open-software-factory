@@ -90,6 +90,51 @@ class CheckTests(RepoTestCase):
         self.ledger(row(test="`tests/test_entry.py::test_bot`"))
         self.assertEqual(self.run_cli("check")[0], 1)
 
+    def check_name_in(self, body, name="test_a"):
+        self.write("tests/t.py", body)
+        self.ledger(row(test=f"`tests/t.py::{name}`"))
+        return self.run_cli("check")
+
+    def assert_name_missing(self, body, name="test_a"):
+        code, out = self.check_name_in(body, name)
+        self.assertEqual(code, 1)
+        self.assertTrue(any(name in p for p in out["problems"]), out)
+
+    def test_name_only_in_a_comment_exits_1(self):
+        self.assert_name_missing("# test_a\n")
+
+    def test_name_only_in_a_string_exits_1(self):
+        self.assert_name_missing('s = "test_a"\n')
+
+    def test_name_only_as_a_call_exits_1(self):
+        self.assert_name_missing("print(test_a)\ntest_a()\n")
+
+    def test_python_file_with_syntax_error_exits_1(self):
+        code, out = self.check_name_in("def test_a(:\n")
+        self.assertEqual(code, 1)
+        self.assertTrue(any("does not parse" in p for p in out["problems"]), out)
+
+    def test_name_defined_passes(self):
+        self.assertEqual(self.check_name_in("def test_a():\n    pass\n")[0], 0)
+
+    def test_class_path_needs_the_test_inside_the_class(self):
+        self.assert_name_missing("def test_a(): pass\nclass Foo:\n    def test_b(self): pass\n", "Foo::test_a")
+
+    def test_reversed_path_exits_1(self):
+        self.assert_name_missing("def test_a(): pass\nclass Foo: pass\n", "test_a::Foo")
+
+    def test_class_nested_in_a_class_is_not_top_level(self):
+        self.assert_name_missing("class Bar:\n    class Foo:\n        def test_x(self): pass\n", "Foo::test_x")
+
+    def test_bare_name_nested_in_a_function_exits_1(self):
+        self.assert_name_missing("def outer():\n    def test_a(): pass\n")
+
+    def test_class_path_with_the_test_inside_passes(self):
+        self.assertEqual(self.check_name_in("class Foo:\n    def test_a(self): pass\n", "Foo::test_a")[0], 0)
+
+    def test_bare_name_of_a_method_in_a_top_level_class_passes(self):
+        self.assertEqual(self.check_name_in("class Foo:\n    def test_a(self): pass\n")[0], 0)
+
     def test_empty_fields_exit_1(self):
         for kwargs in ({"rid": ""}, {"rule": ""}, {"files": ""}, {"test": ""}):
             with self.subTest(kwargs):
