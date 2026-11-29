@@ -327,6 +327,20 @@ class MergeAllowTests(ProjectFixture):
                 marker.write_text("# Status\n")
             self.assert_prod(MERGE, cwd=folder)
 
+    def test_two_factory_roots_inside_the_project_are_prod_321(self):
+        """A project folder (one repo, no marker of its own) that holds two factory roots: neither is picked."""
+        folder = tempfile.TemporaryDirectory()  # outside this repo, whose own marker would be found first
+        self.addCleanup(folder.cleanup)
+        parent = Path(os.path.realpath(folder.name))
+        for name in ("a", "b"):
+            marker = parent / name / "docs" / "factory" / "status.md"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("# Status\n")
+        self.git("init", "-q", cwd=parent)
+        env = {"CLAUDE_PROJECT_DIR": str(parent)}
+        self.assertIn("2 factory roots found", self.assert_prod(MERGE, cwd=parent, env=env))
+        self.assertIsNone(self.approvals_says(MERGE, cwd=parent, env=env))
+
     def test_a_subagent_gets_prod_even_as_team_lead_245(self):
         for extra in ({"agent_id": "a1"}, {"agent_id": "a1", "agent_type": "software-factory:team-lead"}):
             with self.subTest(extra=extra):
@@ -945,6 +959,9 @@ class GhApiWriteTests(GateAsksFixture):
                                ("-X GET -X PUT", "--method GET --method PUT", "-X GET --method=PUT")], gate.EXTERNAL)
         self.assert_gate_silent(["gh api -X PUT -X GET repos/{owner}/{repo}/pulls"])
 
+    def test_the_path_is_also_cut_at_a_hash_320(self):
+        self.assert_gate_silent(["gh api -X POST repos/{owner}/{repo}/issues#x -f title=x"])
+
     def test_issue_paths_are_cut_and_matched_whole_312(self):
         self.assert_gate_silent(["gh api -X POST repos/{owner}/{repo}/issues?state=open -f title=x",
                                  "gh api -X POST repos/{owner}/{repo}/issues/12/comments#x -f body=x"])
@@ -968,6 +985,32 @@ class DynamicGraphqlTests(GateAsksFixture):
     def test_single_quoted_graphql_variables_stay_silent_298(self):
         self.assert_gate_silent(["gh api graphql -f query='query($o: String!) { repository(owner: $o, name: \"r\") "
                                  "{ id } }' -F o=x"])
+
+
+class RunTimeInputTests(GateAsksFixture):
+    """#318 and #319: words or scripts that reach a command from stdin, where the gate never reads them."""
+
+    def test_xargs_and_parallel_running_gh_or_terraform_ask_318(self):
+        self.assert_gate_asks(["echo merge 12 --admin | xargs gh pr",
+                               'printf "%s\\n" merge 12 --admin | xargs -n 9 gh pr',
+                               "echo -XPUT | xargs gh api repos/{owner}/{repo}/pulls/12/merge",
+                               "echo merge | xargs -I % gh pr % 12 --admin --squash", "xargs -a words.txt gh pr",
+                               "echo apply | xargs terraform", "parallel gh pr ::: merge",
+                               "echo gh | xargs -I % % pr merge 12 --admin"], gate.UNPARSED)
+
+    def test_xargs_running_a_named_plain_program_stays_silent_318(self):
+        self.assert_gate_silent(["echo a b | xargs echo", "ls | xargs -n 1 wc -l"])
+
+    def test_here_string_scripts_for_a_shell_ask_319(self):
+        self.assert_gate_asks(['bash <<<"gh pr merge 12 --admin --squash"',
+                               "sh <<< 'gh api -X PUT repos/{owner}/{repo}/pulls/12/merge'",
+                               'bash <<<"terraform apply -auto-approve"', 'zsh <<<"gh pr merge 12 --admin"',
+                               'dash <<<"gh pr merge 12 --admin"', 'ksh <<<"gh pr merge 12 --admin"',
+                               'bash -s <<<"gh pr merge 12 --admin"'], gate.EXTERNAL)
+        self.assert_gate_asks(['bash <<<"$SCRIPT"', 'sh <<<"$(cat script.sh)"'], gate.PIPED_SHELL)
+
+    def test_here_string_data_for_gh_stays_silent_319(self):
+        self.assert_gate_silent(['gh issue comment 5 --body-file - <<<"text"'])
 
 
 class MarkedWordsAnywhereTests(GateAsksFixture):

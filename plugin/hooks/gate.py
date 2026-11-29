@@ -82,6 +82,8 @@ WRAPPERS = {
     "stdbuf": {"-i", "-o", "-e"}, "caffeinate": {"-t", "-w"},
     "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "--max-args", "--max-procs", "--max-lines",
               "--delimiter", "--eof", "--max-chars", "--arg-file"},
+    "parallel": {"-j", "--jobs", "-a", "--arg-file", "-I", "--replace", "-d", "--delimiter", "-n", "--max-args",
+                 "-S", "--sshlogin", "--colsep", "-C"},
     "npx": {"-p", "--package", "-c", "--call"}, "bunx": {"-p", "--package"},
     "coproc": set(), "!": set(), "{": set(), "if": set(), "then": set(), "elif": set(), "else": set(), "do": set(),
     "while": set(), "until": set(), "watch": {"-n", "--interval"},
@@ -1109,6 +1111,10 @@ def unwrap(words, ctx, depth, findings):
             if opt in with_arg and opt in STRING_OPTS and value:
                 findings.extend(scan(value, ctx, depth + 1))
         words = words[i:]
+        if head in ("xargs", "parallel") and words and (not re.fullmatch(r"[\w./@+-]+", words[0])
+                                                         or command_name(words[0]) in ("gh", "terraform", "tofu")):
+            # xargs and parallel add words read at run time, so the words that pick the rule are unseen (#318)
+            findings.append(("ask", " ".join([head, *words])[:120], UNPARSED))
         if head == "timeout" and words:
             words = words[1:]  # the duration
     return words, assigns
@@ -1122,7 +1128,12 @@ def command_name(word):
     return CLI_ALIASES.get(name, name)
 
 
-def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False):
+def here_strings(seg):
+    """The words of a pipeline segment that follow a `<<<` operator."""
+    return [seg[j + 1][0] for j in range(len(seg) - 1) if seg[j] == ("<<<", True) and not seg[j + 1][1]]
+
+
+def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False, strings=()):
     findings = []
     words, assigns = unwrap(words, ctx, depth, findings)
     cwd, subagent, state = ctx
@@ -1163,6 +1174,10 @@ def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False):
         elif heredoc:
             for body, _ in bodies:
                 findings.extend(scan(body, ctx, depth + 1))
+            for text in strings:  # a here-string fed to a shell is a script (#319)
+                findings.extend(scan(text, ctx, depth + 1))
+                if text in dynamic:
+                    findings.append(("ask", what, PIPED_SHELL))  # its text is only known at run time
         elif piped and not positionals(args):
             findings.append(("ask", what, PIPED_SHELL))
     elif name == "eval":
@@ -1208,8 +1223,9 @@ def scan(text, ctx, depth=0):
     for pipeline in pipelines(tokens):
         parts = [split_redirects(seg) for seg in pipeline]
         heredoc = any(h for _, _, h in parts)
-        for k, (words, writes, _) in enumerate(parts):
-            findings.extend(check_words(words, writes, heredoc, bodies, ctx, depth, piped=k > 0))
+        for k, ((words, writes, _), seg) in enumerate(zip(parts, pipeline)):
+            findings.extend(check_words(words, writes, heredoc, bodies, ctx, depth, piped=k > 0,
+                                        strings=here_strings(seg)))
     return findings
 
 
