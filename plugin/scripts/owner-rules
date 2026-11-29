@@ -8,7 +8,8 @@ Usage:
 
 Ledger rows: | ID | Rule | Files | Test | Added | Status |
   Files   comma-separated globs from the repo top (`*` also matches `/`)
-  Test    comma-separated `path` or `path::name` refs; name must occur in the file as a word (a word search, so
+  Test    comma-separated `path` or `path::name` refs. In a .py file the name must be a def or class (ast; a file
+          that does not parse is a problem). In any other file the name must occur as a word (a word search, so
           a name that appears only in a comment or string still passes: a known limit, design D-4)
   Status  active | retired (owner yes YYYY-MM-DD) | changed (owner yes YYYY-MM-DD)
 
@@ -17,6 +18,7 @@ Exit codes: 0 ok (no ledger gives rows 0), 1 a row is malformed or names a missi
 """
 
 import argparse
+import ast
 import fnmatch
 import json
 import os
@@ -142,8 +144,23 @@ def test_problem(top, ref):
             body = fh.read()
     except OSError as exc:
         return f"test file {path} is unreadable: {exc}"
+    if path.endswith(".py"):
+        return python_test_problem(path, name, body)
     if not re.search(rf"(?<!\w){re.escape(name)}(?!\w)", body):
         return f"test name {name} is not in {path}"
+    return None
+
+
+def python_test_problem(path, name, body):
+    """A Python test name must be a def or class in the file; a comment, string or call never counts.
+    `Class::test` is accepted: each part must be defined somewhere in the file."""
+    try:
+        tree = ast.parse(body)
+    except (SyntaxError, ValueError) as exc:
+        return f"test file {path} does not parse as Python: {exc}"
+    defined = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+    if not set(name.split("::")) <= defined:
+        return f"test name {name} is not defined in {path}"
     return None
 
 

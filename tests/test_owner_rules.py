@@ -109,6 +109,11 @@ class CheckTests(RepoTestCase):
     def test_name_only_as_a_call_exits_1(self):
         self.assert_name_missing("print(test_a)\ntest_a()\n")
 
+    def test_python_file_with_syntax_error_exits_1(self):
+        code, out = self.check_name_in("def test_a(:\n")
+        self.assertEqual(code, 1)
+        self.assertTrue(any("does not parse" in p for p in out["problems"]), out)
+
     def test_name_defined_passes(self):
         self.assertEqual(self.check_name_in("def test_a():\n    pass\n")[0], 0)
 
