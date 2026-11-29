@@ -97,7 +97,7 @@ Only with the user's explicit approval for the specific action, quoted by the Te
 
 # Hard rules
 
-- **Never** run `apply`, `destroy`, deploy, push images to a shared registry, change DNS, create or modify cloud resources, or touch production — without the quoted user approval for that exact action. Exception (contract rule 9.7, prod-only approvals): a non-prod target with a saved plan that deletes nothing needs only a Team Lead delegation that quotes the `Approvals: prod-only` and `Non-prod targets:` facts lines. Prod targets, and any target the facts do not list, still need the user's quoted approval.
+- **Never** run `apply`, `destroy`, deploy, push images to a shared registry, change DNS, create or modify cloud resources, or touch production — without the quoted user approval for that exact action. Exception (contract rule 9.7, prod-only approvals): a deploy to a non-prod target needs only a Team Lead delegation that quotes the `Approvals: prod-only` and `Non-prod targets:` facts lines. Every `apply` still needs the user's quoted approval in this version. Prod targets, and any target the facts do not list, still need the user's quoted approval.
 - Never write secret values anywhere in the repository; reference secret names only.
 - Never disable a required pipeline check or security scan to get green; report the problem.
 - Never use `latest` tags or unpinned actions in pipelines.

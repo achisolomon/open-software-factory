@@ -9,6 +9,8 @@ ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugin"
 
 
+STATE_FIX = "add the state folder (`~/.software-factory`) to `sandbox.filesystem.allowWrite` in `~/.claude/settings.json`"
+
 AGENT_DISPLAY_NAMES = {
     "team-lead": "Team Lead",
     "triage-classifier": "Triage Classifier",
@@ -103,8 +105,27 @@ class ReleaseFilesTests(unittest.TestCase):
         for needle in ("tester-army/e2e", "2026-11-02", "Apache-2.0"):
             self.assertIn(needle, provenance)
 
+    def test_both_readmes_show_the_state_folder_fix(self):
+        for name in ("README.md", "plugin/README.md"):
+            self.assertIn(STATE_FIX, read(name), name)
+
+    def test_prod_only_note_allows_only_a_merge_and_names_no_apply_in_its_allow_list(self):
+        for name in ("README.md", "plugin/README.md"):
+            note = next(line for line in read(name).splitlines() if line.startswith("- **Fewer prompts with"))
+            allowed = note.split("It allows ", 1)[1].split(".", 1)[0]
+            self.assertIn("`gh pr merge`", allowed, name)
+            self.assertNotIn("apply", allowed, name)
+            self.assertIn("A terraform or tofu apply always asks", note, name)
+            self.assertIn("`Bash(gh pr merge *)`", note, name)
+
+    def test_status_row_is_event_driven_and_names_the_cadence_setting(self):
+        row = next(line for line in read("README.md").splitlines() if line.startswith("| `/software-factory:status`"))
+        self.assertNotIn("every 15 minutes", row)
+        self.assertIn("row change or a gate", row)
+        self.assertIn("`Status cadence`", row)
+
     def test_release_files_contain_no_em_dash(self):
-        for name in ("CHANGELOG.md", "README.md", "docs/provenance.md"):
+        for name in ("CHANGELOG.md", "README.md", "plugin/README.md", "docs/TRUST.md", "docs/provenance.md"):
             self.assertNotIn("\N{EM DASH}", read(name), name)
 
 

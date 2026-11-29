@@ -16,7 +16,7 @@ A real run on [aitoolreview.ai](https://aitoolreview.ai): the Team Lead dispatch
 
 https://github.com/user-attachments/assets/8dabfe4a-e521-4b5e-9639-d8af3ca6259e
 
-The agents are checked too: 31 behavior evals and 445 offline tests guard their rules and approval gates.
+The agents are checked too: 31 behavior evals and 813 offline tests guard their rules and approval gates.
 
 ## What you get
 
@@ -50,6 +50,11 @@ The agents are checked too: 31 behavior evals and 445 offline tests guard their 
    ```
 
    The team goes to work, and stops for your approval at every important decision.
+
+**Optional setup**
+
+- **If the sandbox blocks the retro state folder**, add the state folder (`~/.software-factory`) to `sandbox.filesystem.allowWrite` in `~/.claude/settings.json`, then run it again. The plugin never edits your settings.
+- **Fewer prompts with `Approvals: prod-only`.** It allows only a `gh pr merge` that the hook proves targets a non-prod branch. A terraform or tofu apply always asks, and so does anything the hook cannot prove. If your own ask rule still prompts on that merge, remove `Bash(gh pr merge *)` and any other ask rule that matches `gh pr merge` from `permissions.ask` in your `settings.json`. Keep your ask rules for terraform and tofu apply. The plugin never edits your settings.
 
 **Troubleshooting**
 
@@ -89,7 +94,7 @@ Every improvement you make for your own projects can make the factory better for
 
 Read-only lookups run on Haiku. To change the policy, see [Tips](#tips).
 
-Current version: 0.10.3. What changed in each release, newest first: [release notes](CHANGELOG.md).
+Current version: 0.11.0. What changed in each release, newest first: [release notes](CHANGELOG.md).
 
 ## Tips
 
@@ -142,7 +147,7 @@ In the project you want the team to work on:
 | Command | What happens |
 |---|---|
 | `team lead, <request>` | Say it in any message. Your session becomes the Team Lead (same as `build`). A bare "team lead" gives the status summary |
-| `/software-factory:status` | The one you'll use most. Shows the Team table now: who is running, blocked, done, and what is next. Read-only. The Team Lead also posts it every 15 minutes during a run (`Status cadence: off` in project facts turns that off) |
+| `/software-factory:status` | The one you'll use most. Shows the Team table now: who is running, blocked, done, and what is next. Read-only. The Team Lead posts it on a row change or a gate (event-driven by default; `Status cadence` in project facts sets an interval or `off`) |
 | `/software-factory:review [task \| branch \| path \| all]` | Parallel architecture, security, test and (if relevant) cost review with one consolidated verdict |
 | `/software-factory:resume` | After a restart or compaction, reconciles the `## In flight` table before any new dispatch |
 | `/software-factory:build <request>` | Your session becomes the Team Lead and runs the full process for a product, feature or fix |
