@@ -9,6 +9,9 @@ table puts lookups on haiku, yet Team Leads sent 172 of them to sonnet in one we
 
 It also blocks any dispatch on fable in a factory project unless the prompt says
 the user asked for it ("Fable requested by user: ..."): Fable used up the weekly allowance.
+
+It also blocks `effort` low or minimal (any case), or one that is not a string, on
+software-developer and test-automation-engineer: code and test work keeps the default effort.
 """
 
 import json
@@ -23,13 +26,18 @@ FACTORY_AGENTS = {path.stem for path in (Path(__file__).resolve().parents[1] / "
 LOOKUP_AGENTS = {"Explore"}
 WHY_NOT_HAIKU = re.compile(r"why not haiku\s*:\s*\S", re.I)
 FABLE_REQUESTED = re.compile(r"fable requested by user\s*:\s*\S", re.I)
+NO_LOW_EFFORT_AGENTS = {"software-developer", "test-automation-engineer"}
+LOW_EFFORTS = {"low", "minimal"}
 
 
 def main():
     try:
-        payload = json.load(sys.stdin)
-    except ValueError:
+        return decide(json.load(sys.stdin))
+    except (ValueError, RecursionError, OSError):
         return 0  # not our call to judge malformed input; let the harness handle it
+
+
+def decide(payload):
     tool_input = payload.get("tool_input") if isinstance(payload, dict) else None
     if not isinstance(tool_input, dict):
         return 0
@@ -60,6 +68,15 @@ def main():
     prefix, _, name = agent.rpartition(":")
     if prefix not in ("", "software-factory") or name not in FACTORY_AGENTS:
         return 0
+    effort = tool_input.get("effort")
+    if name in NO_LOW_EFFORT_AGENTS and effort is not None and (
+            not isinstance(effort, str) or effort.strip().lower() in LOW_EFFORTS):
+        print(
+            f"Blocked: {agent} on effort `{effort}`. Code and test work never runs below the default effort. "
+            "Retry with the `effort` parameter omitted (the Effort column in agents/team-lead.md).",
+            file=sys.stderr,
+        )
+        return 2
     if model:
         return 0
     print(
