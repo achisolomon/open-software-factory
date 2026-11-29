@@ -113,7 +113,7 @@ class DeployPhaseTests(unittest.TestCase):
         for check in (
             "The page loads.",
             "Every script and style the page references fetches.",
-            "The HTML has no long cache lifetime.",
+            "`no-cache` or a `max-age` of 300 seconds or less",
             "An upload without a content length works.",
             "returns 202",
             "The platform push check passes, when the project has one.",
@@ -141,6 +141,23 @@ class DeployPhaseTests(unittest.TestCase):
         line = line_with(self.deploy, "**A failed smoke rolls back and blocks the promote.**")
         self.assertIn("only to the version that was live before this deploy", line)
         self.assertIn("Any other rollback target asks", line)
+
+    def test_smoke_skips_only_a_check_for_a_feature_the_app_lacks(self):
+        line = line_with(self.deploy, "**Post-deploy smoke.**")
+        self.assertIn("Every check that applies must pass", line)
+        self.assertIn("marked `n/a` with a one-line reason in the smoke report", line)
+        self.assertNotIn("All six checks must pass", self.deploy)
+
+    def test_a_migration_deploy_has_a_rollback_plan_in_the_same_bundle(self):
+        line = line_with(self.deploy, "**A deploy that runs a migration.**")
+        for fragment in (
+            "says whether the migration is backward compatible with the previous version",
+            "rollback stays \"redeploy the previous version\"",
+            "never redeploy old code on the migrated schema",
+            "names the down migration or restore step",
+            "part of the same prod bundle the owner says yes to",
+        ):
+            self.assertIn(fragment, line)
 
     def test_one_prod_bundle_per_release(self):
         line = line_with(self.deploy, "**One prod bundle per release.**")

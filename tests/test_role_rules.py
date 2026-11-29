@@ -75,7 +75,8 @@ class DeveloperRulesTests(RuleLineTestCase):
 class DevOpsRulesTests(RuleLineTestCase):
     def test_cd_pipeline_smokes_the_public_hostname(self):
         self.assertRuleLine(DEVOPS, "**CD pipeline**", [
-            "smoke the public hostname, never the tag URL", "the page loads", "HTML has no long cache",
+            "smoke the public hostname, never the tag URL", "the page loads",
+            "HTML is served with `no-cache` or a `max-age` of 300 seconds or less",
             "the platform push check passes when the project has one",
             "every script and style it references fetches",
             "an upload works without a content length", "an action returns 202"])
@@ -88,6 +89,11 @@ class DevOpsRulesTests(RuleLineTestCase):
 
     def test_failed_smoke_rolls_back_and_blocks_promote(self):
         self.assertRuleLine(DEVOPS, "**CD pipeline**", ["A failed smoke rolls back and blocks promote"])
+
+    def test_smoke_skip_rule_and_limits_point_at_the_team_lead_section(self):
+        self.assertRuleLine(DEVOPS, "**CD pipeline**", [
+            "marked `n/a` with a one-line reason",
+            "rollback target, test-data limits and migration rule are in `reference/team-lead-phases.md`"])
 
     def test_ci_runs_the_vendored_owner_rules_check(self):
         self.assertRuleLine(DEVOPS, "**CD pipeline**", [
@@ -152,6 +158,17 @@ class DevOpsVendoringTests(RuleLineTestCase):
         self.assertRuleLine(DEVOPS, "**CD pipeline**", [
             "copying the plugin `scripts/owner-rules` to `scripts/factory/owner-rules`",
             "replacing `BAKED_VERSION` with the plugin version", "check out full history"])
+
+    def test_vendoring_steps_are_runnable(self):
+        self.assertRuleLine(DEVOPS, "**CD pipeline**", [
+            "`git show origin/main:scripts/factory/owner-rules > \"$RUNNER_TEMP/owner-rules\"`",
+            "`python3 \"$RUNNER_TEMP/owner-rules\" check --base \"origin/main\"`",
+            "has no exec bit",
+            "`fetch-depth: 0`",
+            "`sed -i 's/^BAKED_VERSION = .*/BAKED_VERSION = \"<plugin version>\"/' scripts/factory/owner-rules`",
+            "`plugin/.claude-plugin/plugin.json`",
+            "skip the check in the first PR that vendors the file",
+            "`owner-rules --version`"])
 
     def test_ci_runs_the_base_branch_copy_with_one_quoted_base_ref(self):
         self.assertRuleLine(DEVOPS, "**CD pipeline**", [
