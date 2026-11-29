@@ -118,6 +118,21 @@ class ReleaseFilesTests(unittest.TestCase):
             self.assertIn("A terraform or tofu apply always asks", note, name)
             self.assertIn("`Bash(gh pr merge *)`", note, name)
 
+    def test_prod_only_note_says_opt_in_and_lists_the_known_limits(self):
+        for name in ("README.md", "plugin/README.md"):
+            note = next(line for line in read(name).splitlines() if line.startswith("- **Fewer prompts with"))
+            self.assertNotIn("ruleset or branch protection", note, name)
+            for fragment in (
+                "opt-in",
+                "base branch can be changed in the second between the hook's check and the merge, unless the Prod branches require an approving review",
+                "cannot see shell aliases, or edits to `.git/config` made through file edits",
+                "state folder (including its overlay) stays writable by the session",
+                "edits both local copies of the project facts can remove the facts' `cmd:` asks",
+                "xargs chained with another wrapper",
+                "known gaps",
+            ):
+                self.assertIn(fragment, note, f"{name}: {fragment}")
+
     def test_status_row_is_event_driven_and_names_the_cadence_setting(self):
         row = next(line for line in read("README.md").splitlines() if line.startswith("| `/software-factory:status`"))
         self.assertNotIn("every 15 minutes", row)

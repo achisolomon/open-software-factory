@@ -46,12 +46,14 @@ class TeamLeadRulesTests(unittest.TestCase):
         self.assertIn("Never let an agent push to a shared branch", guardian)
         self.assertIn("without the user's explicit approval for that specific action, except the non-prod steps", guardian)
 
-    def test_resume_sets_prod_only_only_when_approvals_line_missing(self):
+    def test_resume_writes_all_only_when_approvals_line_missing_and_never_prod_only(self):
         self.assert_on_line("Migrate the approvals facts", [
-            "Set `Approvals: prod-only` only when the `Approvals` line is missing",
-            "never change an explicit value, `Approvals: all` included",
+            "Write `Approvals: all` only when the `Approvals` line is missing",
+            "never write `prod-only` in a migration",
+            "keep an existing `Approvals` line as it is, `prod-only` included",
             "first task-branch commit", "no separate push",
         ])
+        self.assertNotIn("Set `Approvals: prod-only` only when", self.line_with("Migrate the approvals facts"))
 
     def test_resume_repairs_bad_targets_without_touching_approvals(self):
         self.assert_on_line("Migrate the approvals facts", [
@@ -81,7 +83,7 @@ class TeamLeadRulesTests(unittest.TestCase):
     def test_migration_is_marked_and_announced_once(self):
         self.assert_on_line("Migrate the approvals facts", [
             "mark the migrated lines with a comment `by: migration` so they are not mistaken for owner words",
-            "tell the owner once in the next status, with the facts line to change for `Approvals: all`",
+            "tell the owner once in the next status that `Approvals: prod-only` is an opt-in they can turn on",
         ])
 
     def test_facts_read_from_default_branch_never_unmerged_edit(self):

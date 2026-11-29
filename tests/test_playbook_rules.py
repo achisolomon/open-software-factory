@@ -34,10 +34,11 @@ class ProjectFactsTemplateTests(unittest.TestCase):
         phases = text("reference/team-lead-phases.md")
         self.template = section(phases, "# Project facts template", "# Mistakes template")
 
-    def test_approvals_line_defaults_to_prod_only(self):
+    def test_approvals_line_defaults_to_all(self):
         line = line_with(self.template, "- Approvals:")
         self.assertIn("prod-only | all", line)
-        self.assertIn("default prod-only", line)
+        self.assertIn("default all", line)
+        self.assertNotIn("default prod-only", line)
 
     def test_prod_and_non_prod_targets_lines_carry_the_grammar(self):
         prod = line_with(self.template, "- Prod targets:")
@@ -77,7 +78,9 @@ class InitPhaseTests(unittest.TestCase):
         self.assertIn("a literal `branch:<name>` entry, so a default branch named `stable` is prod", self.targets_line)
 
     def test_options_list_has_an_approvals_row(self):
-        self.assertIn('1. "Prod-only (Recommended)"', self.init)
+        self.assertIn('1. "All (Recommended)"', self.init)
+        self.assertIn('2. "Prod-only (opt-in)"', self.init)
+        self.assertNotIn("Prod-only (Recommended)", self.init)
         self.assertIn("`Approvals: prod-only`", self.init)
         self.assertIn("`Approvals: all`", self.init)
 
@@ -274,6 +277,11 @@ class FactoryInitTests(unittest.TestCase):
         self.assertIn(f"`Prod targets: {DEFAULT_PROD}`", line)
         self.assertIn("`Non-prod targets: branch:*`", line)
         self.assertIn("A glob never makes the default branch or a shared branch non-prod", line)
+
+    def test_recommends_all_and_offers_prod_only_as_an_opt_in(self):
+        line = line_with(self.skill, "Include Approvals")
+        self.assertIn("Include Approvals (`all` (Recommended); `prod-only` is an opt-in the user picks on purpose)", line)
+        self.assertNotIn("`prod-only` recommended", line)
 
     def test_default_branch_is_a_literal_prod_entry(self):
         line = line_with(self.skill, "Include Approvals")

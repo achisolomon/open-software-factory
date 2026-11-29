@@ -16,8 +16,8 @@ When you ask the user for Pace and Model policy together, offer these options, i
 
 **Approvals** (ask once, with the Pace question). Which changes need the user's yes:
 
-1. "Prod-only (Recommended)": the Team Lead merges to non-prod branches and deploys non-prod without asking. Every infrastructure apply still asks. Anything that reaches prod still asks. Sets `Approvals: prod-only`.
-2. "All": every merge, apply and deploy asks, as before. Sets `Approvals: all`.
+1. "All (Recommended)": every merge, apply and deploy asks, as before. Sets `Approvals: all`.
+2. "Prod-only (opt-in)": the Team Lead merges to non-prod branches and deploys non-prod without asking. Every infrastructure apply still asks. Anything that reaches prod still asks. Sets `Approvals: prod-only`. Say once that the hook has known limits (see the README) that the user accepts by choosing it.
 
 Then ask once which targets are prod, offering "`main` is prod (Recommended)". It writes `Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*` and `Non-prod targets: branch:*`. Also add the repo's default branch (from `gh repo view --json defaultBranchRef`) to the Prod line as a literal `branch:<name>` entry, so a default branch named `stable` is prod even with `Non-prod targets: branch:*`. In the same one question, list the shared non-prod branches on origin (for example `dev`) and write each one the user confirms as a literal `branch:<name>` entry. A glob never makes the default branch or a shared branch name non-prod: only a literal entry can. The other option is "Other": for a project where `main` serves dev and prod is an image promote, write the promote command, the prod infra dir and `workspace:prod` as prod, and `branch:*`, the dev dir and `workspace:dev` as non-prod. Use the grammar in the project facts template. Write both lines. A target is non-prod only when it matches a Non-prod entry and no Prod entry. A missing or invalid Non-prod line means prod, and so does a missing `Prod targets` line, so a missing fact never loosens anything.
 
@@ -195,7 +195,7 @@ Binding constraints for every agent. Changed only with the user's agreement.
 - GitHub access: gh (default) | mcp
 - Status cadence: event-driven (default) | every N minutes | off
 - Auto-compact: <percent of context, e.g. 30>
-- Approvals: prod-only | all   (default prod-only)
+- Approvals: prod-only | all   (default all)
 - Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*   (init default; add dir:infra/prod, workspace:prod, cmd:`./scripts/promote prod`; kinds: branch, tag, dir, workspace, cmd; entries separated by commas; no prose)
 - Non-prod targets: branch:*   (init default; also dir:infra/dev, workspace:dev; a literal branch:<name> for a confirmed shared non-prod branch)
 - Business checks: (optional) one sub-bullet per check: `  - <name>: \`<command>\``
