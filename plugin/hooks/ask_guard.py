@@ -14,11 +14,13 @@ import sys
 from factory_scope import factory_roots
 
 OWNER_TAGS = ("[requirement]", "[prod]", "[gate]", "[cost]", "[contact]", "[delete]")
-OWNER_WORDS = re.compile(
-    r"\b(gate|approve|prod|production|deploy|release|publish|merge|delete|drop|remove|cost|spend|pay|"
-    r"contact|email|send|secret|credential)\b|\$",
-    re.I,
-)
+_STEMS = ("gate", "approve", "prod", "production", "deploy", "release", "publish", "merge", "delete", "drop",
+          "remove", "cost", "spend", "pay", "contact", "email", "send", "secret", "credential")
+# Each word also matches simple endings; an e-ending word also matches its "-ing" form (delete, deleting).
+_FORMS = _STEMS + tuple(stem[:-1] + "ing" for stem in _STEMS if stem.endswith("e"))
+OWNER_WORDS = re.compile(r"\b(?:" + "|".join(_FORMS) + r")(?:s|es|d|ed|ing)?\b|\$", re.I)
+TAG_PADDING = " \t\r\n*_\"'"
+HEADER_LIMIT = 80
 REASON = (
     "Blocked: the question '{header}' has a recommended option and no owner tag. "
     "If this touches a requirement, prod, a gate, cost, contact or deletion, re-ask with the tag instead. "
@@ -43,7 +45,7 @@ def is_decidable(question):
     if not isinstance(options, list) or not any(
             isinstance(o, dict) and "(Recommended)" in str(o.get("label") or "") for o in options):
         return False
-    if str(question.get("question") or "").lstrip().lower().startswith(OWNER_TAGS):
+    if str(question.get("question") or "").lstrip(TAG_PADDING).lower().startswith(OWNER_TAGS):
         return False
     return not any(OWNER_WORDS.search(text) for text in question_texts(question))
 
@@ -59,13 +61,14 @@ def main():
         if not factory_roots(str(payload.get("cwd") or os.getcwd())):
             return 0
         triggering = next((q for q in questions if is_decidable(q)), None)
-    except (ValueError, AttributeError, TypeError):
+    except (ValueError, AttributeError, TypeError, RecursionError, OSError):
         return 0  # fail open: a malformed question is not ours to judge
     if triggering is None:
         return 0
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "deny",
-        "permissionDecisionReason": REASON.format(header=triggering.get("header") or triggering.get("question")),
+        "permissionDecisionReason": REASON.format(
+            header=str(triggering.get("header") or triggering.get("question"))[:HEADER_LIMIT]),
     }}))
     return 0
 

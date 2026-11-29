@@ -109,6 +109,23 @@ class NoLowEffortForCodeAgentsTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, (agent, effort))
                 self.assertIn("effort", result.stderr)
 
+    def test_blocks_non_string_effort_on_code_agents(self):
+        for effort in (["low"], 1):
+            result = self.dispatch("software-factory:software-developer", effort)
+            self.assertEqual(result.returncode, 2, effort)
+            self.assertIn("effort", result.stderr)
+
+    def test_effort_reason_wins_over_missing_model(self):
+        result = run_hook({"subagent_type": "software-factory:software-developer", "effort": "low"})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("effort", result.stderr)
+        self.assertNotIn("explicit `model`", result.stderr)
+
+    def test_deeply_nested_json_passes(self):
+        raw = "[" * 100000 + "]" * 100000
+        result = subprocess.run([sys.executable, str(HOOK)], input=raw, capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
     def test_allows_low_on_other_agents(self):
         for agent in ("software-factory:software-architect", "software-factory:triage-classifier"):
             self.assertEqual(self.dispatch(agent, "low").returncode, 0, agent)

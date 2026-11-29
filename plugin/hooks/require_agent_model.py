@@ -9,6 +9,9 @@ table puts lookups on haiku, yet Team Leads sent 172 of them to sonnet in one we
 
 It also blocks any dispatch on fable in a factory project unless the prompt says
 the user asked for it ("Fable requested by user: ..."): Fable used up the weekly allowance.
+
+It also blocks `effort` low or minimal (any case), or one that is not a string, on
+software-developer and test-automation-engineer: code and test work keeps the default effort.
 """
 
 import json
@@ -29,9 +32,12 @@ LOW_EFFORTS = {"low", "minimal"}
 
 def main():
     try:
-        payload = json.load(sys.stdin)
-    except ValueError:
+        return decide(json.load(sys.stdin))
+    except (ValueError, RecursionError, OSError):
         return 0  # not our call to judge malformed input; let the harness handle it
+
+
+def decide(payload):
     tool_input = payload.get("tool_input") if isinstance(payload, dict) else None
     if not isinstance(tool_input, dict):
         return 0
@@ -62,8 +68,9 @@ def main():
     prefix, _, name = agent.rpartition(":")
     if prefix not in ("", "software-factory") or name not in FACTORY_AGENTS:
         return 0
-    effort = str(tool_input.get("effort") or "").strip().lower()
-    if name in NO_LOW_EFFORT_AGENTS and effort in LOW_EFFORTS:
+    effort = tool_input.get("effort")
+    if name in NO_LOW_EFFORT_AGENTS and effort is not None and (
+            not isinstance(effort, str) or effort.strip().lower() in LOW_EFFORTS):
         print(
             f"Blocked: {agent} on effort `{effort}`. Code and test work never runs below the default effort. "
             "Retry with the `effort` parameter omitted (the Effort column in agents/team-lead.md).",

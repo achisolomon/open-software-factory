@@ -87,6 +87,30 @@ class AskGuardTests(unittest.TestCase):
     def test_owner_word_only_in_option_description_passes(self):
         self.assertPasses(self.ask(question(options=(("pytest (Recommended)", "Needs a release first"), ("unittest", "")))))
 
+    def test_owner_word_with_simple_endings_passes(self):
+        for text in ("Which secrets file?", "Which costs apply?", "Is it deployed?", "Which merges first?",
+                     "Was it released?", "Is it deleting rows?", "Is it sending mail?"):
+            self.assertPasses(self.ask(question(text)))
+
+    def test_owner_word_inside_a_longer_word_with_other_ending_is_denied(self):
+        for text in ("Which payload format?", "Which sender name?", "Which dropdown style?"):
+            self.assertIn("deny", self.ask(question(text)).stdout, text)
+
+    def test_tag_is_case_insensitive_and_ignores_padding(self):
+        for text in ("[PROD] Which runner?", "  [prod] Which runner?", "**[prod]** Which runner?",
+                     '"[gate]" Which runner?', "_[cost]_ Which runner?"):
+            self.assertPasses(self.ask(question(text)))
+
+    def test_long_header_is_truncated_in_reason(self):
+        result = self.ask(question(header="H" * 200))
+        reason = json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("H" * 80, reason)
+        self.assertNotIn("H" * 81, reason)
+
+    def test_deeply_nested_json_passes(self):
+        raw = "[" * 100000 + "]" * 100000
+        self.assertPasses(subprocess.run([sys.executable, str(HOOK)], input=raw, capture_output=True, text=True))
+
     def test_owner_word_inside_a_longer_word_does_not_count(self):
         self.assertIn("deny", self.ask(question("Which approvals style?", "Style")).stdout)
 
