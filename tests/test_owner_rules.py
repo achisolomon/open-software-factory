@@ -90,6 +90,28 @@ class CheckTests(RepoTestCase):
         self.ledger(row(test="`tests/test_entry.py::test_bot`"))
         self.assertEqual(self.run_cli("check")[0], 1)
 
+    def check_name_in(self, body):
+        self.write("tests/t.py", body)
+        self.ledger(row(test="`tests/t.py::test_a`"))
+        return self.run_cli("check")
+
+    def assert_name_missing(self, body):
+        code, out = self.check_name_in(body)
+        self.assertEqual(code, 1)
+        self.assertTrue(any("test_a" in p for p in out["problems"]), out)
+
+    def test_name_only_in_a_comment_exits_1(self):
+        self.assert_name_missing("# test_a\n")
+
+    def test_name_only_in_a_string_exits_1(self):
+        self.assert_name_missing('s = "test_a"\n')
+
+    def test_name_only_as_a_call_exits_1(self):
+        self.assert_name_missing("print(test_a)\ntest_a()\n")
+
+    def test_name_defined_passes(self):
+        self.assertEqual(self.check_name_in("def test_a():\n    pass\n")[0], 0)
+
     def test_empty_fields_exit_1(self):
         for kwargs in ({"rid": ""}, {"rule": ""}, {"files": ""}, {"test": ""}):
             with self.subTest(kwargs):
