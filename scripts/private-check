@@ -10,7 +10,8 @@ commit messages, author and committer names since <ref>, and the branch name. Ru
 A hit prints `<where>: private word (list line <n>)` or `<where>: <pattern name>`, never the matched text, and
 a path that holds a private word is printed as `file name (path hidden)`, so the output is safe to paste into
 a report. `--exclude` skips untracked files only (working notes); tracked and committed changes are always
-scanned. Author and committer lines get the word check only (the maintainer's own address is public).
+scanned. Author and committer lines get the full line scan unless `--allow-identity` names them exactly.
+Binary files (git's rule: a NUL byte) get the private word check only, since random bytes trip the secret shapes.
 Exit 0 clean, 1 hit, 2 bad input. Stdlib only.
 """
 
@@ -31,7 +32,10 @@ HIDDEN_PATH = "file name (path hidden)"
 NOREPLY = re.compile(r"(?<![\w.+-])no-?reply@[\w-]+(?:\.[\w-]+)+", re.I)
 HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@")
 ORIGIN = re.compile(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
-DIFF_OPTIONS = ("-U0", "--no-color", "--text", "--src-prefix=a/", "--dst-prefix=b/")
+# --no-ext-diff and --no-textconv: a configured diff driver must not rewrite or hide what is added.
+DIFF_OPTIONS = ("-U0", "--no-color", "--text", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/")
+QUOTE_ESCAPES = {'"': '"', "\\": "\\", "t": "\t", "n": "\n", "r": "\r"}
+BINARY_SNIFF_BYTES = 8000  # git's own rule: a NUL byte in the first 8000 bytes means binary
 
 
 class InputError(Exception):
@@ -62,8 +66,14 @@ def load_words(path):
     words = [(n, line.strip()) for n, line in enumerate(lines, 1) if line.strip() and not line.lstrip().startswith("#")]
     if not words:
         raise InputError("the word list has no words")
-    # Letters on either side make a larger word; digits, `_`, `-` and a capital start do not (acme_prod, AcmeApp).
-    return [(n, re.compile(r"(?<![A-Za-z])(?i:" + re.escape(w) + r")(?![a-z])")) for n, w in words]
+    return [(n, word_pattern(w)) for n, w in words]
+
+
+def word_pattern(word):
+    """Letters on either side make a larger word (acmesque). Digits, `_`, `-`, a capital after the word
+    (AcmeApp) and a camelCase hump before it (getAcmeClient) do not."""
+    hump = re.escape(word[:1].upper() + word[1:].lower())
+    return re.compile(r"(?:(?<![A-Za-z])(?i:" + re.escape(word) + r")|(?<=[a-z])" + hump + r")(?![a-z])")
 
 
 def repo_coordinates(top=None):
@@ -120,16 +130,44 @@ def added_lines(diff):
             yield path, number, raw[1:]
             number, remaining = number + 1, remaining - 1
         elif raw.startswith("+++ "):
-            path = raw[6:].rstrip("\t") if raw.startswith("+++ b/") else None  # git ends a spaced name with a tab
+            path = diff_path(raw)
         elif HUNK.match(raw):
             start, count = HUNK.match(raw).groups()
             number, remaining = int(start), 1 if count is None else int(count)
 
 
+def diff_path(header):
+    """The new path of a `+++ ` header: git quotes names with a quote or backslash and ends a spaced name with a tab."""
+    name = header[4:].rstrip("\t")
+    if name.startswith('"'):
+        name = re.sub(r'\\(["\\tnr]|[0-7]{3})', lambda m: QUOTE_ESCAPES.get(m.group(1)) or chr(int(m.group(1), 8)),
+                      name[1:-1])
+    return name[2:] if name.startswith("b/") else None
+
+
+def binary_paths(top, revisions):
+    """Paths git treats as binary (numstat shows `-`), read raw with -z so no name is quoted."""
+    tokens = git(top, "diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", *revisions).split("\0")
+    paths, index = set(), 0
+    while index < len(tokens):
+        stat = tokens[index]
+        index += 1
+        added, _, rest = stat.partition("\t")
+        path = rest.partition("\t")[2]
+        if stat and not path:  # a rename: the stat is followed by the old and the new name
+            path, index = tokens[index + 1], index + 2
+        if added == "-":
+            paths.add(path)
+    return paths
+
+
 def scan_branch(scanner, top, base, excludes=(), identities=()):
     for revisions in ((f"{base}...HEAD",), ("--cached", base), (base,)):
+        binary = binary_paths(top, revisions)
         for path, number, text in added_lines(git(top, "diff", *DIFF_OPTIONS, *revisions)):
-            scanner.line(f"{scanner.label(path)}:{number}", text)
+            # Random bytes trip the secret shapes, so a binary file gets the private word check only.
+            check = scanner.name if path in binary else scanner.line
+            check(f"{scanner.label(path)}:{number}", text)
     for revisions in ((f"{base}...HEAD",), ("--cached", base), (base,)):
         for path in filter(None, git(top, "diff", "--name-only", "-z", "--diff-filter=AR", *revisions).split("\0")):
             scanner.name(HIDDEN_PATH, path)
@@ -145,7 +183,7 @@ def scan_branch(scanner, top, base, excludes=(), identities=()):
         short, _, rest = entry.strip().partition("\x1f")
         lines = rest.splitlines()
         for text in filter(lambda identity: identity not in identities, lines[:2]):
-            scanner.name(f"commit {short} author", text)
+            scanner.line(f"commit {short} author", text)
         for text in lines[2:]:
             scanner.line(f"commit {short}", text)
     scanner.name("branch name", git(top, "rev-parse", "--abbrev-ref", "HEAD").strip())
@@ -153,11 +191,12 @@ def scan_branch(scanner, top, base, excludes=(), identities=()):
 
 def scan_file(scanner, path, label):
     try:
-        text = Path(path).read_text(errors="replace")
+        data = Path(path).read_bytes()
     except OSError as error:
         raise InputError(f"cannot read {label}: {error.__class__.__name__}")
-    for number, text_line in enumerate(text.splitlines(), 1):
-        scanner.line(f"{label}:{number}", text_line)
+    check = scanner.name if b"\0" in data[:BINARY_SNIFF_BYTES] else scanner.line
+    for number, text_line in enumerate(data.decode(errors="replace").splitlines(), 1):
+        check(f"{label}:{number}", text_line)
 
 
 def main(argv):

@@ -9,7 +9,7 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "private-check"
 EM_DASH = chr(0x2014)
 USERS_DIR = "/Us" + "ers/"  # built in two parts so this file holds no home path itself
-TESTER = "t@" + "example.com"
+TESTER = "noreply@" + "tests.example"  # a tool address, so the author scan finds nothing in test repos
 GIT_ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": TESTER,
            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": TESTER, "GIT_CONFIG_GLOBAL": os.devnull,
            "GIT_CONFIG_SYSTEM": os.devnull}
@@ -157,13 +157,46 @@ class PrivateCheckTests(unittest.TestCase):
         self.assert_hit(self.check_branch(), "a.txt:1: private word (list line 4)")
 
     def test_larger_letter_words_do_not_hit_but_joined_names_do(self):
-        self.write("a.txt", "acme_prod\nprod-acme-state\nacme2\nAcmeApp\nacmesque\nAcmesque\n")
+        self.write("a.txt", "acme_prod\nprod-acme-state\nacme2\nAcmeApp\nacmesque\nAcmesque\n"
+                            "myAcme\ngetAcmeClient\nMyAcmeApp\nisAcme\nmyAcmesque\n")
         self.commit("add a")
         done = self.check_branch()
-        for number in (1, 2, 3, 4):
+        for number in (1, 2, 3, 4, 7, 8, 9, 10):
             self.assertIn(f"a.txt:{number}: private word (list line 2)", done.stdout)
-        self.assertNotIn("a.txt:5", done.stdout)
-        self.assertNotIn("a.txt:6", done.stdout)
+        for number in (5, 6, 11):
+            self.assertNotIn(f"a.txt:{number}:", done.stdout)
+
+    def test_external_diff_driver_cannot_hide_an_added_line(self):
+        self.git("config", "diff.external", "true")
+        self.write("a.txt", "zorbix\n")
+        self.commit("add a")
+        self.assert_hit(self.check_branch(), "a.txt:1: private word (list line 4)")
+
+    def test_textconv_driver_cannot_hide_an_added_line(self):
+        self.git("config", "diff.hide.textconv", "true")
+        self.write(".gitattributes", "*.dat diff=hide\n")
+        self.write("a.dat", "zorbix\n")
+        self.commit("add dat")
+        self.assert_hit(self.check_branch(), "a.dat:1: private word (list line 4)")
+
+    def test_author_email_on_an_unlisted_domain_hits(self):
+        self.write("a.txt", "plain\n")
+        self.commit("add a", env={"GIT_AUTHOR_EMAIL": "dev@" + "corp.test"})
+        self.assert_hit(self.check_branch(), "author: email")
+
+    def test_binary_file_gets_the_word_check_only(self):
+        (self.repo / "blob.bin").write_bytes(b"\x00\x01\n~/x \n\x00")
+        self.commit("add blob")
+        self.assert_clean(self.check_branch())
+
+    def test_untracked_binary_file_gets_the_word_check_only(self):
+        (self.repo / "blob.bin").write_bytes(b"\x00\x01\n~/x \n\x00")
+        self.assert_clean(self.check_branch())
+
+    def test_file_name_with_a_double_quote_is_scanned(self):
+        self.write('q"uote.txt', "zorbix\n")
+        self.commit("add quote")
+        self.assert_hit(self.check_branch(), 'q"uote.txt:1: private word (list line 4)')
 
     def test_committed_binary_content_is_scanned(self):
         (self.repo / "blob.bin").write_bytes(b"\x00\x01 zorbix \x00")
