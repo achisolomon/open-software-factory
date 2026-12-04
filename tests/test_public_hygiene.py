@@ -24,7 +24,7 @@ NEW_PATHS = (
 EM_DASH = chr(0x2014)
 HOME_PATH = re.compile(r"/Users/|/home/[\w.-]+")
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-ALLOWED_EMAIL = re.compile(r"@example\.(?:com|org)$|noreply", re.I)
+ALLOWED_EMAIL = re.compile(r"@example\.(?:com|org)$|^no-?reply@", re.I)  # exact local part: jane+noreply@ is a person
 SERVICE_ACCOUNT = re.compile(r"[\w.-]+@([\w-]+)\.iam\.gserviceaccount\.com|@[\w.-]*gserviceaccount\.com")
 ID_SHAPES = (("gs:// bucket", re.compile(r"gs://([\w.-]+)")),
              ("projects/<id>", re.compile(r"projects/([\w-]+)")),
@@ -70,7 +70,12 @@ class ProblemsTests(unittest.TestCase):
 
     def test_flags_personal_email_but_not_placeholders(self):
         self.assertEqual(problems("bob@" + "corp.test"), ["email"])
-        self.assertEqual(problems("bob@" + "example.com bob@" + "example.org tool@" + "noreply.test"), [])
+        self.assertEqual(problems("bob@" + "example.com bob@" + "example.org noreply@" + "tool.test no-reply@" + "tool.test"), [])
+
+    def test_personal_noreply_shapes_are_flagged(self):
+        for address in ("jane+noreply@" + "corp.test", "jane.noreply@" + "corp.test", "bob@" + "noreplyfoo.test"):
+            with self.subTest(address=address):
+                self.assertEqual(problems(address), ["email"])
 
     def test_service_account_needs_an_example_project(self):
         self.assertEqual(problems("sa@" + "shop-prod.iam.gserviceaccount.com"), ["service account"])

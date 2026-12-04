@@ -30,8 +30,9 @@ class PrivateCheckTests(unittest.TestCase):
         self.base = self.git("rev-parse", "HEAD").strip()
         self.git("checkout", "-q", "-b", "feature/clean")
 
-    def git(self, *args):
-        done = subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, text=True, env=GIT_ENV)
+    def git(self, *args, env=None):
+        done = subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, text=True,
+                              env={**GIT_ENV, **(env or {})})
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
@@ -40,13 +41,13 @@ class PrivateCheckTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def commit(self, message, *paths):
+    def commit(self, message, *paths, env=None):
         self.git("add", *(paths or ["-A"]))
-        self.git("commit", "-q", "-m", message)
+        self.git("commit", "-q", "-m", message, env=env)
 
-    def run_check(self, *args, words=None):
+    def run_check(self, *args, words=None, cwd=None):
         cmd = [str(SCRIPT), "--words", str(words or self.words), *args]
-        return subprocess.run(cmd, cwd=self.repo, capture_output=True, text=True, env=GIT_ENV)
+        return subprocess.run(cmd, cwd=cwd or self.repo, capture_output=True, text=True, env=GIT_ENV)
 
     def check_branch(self):
         return self.run_check("--base", self.base)
@@ -83,15 +84,26 @@ class PrivateCheckTests(unittest.TestCase):
         self.commit("add a")
         self.assert_clean(self.check_branch())
 
-    def test_hit_in_file_name(self):
+    def test_hit_in_file_name_hides_the_path(self):
         self.write("zorbix-notes.txt", "plain\n")
         self.commit("add notes")
-        self.assert_hit(self.check_branch(), "zorbix-notes.txt: private word (list line 4)")
+        done = self.check_branch()
+        self.assert_hit(done, "file name (path hidden): private word (list line 4)")
+        self.assertNotIn("zorbix", done.stdout.lower())
 
-    def test_hit_in_renamed_file_name(self):
+    def test_hit_in_renamed_file_name_hides_the_path(self):
         self.git("mv", "base.txt", "acme.txt")
         self.commit("rename")
-        self.assert_hit(self.check_branch(), "acme.txt: private word (list line 2)")
+        done = self.check_branch()
+        self.assert_hit(done, "file name (path hidden): private word (list line 2)")
+        self.assertNotIn("acme", done.stdout.lower())
+
+    def test_content_hit_in_a_word_named_file_hides_the_path(self):
+        self.write("acme-notes.txt", "zorbix\n")
+        self.commit("add notes")
+        done = self.check_branch()
+        self.assert_hit(done, "file name (path hidden):1: private word (list line 4)")
+        self.assertNotIn("acme", done.stdout.lower())
 
     def test_hit_in_commit_message(self):
         self.write("a.txt", "plain\n")
@@ -115,9 +127,11 @@ class PrivateCheckTests(unittest.TestCase):
         self.write("new/notes.txt", "fine\nzorbix\n")
         self.assert_hit(self.check_branch(), "new/notes.txt:2: private word (list line 4)")
 
-    def test_untracked_file_name_hit(self):
+    def test_untracked_file_name_hit_hides_the_path(self):
         self.write("acme.txt", "fine\n")
-        self.assert_hit(self.check_branch(), "acme.txt: private word (list line 2)")
+        done = self.check_branch()
+        self.assert_hit(done, "file name (path hidden): private word (list line 2)")
+        self.assertNotIn("acme", done.stdout.lower())
 
     def test_exclude_glob_skips_untracked_notes_only(self):
         self.write("docs/notes.md", "acme\n")
@@ -125,6 +139,77 @@ class PrivateCheckTests(unittest.TestCase):
         done = self.run_check("--base", self.base, "--exclude", "docs/*")
         self.assert_hit(done, "src/a.txt:1: private word (list line 4)")
         self.assertNotIn("docs/", done.stdout)
+
+    def test_exclude_glob_does_not_hide_a_committed_leak(self):
+        self.write("docs/x.md", "zorbix\n")
+        self.commit("add notes")
+        self.assert_hit(self.run_check("--base", self.base, "--exclude", "docs/*"), "docs/x.md:1: private word")
+
+    def test_exclude_glob_does_not_hide_a_staged_leak(self):
+        self.write("docs/x.md", "zorbix\n")
+        self.git("add", "docs/x.md")
+        self.assert_hit(self.run_check("--base", self.base, "--exclude", "docs/*"), "docs/x.md:1: private word")
+
+    def test_staged_blob_is_scanned_when_the_working_copy_differs(self):
+        self.write("a.txt", "zorbix\n")
+        self.git("add", "a.txt")
+        self.write("a.txt", "clean\n")
+        self.assert_hit(self.check_branch(), "a.txt:1: private word (list line 4)")
+
+    def test_larger_letter_words_do_not_hit_but_joined_names_do(self):
+        self.write("a.txt", "acme_prod\nprod-acme-state\nacme2\nAcmeApp\nacmesque\nAcmesque\n")
+        self.commit("add a")
+        done = self.check_branch()
+        for number in (1, 2, 3, 4):
+            self.assertIn(f"a.txt:{number}: private word (list line 2)", done.stdout)
+        self.assertNotIn("a.txt:5", done.stdout)
+        self.assertNotIn("a.txt:6", done.stdout)
+
+    def test_committed_binary_content_is_scanned(self):
+        (self.repo / "blob.bin").write_bytes(b"\x00\x01 zorbix \x00")
+        self.commit("add blob")
+        self.assert_hit(self.check_branch(), "blob.bin:1: private word (list line 4)")
+
+    def test_author_name_is_scanned(self):
+        self.write("a.txt", "plain\n")
+        self.commit("add a", env={"GIT_AUTHOR_NAME": "Acme Dev"})
+        self.assert_hit(self.check_branch(), "author: private word (list line 2)")
+
+    def test_allow_identity_skips_only_that_exact_identity(self):
+        self.write("a.txt", "plain\n")
+        self.commit("add a", env={"GIT_AUTHOR_NAME": "Acme Dev"})
+        owner = "Acme Dev <" + TESTER + ">"
+        self.assert_clean(self.run_check("--base", self.base, "--allow-identity", owner))
+        self.assert_hit(self.run_check("--base", self.base, "--allow-identity", "Other <" + TESTER + ">"),
+                        "author: private word (list line 2)")
+
+    def test_committer_email_domain_is_scanned(self):
+        self.write("a.txt", "plain\n")
+        self.commit("add a", env={"GIT_COMMITTER_EMAIL": "dev@" + "zorbix.test"})
+        self.assert_hit(self.check_branch(), "author: private word (list line 4)")
+
+    def test_untracked_root_file_is_scanned_from_a_subfolder(self):
+        (self.repo / "sub").mkdir()
+        self.write("top.txt", "zorbix\n")
+        self.assert_hit(self.run_check("--base", self.base, cwd=self.repo / "sub"), "top.txt:1: private word")
+
+    def test_diff_noprefix_config_keeps_the_path(self):
+        self.git("config", "diff.noprefix", "true")
+        self.write("a.txt", "zorbix\n")
+        self.commit("add a")
+        self.assert_hit(self.check_branch(), "a.txt:1: private word (list line 4)")
+
+    def test_path_with_a_space_has_no_tab_in_the_label(self):
+        self.write("my notes.md", "zorbix\n")
+        self.commit("add notes")
+        done = self.check_branch()
+        self.assert_hit(done, "my notes.md:1: private word (list line 4)")
+        self.assertNotIn("\t", done.stdout)
+
+    def test_repo_string_with_a_longer_repo_name_is_not_skipped(self):
+        self.write("a.txt", "see github.com/acme/widgetsfoo\n")
+        self.commit("add a")
+        self.assert_hit(self.check_branch(), "a.txt:1: private word (list line 2)")
 
     def test_ignored_untracked_file_is_skipped(self):
         self.write(".gitignore", "secret.txt\n")
@@ -171,6 +256,13 @@ class PrivateCheckTests(unittest.TestCase):
         self.write("a.txt", "plain\n")
         self.commit("add a\n\nCo-Authored-By: A Tool <noreply@" + "tool.example>")
         self.assert_clean(self.check_branch())
+
+    def test_personal_noreply_shapes_still_hit(self):
+        self.write("a.txt", "plain\n")
+        self.commit("add a\n\nCo-Authored-By: J <jane+noreply@" + "corp.test>\nCo-Authored-By: J <jane.noreply@" + "corp.test>")
+        done = self.check_branch()
+        self.assertEqual(done.stdout.count("email"), 1, done.stdout)  # one hit line per commit, both lines flagged
+        self.assert_hit(done, ": email")
 
     def test_owner_word_inside_repo_url_is_skipped(self):
         self.write("a.txt", "see https://github.com/acme/widgets and acme/widgets\n")
