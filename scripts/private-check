@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Check a branch for private words, em dashes and secret shapes before it goes public.
+
+    private-check --words <list file> --base <ref>
+    private-check --words <list file> --text-file <file>
+
+Scans the added lines of `git diff <ref>...HEAD` and `git diff <ref>` (staged and unstaged), the content of
+untracked non-ignored files, added or renamed paths, commit messages since <ref> and the branch name. A hit
+prints `<where>: private word (list line <n>)` or `<where>: <pattern name>`, never the matched text, so the
+output is safe to paste into a report. Exit 0 clean, 1 hit, 2 bad input. Stdlib only.
+"""
+
+import argparse
+import fnmatch
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin" / "hooks"))
+import overlay  # noqa: E402
+import retro_scrub  # noqa: E402
+
+EM_DASH = chr(0x2014)
+NOREPLY = re.compile(r"[\w.+-]*noreply@[\w.-]+", re.I)  # a trailer address is no personal address
+HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@")
+ORIGIN = re.compile(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
+
+
+class InputError(Exception):
+    """Bad input: exit 2."""
+
+
+def git(*args):
+    done = subprocess.run(["git", "-c", "core.quotepath=off", *args], capture_output=True, text=True, errors="replace")
+    if done.returncode != 0:
+        raise InputError(f"git {args[0]} failed: {done.stderr.strip()}")
+    return done.stdout
+
+
+def load_words(path):
+    """Compiled (list line, pattern) pairs. Blank lines and # comments are skipped."""
+    try:
+        lines = Path(path).read_text().splitlines()
+    except (OSError, ValueError) as error:
+        raise InputError(f"cannot read the word list: {error.__class__.__name__}")
+    words = [(n, line.strip()) for n, line in enumerate(lines, 1) if line.strip() and not line.lstrip().startswith("#")]
+    if not words:
+        raise InputError("the word list has no words")
+    return [(n, re.compile(r"(?<![\w-])" + re.escape(w) + r"(?![\w])", re.I)) for n, w in words]
+
+
+def repo_coordinates():
+    """Pattern for the repo's own public strings (`github.com/o/r`, `o/r`), or None without an origin."""
+    done = subprocess.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True)
+    match = ORIGIN.search(done.stdout.strip()) if done.returncode == 0 else None
+    if not match:
+        return None
+    slug = re.escape("/".join(match.groups()))
+    return re.compile(r"github\.com[/:]" + slug + r"|(?<![\w/.-])" + slug + r"(?![\w-])", re.I)
+
+
+class Scanner:
+    def __init__(self, words, coordinates):
+        self.words, self.coordinates, self.hits = words, coordinates, []
+
+    def add(self, where, what):
+        hit = f"{where}: {what}"
+        if hit not in self.hits:
+            self.hits.append(hit)
+
+    def name(self, where, text):
+        seen = overlay.squash(text)
+        if self.coordinates:
+            seen = self.coordinates.sub(" ", seen)
+        for number, rx in self.words:
+            if rx.search(seen):
+                self.add(where, f"private word (list line {number})")
+
+    def line(self, where, text):
+        self.name(where, text)
+        if EM_DASH in text:
+            self.add(where, "em dash")
+        for hit in retro_scrub.scrub_text(where, NOREPLY.sub("", text), retro_scrub.SCRUB_PATTERNS):
+            self.add(where, hit["pattern"])
+
+
+def added_lines(diff):
+    """(path, line number, text) for each added line of a `-U0` diff."""
+    path, number, remaining = None, 0, 0
+    for raw in diff.splitlines():
+        if remaining and raw.startswith("+"):
+            yield path, number, raw[1:]
+            number, remaining = number + 1, remaining - 1
+        elif raw.startswith("+++ "):
+            path = raw[6:] if raw.startswith("+++ b/") else None
+        elif HUNK.match(raw):
+            start, count = HUNK.match(raw).groups()
+            number, remaining = int(start), 1 if count is None else int(count)
+
+
+def scan_branch(scanner, base, excludes=()):
+    def kept(path):  # --exclude globs skip working notes that are meant to stay private
+        return not any(fnmatch.fnmatch(path, glob) for glob in excludes)
+
+    for diff in (git("diff", "-U0", "--no-color", f"{base}...HEAD"), git("diff", "-U0", "--no-color", base)):
+        for path, number, text in added_lines(diff):
+            if kept(path):
+                scanner.line(f"{path}:{number}", text)
+    for args in (("diff", "--name-only", "-z", "--diff-filter=AR", f"{base}...HEAD"),
+                 ("diff", "--name-only", "-z", "--diff-filter=AR", base),
+                 ("ls-files", "-z", "--others", "--exclude-standard")):
+        for path in filter(kept, filter(None, git(*args).split("\0"))):
+            scanner.name(path, path)
+    for path in filter(kept, filter(None, git("ls-files", "-z", "--others", "--exclude-standard").split("\0"))):
+        if os.path.isfile(path) and not os.path.islink(path):
+            scan_file(scanner, path, path)
+    for entry in filter(str.strip, git("log", f"{base}..HEAD", "--format=%h%x1f%B%x1e").split("\x1e")):
+        short, _, message = entry.strip().partition("\x1f")
+        for text in message.splitlines():
+            scanner.line(f"commit {short}", text)
+    scanner.name("branch name", git("rev-parse", "--abbrev-ref", "HEAD").strip())
+
+
+def scan_file(scanner, path, label):
+    try:
+        text = Path(path).read_text(errors="replace")
+    except OSError as error:
+        raise InputError(f"cannot read {label}: {error.__class__.__name__}")
+    for number, text_line in enumerate(text.splitlines(), 1):
+        scanner.line(f"{label}:{number}", text_line)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--words", required=True, help="private word list, one word per line")
+    parser.add_argument("--base", help="base ref of the branch")
+    parser.add_argument("--text-file", help="scan this file instead of the branch")
+    parser.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                        help="skip paths matching this glob (repeatable); for untracked working notes")
+    args = parser.parse_args(argv)
+    if not (args.base or args.text_file):
+        parser.error("give --base or --text-file")
+    try:
+        scanner = Scanner(load_words(args.words), repo_coordinates())
+        if args.text_file:
+            scan_file(scanner, args.text_file, Path(args.text_file).name)
+        else:
+            scan_branch(scanner, args.base, args.exclude)
+    except InputError as error:
+        print(f"private-check: {error}", file=sys.stderr)
+        return 2
+    print("\n".join(scanner.hits) if scanner.hits else "private-check: clean")
+    return 1 if scanner.hits else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
