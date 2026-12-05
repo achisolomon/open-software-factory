@@ -1,6 +1,7 @@
 """RT-010: the daily digest. No mail is ever sent: the headless claude call is faked."""
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,16 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[1] / "plugin" / "scripts"
 DAY, EARLIER = "2026-12-04", "2026-11-27"
 ENABLED = {"enabled": True, "to": ["one@example.com", "two@example.com"]}
+# build and preview print the digest path; keep it off stdout so CI's last line stays "OK".
+_QUIET = mock.patch("sys.stdout", new_callable=io.StringIO)
+
+
+def setUpModule():
+    _QUIET.start()
+
+
+def tearDownModule():
+    _QUIET.stop()
 
 
 def load(name):
