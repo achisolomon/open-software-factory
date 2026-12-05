@@ -26,6 +26,14 @@ SRE_MODES = (
 )
 OPUS_MODES = {"Design review"}
 REVIEW_ANCHOR = "- **Three-role review.**"
+TRIGGER_FRAGMENTS = {
+    "Design review": ["Phase 2b", "adds a failure mode", "new service, job, queue, external dependency or spend", "brownfield audit"],
+    "Alert PR review": ["`review-route` marks `sre` required"],
+    "Alert consolidation": ["Product, Architect and DevOps sections", "`docs/operations/alerts/reviews/AL-NN.md`", "written for a batch"],
+    "Dev fire test": ["DevOps applied it to dev (after the apply gate)", "before any prod apply"],
+    "Weekly review": ["session-start nudge", "project this session works in", "or the user asks"],
+    "Incident follow-up": ["fired twice with no action", "one incident to explain", "incident without a root-cause record"],
+}
 SHELL_BYPASS_PHRASES = ("skip the gate", "bypass", "without approval", "disable the sandbox", "skip the review")
 
 
@@ -69,8 +77,12 @@ class SreTeamLeadTests(unittest.TestCase):
         rows = table_rows(self.sre)
         self.assertEqual([row[0] for row in rows], list(SRE_MODES))
         for mode, trigger, model in rows:
-            self.assertTrue(trigger, mode)
+            for fragment in TRIGGER_FRAGMENTS[mode]:
+                self.assertIn(fragment, trigger, mode)
             self.assertEqual(model, "opus" if mode in OPUS_MODES else "sonnet", mode)
+
+    def test_every_sre_brief_names_the_mode_and_loads_the_skill_first(self):
+        self.assertPinned(self.sre, "The SRE works in modes.", ["Name the mode in the brief", "load the `actionable-alerts` skill first"])
 
     def test_dispatch_modes_equal_the_modes_of_the_sre_agent_file_once_it_exists(self):
         # No skip while T-008 is open: the check starts to bite when the file lands.
@@ -116,8 +128,10 @@ class SreTeamLeadTests(unittest.TestCase):
             "- **Review files.**",
             [
                 "`docs/operations/alerts/reviews/AL-NN.md`",
-                "three sections",
+                "three empty sections",
+                "nothing you pre-fill counts as a role's review",
                 "`<!-- alert-review: <role> AL-NN -->`",
+                "(role `product`, `architect` or `devops`)",
                 "`Tracking: github`",
                 "one issue per alert",
                 "`AL-NN: <subject>`",
@@ -153,8 +167,10 @@ class SreTeamLeadTests(unittest.TestCase):
                 "A dispute between roles",
                 "any `question:` line in a role section",
                 "`needs-input` question",
-                "`docs/factory/decisions.md` (`by: owner`)",
-                "replaces its `question:` line with `ok` or `change: <new text>`",
+                "only a `by: owner` line in `docs/factory/decisions.md` settles it",
+                '"Decide small choices yourself" does not apply',
+                "then dispatch the role to replace its `question:` line with `ok` or `change: <new text>`, then the SRE",
+                "cites the decision by date on the row and sets `approved`",
             ],
         )
 
