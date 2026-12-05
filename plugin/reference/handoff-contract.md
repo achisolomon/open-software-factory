@@ -111,6 +111,7 @@ docs/
     status.md                     # Team Lead: phase, gates, approvals log, open questions, the `## In flight` table (Task | Issue | Agent | Agent ID | Model | Worktree | Dispatched (UTC) | Expect back | Job), and the `## Background processes` table (Process | Command or ports | Worktree | Started (UTC) | Shell id), and `## Corrections this session` (the session's lines for `mistakes.md`, so they survive compaction) (task board and findings are on the GitHub Project, section 5)
     brain.md                      # Team Lead: the factory brain: short, verified, durable facts about this repo that every agent reads; specialists propose notes, the Team Lead curates
     mistakes.md                   # Team Lead: one line per owner correction, dated sections; the Retro reads it whole and clusters it
+    flow.md                       # Team Lead: append-only `started` and `prod` lines per item; the Retro measures time to done from them
     decisions.md                  # Team Lead: the owner's answers to questions, and small choices the Team Lead decided; grep before asking
   product/
     vision.md                     # PM — problem, users, goals, success metrics

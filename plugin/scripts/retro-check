@@ -24,6 +24,8 @@
   retro-check repair                                    rewrite entries.jsonl and pending.jsonl from their valid
                                                         rows; a file with bad lines is copied to *.corrupt-<time>
                                                         first. Refused (exit 2) when RETRO_HEADLESS=1
+  retro-check kpis                                      the four KPI groups (Attention, Quality, Cost, Speed) with each
+                                                        key's label, as JSON, plus the supporting keys. Read-only
 Every command except check, lessons and scrub holds an exclusive lock on <state>/overlay/.lock.
   retro-check scrub FILE... [--strict]                  exit 1 if a file holds a secret, a home path or an email;
                                                         --strict also flags links, reference-style link definitions,
@@ -74,7 +76,9 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import overlay  # noqa: E402
+import retro_kpi  # noqa: E402
 from retro_publish import (CheckError, checked_metrics, checked_project, checked_retros_dir,  # noqa: E402,F401
                            checked_source, load_json, raw_scan_texts, read_text_file, require_scan_of, retro_date)
 from retro_scrub import COPY_WORDS, LINK_PATTERNS, copied_lines, scrub_patterns, scrub_text  # noqa: E402
@@ -91,7 +95,7 @@ REVIEWER_ROLES = frozenset({"security-engineer", "test-automation-engineer", "so
 REVIEW_HEADING = re.compile(r"^#{1,6}\s.*review", re.I | re.M)
 SHA = re.compile(r"[0-9a-f]{7,40}")
 USER_ONLY = ("approve", "drop", "retire", "keep")
-READ_ONLY = ("check", "lessons", "scrub", "draft-diff", "writable", "trend")  # every other command takes the overlay lock (shared with the SessionStart refresh)
+READ_ONLY = ("check", "lessons", "scrub", "draft-diff", "writable", "trend", "kpis")  # every other command takes the overlay lock (shared with the SessionStart refresh)
 NOW_SUFFIX = "-now"  # a report made by a "retro now" run ends in this
 NOW_FOLDER_SUFFIX = ".now"  # "." is outside the daily slug alphabet (a-z0-9 and hyphen), so no daily folder can match
 KIND_FILE = "kind"  # in the run folder; only "retro-check now" writes it, the agent can write only work/
@@ -561,6 +565,7 @@ def build_parser():
         p.add_argument(flag, required=True)
     p.add_argument("--verdicts")
     sub.add_parser("writable")
+    sub.add_parser("kpis")
     p = sub.add_parser("now")
     p.add_argument("--project", required=True)
     p.add_argument("--day")
@@ -594,6 +599,8 @@ def run(a):
         return cmd_now(str(Path(a.project).resolve()), a.day)
     if a.cmd == "writable":
         return cmd_writable()
+    if a.cmd == "kpis":
+        return {"groups": retro_kpi.groups_table(), "supporting": list(retro_kpi.SUPPORTING)}, 0
     if a.cmd == "trend":
         return cmd_trend(str(Path(a.project).resolve()), a.metrics)
     return cmd_publish(a.report, str(Path(a.project).resolve()), a.sha, a.metrics, a.changes, a.verdicts)

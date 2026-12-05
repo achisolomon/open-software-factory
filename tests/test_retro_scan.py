@@ -1004,7 +1004,8 @@ class ScorecardTests(unittest.TestCase):
         self.f.session(r, [bash("z", "git status", NOW - 100, r)])             # a second session needing no one
         m = self.measure()
         card = m["scorecard"]
-        for key in ("tokens_per_pr", "defects_per_pr", "repeat_rate", "time_to_done_h", "business_checks"):
+        for key in ("tokens_per_pr", "defects_per_pr", "repeat_rate", "time_to_done_h", "business_checks",
+                    "task_cycle_h", "majors_first_review", "approval_prompts", "corrections", "interventions"):
             card.pop(key)  # the delivery metrics have their own tests
         self.assertEqual(card, {
             "touches": {"value": 4},
@@ -1260,23 +1261,71 @@ class MistakesAndTimeTests(DeliveryTestCase):
         self.assertLess(time.monotonic() - started, 1.0 + 2.0)  # start-up of the interpreter included
         self.assertEqual(load_module().decided_questions(self.repo), set())
 
-    def test_time_to_done_uses_only_t_nnn_issues_and_gives_median_and_p90_hours(self):
+    def test_task_cycle_uses_only_t_nnn_issues_and_gives_median_and_p90_hours(self):
         issues = [closed_issue("T-001: a", 2), closed_issue("T-002: b", 4), closed_issue("T-003: c", 6),
                   closed_issue("Fix the typo", 100)]
-        self.assertEqual(self.card(**self.fake_gh(issues=issues))["time_to_done_h"], {"value": {"median": 4.0, "p90": 6.0}})
+        self.assertEqual(self.card(**self.fake_gh(issues=issues))["task_cycle_h"], {"value": {"median": 4.0, "p90": 6.0}})
 
     def test_a_task_closed_as_not_planned_is_not_done(self):  # 288
         issues = [closed_issue("T-001: a", 2), closed_issue("T-004: dropped", 50, "NOT_PLANNED")]
-        self.assertEqual(self.card(**self.fake_gh(issues=issues))["time_to_done_h"], {"value": {"median": 2.0, "p90": 2.0}})
+        self.assertEqual(self.card(**self.fake_gh(issues=issues))["task_cycle_h"], {"value": {"median": 2.0, "p90": 2.0}})
 
     def test_a_list_cut_at_the_limit_is_marked_truncated(self):  # 288
         issues = [closed_issue(f"T-{n:03}: x", 2) for n in range(load_module().LIST_LIMIT)]
-        value = self.card(**self.fake_gh(issues=issues))["time_to_done_h"]["value"]
+        value = self.card(**self.fake_gh(issues=issues))["task_cycle_h"]["value"]
         self.assertTrue(value["truncated"])
 
-    def test_time_to_done_is_null_with_a_reason_when_nothing_closed_or_github_skipped(self):
-        self.assertEqual(self.card(**self.fake_gh())["time_to_done_h"], {"value": None, "why": "no T-NNN issues closed"})
-        self.assertEqual(self.card("--no-github")["time_to_done_h"], {"value": None, "why": "github skipped"})
+    def test_task_cycle_is_null_with_a_reason_when_nothing_closed_or_github_skipped(self):
+        self.assertEqual(self.card(**self.fake_gh())["task_cycle_h"], {"value": None, "why": "no T-NNN issues closed"})
+        self.assertEqual(self.card("--no-github")["task_cycle_h"], {"value": None, "why": "github skipped"})
+
+    def write_flow(self, *lines):
+        (self.f.repo / "docs" / "factory" / "flow.md").write_text("# Flow\n" + "\n".join(lines) + "\n")
+
+    def test_time_to_done_is_hours_from_started_to_prod_of_items_that_reached_prod(self):
+        t = lambda hours: iso(NOW - hours * 3600)[:16] + "Z"  # noqa: E731
+        self.write_flow(f"{t(30)} | checkout | started | #1", f"{t(10)} | checkout | prod | v1",
+                        f"{t(20)} | search | started | #2")
+        card = self.f.run("--project", self.repo, "--since", iso(NOW - 12 * 3600), "--no-github")["scorecard"]
+        self.assertEqual(card["time_to_done_h"], {"value": {"median": 20.0, "p90": 20.0, "n": 1}})
+
+    def test_time_to_done_says_why_without_flow_md_prod_lines_or_started_lines(self):
+        why = lambda: self.f.run("--project", self.repo, "--since", iso(NOW - 40 * 3600), "--no-github")[  # noqa: E731
+            "scorecard"]["time_to_done_h"]["why"]
+        self.assertEqual(why(), "no flow.md")
+        stamp_ = iso(NOW - 3600)[:16] + "Z"
+        self.write_flow(f"{stamp_} | a | started | #1")
+        self.assertEqual(why(), "no item reached prod in the window")
+        self.write_flow(f"{stamp_} | b | prod | v1")
+        self.assertEqual(why(), "prod line without a started line")
+
+
+class OwnerCountsAndMajorsTests(DeliveryTestCase):
+    def test_approval_prompts_corrections_and_interventions_equal_the_headline(self):
+        r = self.repo
+        self.f.session(r, [user("no, stop that", NOW - 100, r), user("wrong, again", NOW - 90, r)])
+        m = self.scan("--no-github")
+        card, head = m["scorecard"], m["headline"]
+        self.assertEqual(card["approval_prompts"], {"value": head["ask_hits"]})
+        self.assertEqual(card["corrections"], {"value": head["corrections"]})
+        self.assertEqual(card["interventions"]["value"], head["corrections"])
+
+    def commit_review(self, text):
+        self.write("docs/reviews/r.md", text)
+        self.commit_all()
+
+    def test_majors_first_review_counts_the_first_committed_version_only(self):
+        self.init_repo("x\n")
+        rows = "| F-1 | Major | a |\n| F-2 | Major | b |\n| F-3 | Blocker | c |\n| F-4 | Minor | d |\n"
+        self.commit_review("| ID | Severity | Note |\n|---|---|---|\n" + rows)
+        self.commit_review("| ID | Severity | Note |\n|---|---|---|\n| F-1 | Minor | fixed |\n")
+        card = self.card("--no-github")
+        self.assertEqual(card["majors_first_review"], {"value": {"majors": 3, "reviews": 1, "per_review": 3.0}})
+
+    def test_majors_first_review_says_why_without_review_reports(self):
+        self.init_repo("x\n")
+        self.assertEqual(self.card("--no-github")["majors_first_review"],
+                         {"value": None, "why": "no review reports in the window"})
 
 
 class BusinessChecksTests(DeliveryTestCase):

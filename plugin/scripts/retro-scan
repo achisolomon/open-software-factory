@@ -103,6 +103,8 @@ USAGE_FIELDS = {"input": "input_tokens", "cache_read": "cache_read_input_tokens"
 AGENT_TOOLS = ("Agent", "Task")
 AGENT_ID = re.compile(r"agentId:\s*([\w-]+)")
 DEFAULT_EFFORT, UNKNOWN_EFFORT = "default", "unknown"
+FLOW_LINE = re.compile(r"\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z)\s*\|\s*([^|\s]+)\s*\|\s*(started|prod)\s*\|")  # time | item | kind | ref
+REVIEWS_GLOB = "docs/reviews/*.md"
 MISTAKE = re.compile(r"-\s*(\d{4}-\d{2}-\d{2})\s*\|[^|]*\|\s*([a-z]+)\s*\|\s*([a-z0-9-]+)\s*\|")  # date | role | kind | theme
 TASK_TITLE = re.compile(r"T-\d+:")
 GH_ERRORS = (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired)
@@ -793,7 +795,67 @@ def done_hours(project, since, until):
     return sorted(hours), len(issues) >= LIST_LIMIT
 
 
-def time_to_done_metric(project, since, until, with_github):
+def flow_events(project):
+    """[(time, item, kind)] of docs/factory/flow.md in time order, or None when the file is missing or unreadable."""
+    text = read_factory_file(project, "flow.md")
+    if text is None:
+        return None
+    found = (FLOW_LINE.match(line[:DECISION_LINE_MAX]) for line in text.splitlines())
+    return sorted((stamp(m.group(1)), m.group(2), m.group(3)) for m in found if m)
+
+
+def time_to_done_metric(project, since, until):
+    """D-13: hours from an item's first `started` line to its first `prod` line in the window, from flow.md only."""
+    events = flow_events(project)
+    if events is None:
+        return metric(None, "no flow.md")
+    started, hours, orphan = {}, {}, False
+    for t, item, kind in events:
+        if kind == "started":
+            started.setdefault(item, t)
+        elif since <= t <= until and item not in hours:
+            if item in started and started[item] < t:
+                hours[item] = (t - started[item]) / 3600
+            else:
+                orphan = True
+    if not hours:
+        return metric(None, "prod line without a started line" if orphan else "no item reached prod in the window")
+    values = sorted(hours.values())
+    return metric({"median": round(statistics.median(values), 1), "p90": round(p90(values), 1), "n": len(values)})
+
+
+def review_additions(project, ref, since, until):
+    """[(commit, path)] of the docs/reviews/*.md files added to the default branch in the window."""
+    day = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat()  # noqa: E731
+    out = git_out(project, "log", ref, "--diff-filter=A", "--name-only", "--format=@@%H", f"--since={day(since)}",
+                  f"--until={day(until)}", "--", REVIEWS_GLOB)
+    added, commit = [], None
+    for line in (out or "").splitlines():
+        if line.startswith("@@"):
+            commit = line[2:]
+        elif line.strip() and commit:
+            added.append((commit, line.strip()))
+    return added
+
+
+def majors_in(text):
+    """Findings-table rows with a Blocker or Major cell."""
+    cells = (re.split(r"\s*\|\s*", line.strip().strip("|")) for line in text.splitlines() if line.lstrip().startswith("|"))
+    return sum(any(c.strip("* ").lower() in ("blocker", "major") for c in row) for row in cells)
+
+
+def majors_first_review_metric(project, since, until):
+    """Blocker and Major findings in the first committed version of each review report added in the window (local git)."""
+    ref = default_ref(project)
+    reports = review_additions(project, ref, since, until) if ref else []
+    if not reports:
+        return metric(None, "no review reports in the window")
+    majors = sum(majors_in(git_out(project, "show", f"{commit}:{path}") or "") for commit, path in reports)
+    return metric({"majors": majors, "reviews": len(reports), "per_review": round(majors / len(reports), 2)})
+
+
+def task_cycle_metric(project, since, until, with_github):
+    """Hours from issue open to close of the T-NNN issues closed in the window. Not the speed KPI (see time_to_done)."""
     if not with_github:
         return metric(None, "github skipped")
     try:
@@ -1016,7 +1078,9 @@ def delivery_scorecard(project, since, until, gh_result, usage, with_github, run
     """The metrics that need GitHub, mistakes.md or the project's own checks."""
     defects, repeats = mistake_metrics(project, since, until, gh_result)
     return {"tokens_per_pr": tokens_metric(usage, gh_result), "defects_per_pr": defects, "repeat_rate": repeats,
-            "time_to_done_h": time_to_done_metric(project, since, until, with_github),
+            "time_to_done_h": time_to_done_metric(project, since, until),
+            "task_cycle_h": task_cycle_metric(project, since, until, with_github),
+            "majors_first_review": majors_first_review_metric(project, since, until),
             "business_checks": business_checks_metric(project, run_checks)}
 
 
@@ -1124,6 +1188,13 @@ def measure(project, since, until=None, branch=None, with_github=True, run_check
     top = lambda c: dict(c.most_common(TOP))  # noqa: E731
     gh_result = github(project, since) if with_github else {"error": "skipped"}
     gh_result = with_git_count(gh_result, project, since, until)
+    headline = {"sessions": sessions, "tool_calls": tool_calls, "errors": errors,
+                "hook_blocks": sum(total["hook_blocks"].values()), "sandbox_off": sum(total["sandbox_off"].values()),
+                "ask_hits": sum(total["ask_hits"].values()), "corrections": counts["correction"],
+                "dispatches": sum(len(v) for v in dispatches.values())}
+    rejected = sum(main["approvals"]["user-rejected"] for main in mains)
+    owner_counts = {"approval_prompts": metric(headline["ask_hits"]), "corrections": metric(headline["corrections"]),
+                    "interventions": metric(headline["corrections"] + rejected)}
     return {
         "project": project, "window": {"since": iso(since), "until": iso(until), "branch": branch},
         "sessions": sessions, "tool_calls": tool_calls, "skipped_files": len(SKIPPED),
@@ -1132,11 +1203,8 @@ def measure(project, since, until=None, branch=None, with_github=True, run_check
         "hook_blocks": top(total["hook_blocks"]), "sandbox_off": top(total["sandbox_off"]),
         "ask_hits": top(total["ask_hits"]), "approvals": dict(total["approvals"]), "gh_writes": dict(total["gh_writes"]),
         "dispatches": dispatch_table(dispatches), "user_message_counts": dict(counts), "user_messages": samples,
-        "headline": {"sessions": sessions, "tool_calls": tool_calls, "errors": errors,
-                     "hook_blocks": sum(total["hook_blocks"].values()), "sandbox_off": sum(total["sandbox_off"].values()),
-                     "ask_hits": sum(total["ask_hits"].values()), "corrections": counts["correction"],
-                     "dispatches": sum(len(v) for v in dispatches.values())},
-        "scorecard": {**scorecard(mains, project),
+        "headline": headline,
+        "scorecard": {**scorecard(mains, project), **owner_counts,
                       **delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks)},
         "github": gh_result,
     }
