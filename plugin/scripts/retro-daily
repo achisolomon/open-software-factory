@@ -68,6 +68,19 @@ def load_overlay():
     return overlay
 
 
+def safe_overlay():
+    """The overlay module for a state-folder read or write: those refuse a link (#464). OSError when it is not found."""
+    overlay = load_overlay()
+    if overlay is None:
+        raise OSError("the overlay module was not found")
+    return overlay
+
+
+def open_log(log):
+    """An append handle on the log, also for a subprocess's stdout: it refuses a link at the log or in its folder."""
+    return safe_overlay().open_append_safe(log)
+
+
 def state_dir():
     overlay = load_overlay()
     if overlay:
@@ -167,7 +180,7 @@ def hashed_slug(project, slug):
 def free_slug(day_dir, project, slug):
     """The slug, or its hashed form when an earlier run today used that folder for another project."""
     try:
-        listed = json.loads((day_dir / slug / "due.json").read_text(encoding="utf-8"))
+        listed = json.loads(safe_overlay().read_text_safe(day_dir / slug / "due.json"))
     except (OSError, ValueError):
         return slug
     return slug if listed == [project] else hashed_slug(project, slug)
@@ -175,9 +188,9 @@ def free_slug(day_dir, project, slug):
 
 def project_folder(day_dir, project, slug):
     """<day>/<slug>/ with a due.json that lists this project only, so one run cannot read or publish for another (#200)."""
-    folder = day_dir / slug
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "due.json").write_text(json.dumps([project["project"]]) + "\n", encoding="utf-8")
+    overlay = safe_overlay()
+    folder = overlay.make_dir(day_dir / slug)
+    overlay.write_text_safe(folder / "due.json", json.dumps([project["project"]]) + "\n")
     return folder
 
 
@@ -199,9 +212,13 @@ def claim(state, day, project):
 
 def fail(state, words):
     """Record the failure as fixed status words only, one line each."""
-    state.mkdir(parents=True, exist_ok=True)
-    (state / "retro-failed").write_text("".join(w + "\n" for w in words))
-    print("retro: failed, see retro-failed", file=sys.stderr)
+    try:
+        overlay = safe_overlay()
+        overlay.make_dir(state)
+        overlay.write_text_safe(state / "retro-failed", "".join(w + "\n" for w in words))
+        print("retro: failed, see retro-failed", file=sys.stderr)
+    except OSError as err:  # a link in the state folder, or no overlay module: say so, write nothing through it
+        print(f"retro: failed ({', '.join(words)}); retro-failed not written: {type(err).__name__}", file=sys.stderr)
     return 1
 
 
@@ -214,7 +231,7 @@ def scan_due(root, log=None, under=None):
     except subprocess.TimeoutExpired:
         return [], "scan-timeout"
     if log and scan.stderr:
-        with open(log, "a", encoding="utf-8") as out:
+        with open_log(log) as out:
             out.write(scan.stderr if scan.stderr.endswith("\n") else scan.stderr + "\n")
     if scan.returncode:
         return [], f"scan-failed {scan.returncode}"
@@ -303,7 +320,7 @@ def scrub_report(root, run_dir, slug, log):
     """Failure word, or None when the report-only report is clean. A report with a hit is deleted: it is never read."""
     report = run_dir / WORK_DIR / f"{slug}.md"
     try:
-        with open(log, "a", encoding="utf-8") as out:
+        with open_log(log) as out:
             run = subprocess.run([sys.executable, str(root / "scripts" / "retro-check"), "scrub", str(report)],
                                  stdout=out, stderr=subprocess.STDOUT, timeout=SCAN_TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -328,7 +345,7 @@ def run_agent(root, state, run_dir, project, slug, log):
     (run_dir / WORK_DIR).mkdir(exist_ok=True)
     prompt = prompt_for(root, state, run_dir, project, slug)
     try:
-        with open(log, "a", encoding="utf-8") as out:
+        with open_log(log) as out:
             run = subprocess.run(agent_command(root, state, run_dir, project, slug, prompt),
                                  stdout=out, stderr=subprocess.STDOUT, cwd=str(run_dir), timeout=AGENT_TIMEOUT,
                                  env=agent_env())
@@ -345,7 +362,7 @@ def store_kpis(root, run_dir, slug, log):
     """Append the run's scorecard to the KPI store (RT-015). A failure is one log line, never a failed retro."""
     cmd = [sys.executable, str(root / "scripts" / "kpi_store.py"), "append", "--scan", str(run_dir / f"{slug}.json"),
            "--kind", "daily"]
-    with open(log, "a", encoding="utf-8") as out:
+    with open_log(log) as out:
         run = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, timeout=SCAN_TIMEOUT)
         if run.returncode:
             out.write(f"retro: kpi store append failed for {slug}: exit {run.returncode}\n")
@@ -359,8 +376,7 @@ def run_project(root, state, run_dir, project, slug, log):
             store_kpis(root, run_dir, slug, log)
         return word
     except Exception as err:  # noqa: BLE001 - see docstring
-        with open(log, "a", encoding="utf-8") as out:
-            out.write(f"retro: {type(err).__name__} while running {slug}\n")
+        log_line(log, f"{type(err).__name__} while running {slug}")
         return "run-error"
 
 
@@ -369,14 +385,13 @@ def run_digest(root, log):
     the retro run's own result never depends on the mail (RT-010)."""
     try:
         for sub in ("build", "send"):
-            with open(log, "a", encoding="utf-8") as out:
+            with open_log(log) as out:
                 run = subprocess.run([sys.executable, str(root / "scripts" / "retro-digest"), sub],
                                      stdout=out, stderr=subprocess.STDOUT, timeout=SCAN_TIMEOUT)
             if run.returncode:
                 raise RuntimeError(f"exit {run.returncode}")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as err:
-        with open(log, "a", encoding="utf-8") as out:
-            out.write(f"retro: digest {sub} failed: {type(err).__name__}\n")
+        log_line(log, f"digest {sub} failed: {type(err).__name__}")
 
 
 def load_script(root, name):
@@ -455,10 +470,12 @@ def report_only_prompt(root, meeting, scans):
             f"Improvements are proposals for the owner to decide, in text. You have no Bash tool: run no command.")
 
 
-def scrub_ok(root, path, log):
-    """True when retro-check scrub --strict finds nothing in the file."""
-    with open(log, "a", encoding="utf-8") as out:
-        run = subprocess.run([sys.executable, str(root / "scripts" / "retro-check"), "scrub", str(path), "--strict"],
+def scrub_ok(root, path, log, day=None):
+    """True when retro-check scrub --strict finds nothing in the file. With a day, the names of that day's factory
+    projects are allowed (--day, #456): the factory meeting's minutes go into the owner's mail."""
+    with open_log(log) as out:
+        run = subprocess.run([sys.executable, str(root / "scripts" / "retro-check"), "scrub", str(path),
+                              *(["--day", day] if day else ["--strict"])],
                              stdout=out, stderr=subprocess.STDOUT, timeout=SCAN_TIMEOUT)
     return run.returncode == 0
 
@@ -474,7 +491,7 @@ def apply_candidates(root, meeting, chosen, log):
             rows = parsed if isinstance(parsed, list) else rows
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
-    (meeting / "applied.json").write_text(json.dumps(rows) + "\n", encoding="utf-8")
+    safe_overlay().write_text_safe(meeting / "applied.json", json.dumps(rows) + "\n")
 
 
 def clear_lead_work(meeting):
@@ -521,7 +538,7 @@ def hold_meeting(root, state, day, scans, settings, log, mod):
         mod.write_status(meeting, "failed", reason)
         return "failed", reason
     apply_candidates(root, meeting, mod.select_candidates(meeting), log)
-    return mod.assemble(day, meeting, lambda path: scrub_ok(root, path, log))
+    return mod.assemble(day, meeting, lambda path: scrub_ok(root, path, log, day))
 
 
 def hold_report_only_meeting(root, state, day, scans, settings, log, mod):
@@ -538,7 +555,7 @@ def hold_report_only_meeting(root, state, day, scans, settings, log, mod):
         minutes.unlink(missing_ok=True)
         reason = "scrub"
     else:
-        (meeting / "minutes.md").write_text(minutes.read_text(encoding="utf-8"), encoding="utf-8")
+        safe_overlay().write_text_safe(meeting / "minutes.md", safe_overlay().read_text_safe(minutes))
         mod.write_status(meeting, "done")
         return "done", None
     mod.write_status(meeting, "failed", reason)
@@ -546,8 +563,7 @@ def hold_report_only_meeting(root, state, day, scans, settings, log, mod):
 
 
 def log_line(log, message):
-    with open(log, "a", encoding="utf-8") as out:
-        out.write(f"retro: {message}\n")
+    safe_overlay().append_text_safe(log, f"retro: {message}\n")
 
 
 def day_scans(day_dir):
@@ -605,8 +621,9 @@ def stop_running_meetings(state, day):
     for name in MEETING_FOLDERS:
         status = state / "retros" / day / name / "status.json"
         try:
-            if json.loads(status.read_text(encoding="utf-8")).get("state") == "running":
-                status.write_text(json.dumps({"state": "failed", "reason": "run-error"}) + "\n", encoding="utf-8")
+            overlay = safe_overlay()
+            if json.loads(overlay.read_text_safe(status)).get("state") == "running":
+                overlay.write_text_safe(status, json.dumps({"state": "failed", "reason": "run-error"}) + "\n")
         except (OSError, ValueError, AttributeError):
             continue
 
@@ -624,11 +641,11 @@ def claim_meeting(state, day, name):
 
 def start_log(log):
     """Rotate a big log to retro.log.1, then add one separator line for this run."""
-    log.parent.mkdir(parents=True, exist_ok=True)
+    overlay = safe_overlay()
+    overlay.make_dir(log.parent)
     if log.exists() and log.stat().st_size > LOG_LIMIT:
         os.replace(log, log.with_name(log.name + ".1"))
-    with open(log, "a", encoding="utf-8") as out:
-        out.write(f"=== retro run {datetime.datetime.now().isoformat(timespec='seconds')} ===\n")
+    overlay.append_text_safe(log, f"=== retro run {datetime.datetime.now().isoformat(timespec='seconds')} ===\n")
 
 
 def check_due():
@@ -640,9 +657,7 @@ def check_due():
             f"SOFTWARE_FACTORY_HOME={os.environ.get('SOFTWARE_FACTORY_HOME')}")
     count = f"unknown ({problem})" if problem else len(due)
     start = datetime.datetime.now().isoformat(timespec="seconds")
-    state.mkdir(parents=True, exist_ok=True)
-    with open(state / "retro.log", "a", encoding="utf-8") as out:
-        out.write(f"retro check {start} due={count} {seen}\n")
+    safe_overlay().append_text_safe(state / "retro.log", f"retro check {start} due={count} {seen}\n")
     return 0
 
 

@@ -172,12 +172,17 @@ def write_text_safe(path, text):
     atomic_write(path, text.encode("utf-8"))
 
 
-def append_text_safe(path, text):
-    """Append to a file that is created private. Refuses a link at path or inside the state folder."""
+def open_append_safe(path):
+    """An append handle (text) on a file that is created private. Refuses a link at path or inside the state folder."""
     path = _plain_path(path)
     make_dir(path.parent)
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as out:
+    return os.fdopen(fd, "a", encoding="utf-8")
+
+
+def append_text_safe(path, text):
+    """Append to a file that is created private. Refuses a link at path or inside the state folder."""
+    with open_append_safe(path) as out:
         out.write(text)
 
 

@@ -779,7 +779,8 @@ class MeetingLauncherTests(unittest.TestCase):
         self.state = self.base / "state"
         self.log = self.state / "retro.log"
         self.state.mkdir()
-        env = mock.patch.dict(os.environ, {"SOFTWARE_FACTORY_HOME": str(self.state)})
+        env = mock.patch.dict(os.environ, {"SOFTWARE_FACTORY_HOME": str(self.state),
+                                           "CLAUDE_PROJECTS_DIR": str(self.base / "no-sessions")})  # no real project joins the word list
         env.start()
         self.addCleanup(env.stop)
         self.addCleanup(self.tmp.cleanup)
@@ -957,6 +958,62 @@ class MeetingLauncherTests(unittest.TestCase):
         self.assertEqual(allowed[-1], f"Edit(/{self.meeting('_meeting-report-only') / 'work'}/**)")
         self.assertEqual(self.status(name="_meeting-report-only")["state"], "done")
         self.assertEqual(self.status(), {"state": "not-held", "reason": "no-projects"})
+
+    def outside_file(self, text="OUTSIDE"):
+        """A file of the owner's outside the state folder, for a planted link to point at."""
+        target = self.base / "outside.txt"
+        target.write_text(text)
+        return target
+
+    def plant(self, path, target):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(target)
+
+    def test_a_linked_retro_log_is_never_written_through_by_a_log_line_the_start_or_a_child_handle(self):  # 464
+        target = self.outside_file()
+        self.plant(self.log, target)
+        for write in (lambda: self.daily.start_log(self.log), lambda: self.daily.log_line(self.log, "text"),
+                      lambda: self.daily.open_log(self.log)):
+            with self.assertRaises(OSError):
+                write()
+        self.assertEqual(target.read_text(), "OUTSIDE")
+
+    def test_a_linked_retro_failed_is_replaced_not_followed(self):  # 464
+        target = self.outside_file()
+        self.plant(self.state / "retro-failed", target)
+        self.assertEqual(self.daily.fail(self.state, ["scan-failed 1"]), 1)
+        self.assertEqual(target.read_text(), "OUTSIDE")
+        self.assertEqual((self.state / "retro-failed").read_text(), "scan-failed 1\n")
+
+    def test_a_linked_due_json_is_replaced_not_followed(self):  # 464
+        target = self.outside_file()
+        day_dir = self.state / "retros" / MEETING_DAY
+        self.plant(day_dir / "alpha" / "due.json", target)
+        self.daily.project_folder(day_dir, {"project": str(self.factory)}, "alpha")
+        self.assertEqual(target.read_text(), "OUTSIDE")
+        self.assertEqual(json.loads((day_dir / "alpha" / "due.json").read_text()), [str(self.factory)])
+
+    def test_a_linked_applied_json_is_replaced_not_followed(self):  # 464
+        target = self.outside_file()
+        self.plant(self.meeting() / "applied.json", target)
+        self.daily.apply_candidates(ROOT, self.meeting(), {"apply": []}, self.log)
+        self.assertEqual(target.read_text(), "OUTSIDE")
+        self.assertEqual(json.loads((self.meeting() / "applied.json").read_text()), [])
+
+    def test_a_linked_report_only_minutes_copy_is_replaced_not_followed(self):  # 464
+        target = self.outside_file()
+        self.put_scan("plain", self.plain)
+        self.plant(self.meeting("_meeting-report-only") / "minutes.md", target)
+        self.assertIsNone(self.run_meeting())
+        self.assertEqual(target.read_text(), "OUTSIDE")
+        self.assertEqual(self.status(name="_meeting-report-only")["state"], "done")
+
+    def test_a_linked_status_json_of_a_running_meeting_is_not_rewritten_through_the_link(self):  # 464
+        running = '{"state": "running"}'
+        target = self.outside_file(running)
+        self.plant(self.meeting() / "status.json", target)
+        self.daily.stop_running_meetings(self.state, MEETING_DAY)
+        self.assertEqual(target.read_text(), running)
         self.assertFalse((self.state / "kpi" / "meetings.jsonl").exists())
         self.assertFalse((self.state / "overlay").exists())
 
