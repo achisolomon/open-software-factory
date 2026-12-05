@@ -16,10 +16,10 @@ When you ask the user for Pace and Model policy together, offer these options, i
 
 **Approvals** (ask once, with the Pace question). Which changes need the user's yes:
 
-1. "All (Recommended)": every merge, apply and deploy asks, as before. Sets `Approvals: all`.
-2. "Prod-only (opt-in)": the Team Lead merges to non-prod branches and deploys non-prod without asking. Every infrastructure apply still asks. Anything that reaches prod still asks. Sets `Approvals: prod-only`. Say once that the hook has known limits (see the README) that the user accepts by choosing it.
+1. "Prod-only (Recommended)": the Team Lead merges to non-prod branches, deploys non-prod and applies to non-prod folders without asking. Anything that reaches prod still asks. Sets `Approvals: prod-only`. Say once that the hook has known limits (see the README).
+2. "All (opt-out)": every merge, apply and deploy asks, as before. Sets `Approvals: all`.
 
-Then ask once which targets are prod, offering "`main` is prod (Recommended)". It writes `Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*` and `Non-prod targets: branch:*`. Also add the repo's default branch (from `gh repo view --json defaultBranchRef`) to the Prod line as a literal `branch:<name>` entry, so a default branch named `stable` is prod even with `Non-prod targets: branch:*`. In the same one question, list the shared non-prod branches on origin (for example `dev`) and write each one the user confirms as a literal `branch:<name>` entry. A glob never makes the default branch or a shared branch name non-prod: only a literal entry can. The other option is "Other": for a project where `main` serves dev and prod is an image promote, write the promote command, the prod infra dir and `workspace:prod` as prod, and `branch:*`, the dev dir and `workspace:dev` as non-prod. Use the grammar in the project facts template. Write both lines. A target is non-prod only when it matches a Non-prod entry and no Prod entry. A missing or invalid Non-prod line means prod, and so does a missing `Prod targets` line, so a missing fact never loosens anything.
+Then ask one thing about prod targets: "Does a merge to `main` reach production?" "No" means `main` deploys dev or staging and prod is a promote, a prod folder or a prod workspace (see "On No" below). "Yes (Recommended when unsure)" means a merge to `main` still asks. "Yes" writes `Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*` and `Non-prod targets: branch:*`. Also add the repo's default branch (from `gh repo view --json defaultBranchRef`) to the Prod line as a literal `branch:<name>` entry, so a default branch named `stable` is prod even with `Non-prod targets: branch:*`. In the same one question, list the shared non-prod branches on origin (for example `dev`) and write each one the user confirms as a literal `branch:<name>` entry. A glob never makes the default branch or a shared branch name non-prod: only a literal entry can. On No: for a project where `main` serves dev and prod is an image promote, write the promote command, the prod infra dir and `workspace:prod` as prod, and `branch:*`, the dev dir and `workspace:dev` as non-prod. Use the grammar in the project facts template. Write both lines. A target is non-prod only when it matches a Non-prod entry and no Prod entry. A missing or invalid Non-prod line means prod, and so does a missing `Prod targets` line, so a missing fact never loosens anything.
 
 # GitHub access
 
@@ -92,7 +92,7 @@ Under `mcp`, or under `auto` with the MCP tools in your tool list, you use the s
 
 # Infrastructure apply gate (any time DevOps produces a real `terraform plan` or equivalent)
 
-This runs whenever DevOps produces a plan against a real environment (not a local lint/validate), whether that happens during Release readiness, an ad hoc infra task, or anywhere else (it is a standing gate, not tied to one phase). Under `Approvals: prod-only`, the prod-only exception in contract rule 9.7 covers no apply in this version, so every apply keeps every step, whether its target is prod or non-prod.
+This runs whenever DevOps produces a plan against a real environment (not a local lint/validate), whether that happens during Release readiness, an ad hoc infra task, or anywhere else (it is a standing gate, not tied to one phase). Under `Approvals: prod-only`, the prod-only exception in contract rule 9.7 removes only the user's yes for a non-prod apply, never the reviewed plan: every apply keeps every other step, whether its target is prod or non-prod.
 
 1. Delegate to **DevOps**: produce the plan and self-review it (DevOps agent file, "Infrastructure apply gate").
 2. Once DevOps has a self-reviewed plan, delegate the same plan **in parallel** to the **Architect** (deployment-model/structure review) and **FinOps** (cost review).
@@ -197,7 +197,7 @@ Binding constraints for every agent. Changed only with the user's agreement.
 - GitHub access: auto (default) | gh | mcp
 - Status cadence: event-driven (default) | every N minutes | off
 - Auto-compact: <percent of context, e.g. 30>
-- Approvals: prod-only | all   (default all)
+- Approvals: prod-only | all   (default prod-only)
 - Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*   (init default; add dir:infra/prod, workspace:prod, cmd:`./scripts/promote prod`; kinds: branch, tag, dir, workspace, cmd; entries separated by commas; no prose)
 - Non-prod targets: branch:*   (init default; also dir:infra/dev, workspace:dev; a literal branch:<name> for a confirmed shared non-prod branch)
 - Business checks: (optional) one sub-bullet per check: `  - <name>: \`<command>\``

@@ -83,7 +83,7 @@ class DevOpsRulesTests(RuleLineTestCase):
 
     def test_hard_rule_frees_a_non_prod_deploy_but_never_an_apply(self):
         self.assertRuleLine(DEVOPS, "**Never** run `apply`", [
-            "contract rule 9.7", "Every `apply` still needs the user's quoted approval in this version",
+            "contract rule 9.7", "An `apply` to a folder the facts list as non-prod needs the same two quoted lines",
             "delegation that quotes the `Approvals: prod-only` and `Non-prod targets:` facts lines",
             "Prod targets, and any target the facts do not list, still need the user's quoted approval"])
 

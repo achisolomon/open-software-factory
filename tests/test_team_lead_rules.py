@@ -46,14 +46,20 @@ class TeamLeadRulesTests(unittest.TestCase):
         self.assertIn("Never let an agent push to a shared branch", guardian)
         self.assertIn("without the user's explicit approval for that specific action, except the non-prod steps", guardian)
 
-    def test_resume_writes_all_only_when_approvals_line_missing_and_never_prod_only(self):
+    def test_migration_writes_prod_only_only_when_prod_targets_are_known(self):
         self.assert_on_line("Migrate the approvals facts", [
-            "Write `Approvals: all` only when the `Approvals` line is missing",
-            "never write `prod-only` in a migration",
-            "keep an existing `Approvals` line as it is, `prod-only` included",
+            "Keep an existing `Approvals` line as it is",
+            "a missing line gets `Approvals: prod-only` only if the prod targets are known",
+            "else `Approvals: all` and one question",
             "first task-branch commit", "no separate push",
         ])
-        self.assertNotIn("Set `Approvals: prod-only` only when", self.line_with("Migrate the approvals facts"))
+        self.assertNotIn("never write `prod-only` in a migration", self.line_with("Migrate the approvals facts"))
+
+    def test_prod_only_is_the_default_with_the_owner_words(self):
+        self.assert_on_line("**Approvals: prod-only.**", [
+            "This is the default: a missing `Approvals` line means `prod-only` when `Prod targets` is parseable, else everything is prod",
+            "owner's words of 2026-12-05", "quote them in the next status",
+        ])
 
     def test_resume_repairs_bad_targets_without_touching_approvals(self):
         self.assert_on_line("Migrate the approvals facts", [
@@ -75,15 +81,15 @@ class TeamLeadRulesTests(unittest.TestCase):
             "`gh repo view --json defaultBranchRef`", "a default branch named `stable` is prod",
         ])
 
-    def test_no_apply_is_freed_by_prod_only(self):
+    def test_only_prod_and_unlisted_applies_still_ask(self):
         line = self.line_with("**Approvals: prod-only.**")
-        self.assertNotIn("non-prod infra apply", line)
-        self.assertIn("every infrastructure apply (the hook asks on each one in this version)", line)
+        self.assertIn("every prod apply and every apply to a target the facts do not list as non-prod", line)
+        self.assertNotIn("every infrastructure apply", line)
 
     def test_migration_is_marked_and_announced_once(self):
         self.assert_on_line("Migrate the approvals facts", [
             "mark the migrated lines with a comment `by: migration` so they are not mistaken for owner words",
-            "tell the owner once in the next status that `Approvals: prod-only` is an opt-in they can turn on",
+            "tell the owner once in the next status that `prod-only` is now the default and `all` is the opt-out",
         ])
 
     def test_facts_read_from_default_branch_never_unmerged_edit(self):
