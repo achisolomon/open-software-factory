@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Daily retro digest: one HTML mail with the KPI scorecard by group, a trend chart per group, and the full report.
 
-  retro-digest build [--day D]            write <state>/digest/<D>/digest.json and digest.html from the day's scans
+  retro-digest build [--day D]            write <state>/digest/<D>/digest.html from the KPI store (kpi_store.py) and the
+                                          day's reports
   retro-digest preview [--day D] [--out F]  write the HTML to <state>/digest/preview.html (or F) and print that path.
                                           Sends nothing and reads no Keychain: this is what the owner looks at first
   retro-digest send [--now]               mail the digest. Does nothing (exit 0) unless "email.enabled" is true in
@@ -30,6 +31,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import overlay  # noqa: E402
+import kpi_store  # noqa: E402
 import retro_kpi  # noqa: E402
 from retro_scrub import scrub_patterns, scrub_text  # noqa: E402
 
@@ -39,7 +41,6 @@ SMTP_HOST, SMTP_PORT, SMTP_TIMEOUT = "smtp.gmail.com", 465, 60
 CHART_POINTS = 14
 CHART_HEIGHT_PX = 40
 NOT_MEASURED = "n/m"
-SKIP_JSON = {"due.json", "fixes.json"}
 SETUP = """Owner setup for the daily digest, once. Each step is yours; no agent runs them.
 1. Run `retro-digest preview`, open the HTML it prints and say yes (or what to change).
 2. In the Google account that sends: turn on 2-step verification and create an app password named for the factory.
@@ -57,31 +58,25 @@ def log(state, message):
         out.write(f"retro-digest: {message}\n")
 
 
-def read_json(path):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+def day_of(record):
+    """The day (YYYY-MM-DD) a record's window ended, or None."""
+    day = str(record.get("until"))[:10]
+    return day if DAY.fullmatch(day) else None
 
 
-def data_days(state):
-    """Days under <state>/retros/ that hold at least one scan file, oldest first."""
-    root = state / overlay.RUNS_DIR
-    return sorted(d.name for d in root.iterdir() if d.is_dir() and DAY.fullmatch(d.name) and day_scans(state, d.name)) \
-        if root.is_dir() else []
+def store_days():
+    """Days that have KPI records in the store, oldest first."""
+    return sorted({d for d in map(day_of, kpi_store.read()) if d})
 
 
-def day_scans(state, day):
-    """The newest scan of each project of the day: JSON files with a scorecard in <day>/*/."""
+def day_rows(records, day):
+    """(groups, whys) of the day's newest record of each project: the store is the one source (RT-015)."""
     newest = {}
-    for path in (state / overlay.RUNS_DIR / day).glob("*/*.json"):
-        scan = read_json(path)
-        if path.name in SKIP_JSON or not isinstance(scan, dict) or not isinstance(scan.get("scorecard"), dict):
-            continue
-        key = scan.get("project") or str(path)
-        if key not in newest or path.stat().st_mtime > newest[key][0]:
-            newest[key] = (path.stat().st_mtime, scan)
-    return [scan for _t, scan in newest.values()]
+    for record in records:
+        slug = record.get("project_slug")
+        if day_of(record) == day and (slug not in newest or str(record.get("at")) >= str(newest[slug].get("at"))):
+            newest[slug] = record
+    return [(r["groups"], r.get("whys") or {}) for r in newest.values()]
 
 
 def combine(values, how):
@@ -99,7 +94,7 @@ def aggregate(rows):
     for group, _title, kpis in retro_kpi.KPI_GROUPS:
         groups[group] = {}
         for key, _label, how in kpis:
-            groups[group][key] = combine([g[group][key] for g, _w in rows], how)
+            groups[group][key] = combine([(g.get(group) or {}).get(key) for g, _w in rows], how)
             if groups[group][key] is None:
                 whys[key] = next((w[key] for _g, w in rows if key in w), NOT_MEASURED)
     return groups, whys
@@ -111,10 +106,10 @@ def snapshot(day, rows):
 
 
 def load_periods(state, day):
-    """(snapshots of earlier days oldest first, this day's snapshot): the earlier ones are the saved digest.json files."""
-    earlier = [s for s in (read_json(p) for p in sorted((state / "digest").glob("*/digest.json")))
-               if isinstance(s, dict) and str(s.get("day")) < day][-(CHART_POINTS - 1):]
-    return earlier, snapshot(day, [retro_kpi.groups_of(scan) for scan in day_scans(state, day)])
+    """(snapshots of earlier days oldest first, this day's snapshot), all read from kpi_store."""
+    records = list(kpi_store.read())
+    days = sorted({d for d in map(day_of, records) if d and d < day})[-(CHART_POINTS - 1):]
+    return [snapshot(d, day_rows(records, d)) for d in days], snapshot(day, day_rows(records, day))
 
 
 def report_texts(state, day):
@@ -212,7 +207,6 @@ def cmd_build(state, day):
     snap, page, _plain = render(state, day)
     folder = state / "digest" / day
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "digest.json").write_text(json.dumps(snap, indent=1) + "\n", encoding="utf-8")
     (folder / "digest.html").write_text(page, encoding="utf-8")
     return folder / "digest.html"
 
@@ -258,7 +252,7 @@ def cmd_send(state, now):
     if not isinstance(sender, str) or not isinstance(recipients, list) or not recipients:
         log(state, "send refused: email settings need from and to")
         return 1
-    days = data_days(state)
+    days = store_days()
     day = days[-1] if days else None
     if not day or (not now and day != datetime.date.today().isoformat()):
         return 0
@@ -298,7 +292,7 @@ def main(argv=None):
     state = overlay.state_dir()
     if a.cmd == "send":
         return cmd_send(state, a.now)
-    day = a.day or next(iter(data_days(state)[::-1]), None)
+    day = a.day or next(iter(store_days()[::-1]), None)
     if not day or not DAY.fullmatch(day):
         print("retro-digest: no retro data to build from", file=sys.stderr)
         return 1

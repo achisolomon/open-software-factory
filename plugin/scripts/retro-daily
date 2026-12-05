@@ -328,10 +328,23 @@ def run_agent(root, state, run_dir, project, slug, log):
     return scrub_report(root, run_dir, slug, log) if is_report_only(project) else None
 
 
+def store_kpis(root, run_dir, slug, log):
+    """Append the run's scorecard to the KPI store (RT-015). A failure is one log line, never a failed retro."""
+    cmd = [sys.executable, str(root / "scripts" / "kpi_store.py"), "append", "--scan", str(run_dir / f"{slug}.json"),
+           "--kind", "daily"]
+    with open(log, "a", encoding="utf-8") as out:
+        run = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, timeout=SCAN_TIMEOUT)
+        if run.returncode:
+            out.write(f"retro: kpi store append failed for {slug}: exit {run.returncode}\n")
+
+
 def run_project(root, state, run_dir, project, slug, log):
     """run_agent(), but an unexpected error ends only this project: its type goes to the log, the others still run."""
     try:
-        return run_agent(root, state, run_dir, project, slug, log)
+        word = run_agent(root, state, run_dir, project, slug, log)
+        if not word:
+            store_kpis(root, run_dir, slug, log)
+        return word
     except Exception as err:  # noqa: BLE001 - see docstring
         with open(log, "a", encoding="utf-8") as out:
             out.write(f"retro: {type(err).__name__} while running {slug}\n")

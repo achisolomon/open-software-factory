@@ -46,9 +46,10 @@ class DigestTestCase(unittest.TestCase):
         self.addCleanup(self.password.stop)
 
     def put_scan(self, slug, scan_, day=DAY):
-        folder = self.state / "retros" / day / slug
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / f"{slug}.json").write_text(json.dumps(scan_))
+        """The scan's KPI record in the store: the digest reads the store only (RT-015)."""
+        window = {"since": f"{day}T00:00:00+00:00", "until": f"{day}T10:00:00+00:00"}
+        kpi_store = self.digest.kpi_store
+        kpi_store.append(kpi_store.make_record(dict(scan_, window=window), "daily"))
 
     def put_report(self, text, day=DAY):
         folder = self.state / "retros" / day / "cross-project"
@@ -56,10 +57,7 @@ class DigestTestCase(unittest.TestCase):
         (folder / "retro.md").write_text(text)
 
     def put_earlier_digest(self):
-        folder = self.state / "digest" / EARLIER
-        folder.mkdir(parents=True)
-        snap = self.digest.snapshot(EARLIER, [self.digest.retro_kpi.groups_of(scan("/p/a", 20.0))])
-        (folder / "digest.json").write_text(json.dumps(snap))
+        self.put_scan("a", scan("/p/a", 20.0), EARLIER)
 
     def settings(self, data):
         (self.state / "retro-settings.json").write_text(json.dumps(data))
@@ -76,10 +74,10 @@ class DigestTestCase(unittest.TestCase):
 class PreviewAndHtmlTests(DigestTestCase):
     def setUp(self):
         super().setUp()
+        self.put_earlier_digest()
         self.put_scan("a", scan("/p/a", 10.0))
         self.put_scan("b", scan("/p/b", 5.0))
         self.put_report("# Report\nAll fine.")
-        self.put_earlier_digest()
 
     def test_preview_writes_one_html_file_and_uses_no_mail_no_keychain_no_subprocess(self):
         out = self.state / "out.html"
@@ -103,7 +101,8 @@ class PreviewAndHtmlTests(DigestTestCase):
         self.assertIn("n/m (not measured)", page)
 
     def test_first_digest_says_so_when_there_is_no_earlier_period(self):
-        (self.state / "digest" / EARLIER / "digest.json").unlink()
+        (self.state / "kpi" / "history.jsonl").write_text("")
+        self.put_scan("a", scan("/p/a", 10.0))
         self.assertIn("first digest", self.page())
 
     def test_html_holds_no_svg_image_script_url_link_or_address(self):
@@ -186,6 +185,18 @@ class DailyLauncherTests(unittest.TestCase):
             with mock.patch.object(daily.subprocess, "run", side_effect=OSError("no")):
                 self.assertIsNone(daily.run_digest(Path(tmp), log))
             self.assertEqual(log.read_text(), "retro: digest build failed: OSError\n")
+
+    def test_a_good_run_appends_its_scan_to_the_kpi_store_and_a_store_failure_changes_no_result(self):
+        daily = load("retro-daily")
+        with tempfile.TemporaryDirectory() as tmp:
+            log, run_dir = Path(tmp) / "retro.log", Path(tmp) / "run"
+            failed = mock.Mock(returncode=1)
+            with mock.patch.object(daily, "run_agent", return_value=None), \
+                    mock.patch.object(daily.subprocess, "run", return_value=failed) as run:
+                self.assertIsNone(daily.run_project(Path(tmp), Path(tmp), run_dir, {}, "alpha", log))
+            command = run.call_args[0][0]
+            self.assertEqual([Path(command[1]).name, *command[2:4]], ["kpi_store.py", "append", "--scan"])
+            self.assertIn("kpi store append failed for alpha", log.read_text())
 
     def test_setup_prints_the_owner_steps_with_placeholders_only(self):
         digest = load("retro-digest")
