@@ -592,6 +592,10 @@ class BandingTest(unittest.TestCase):
             ("promql comment", "0.8 unless shop_disk_used_ratio > 0.9", "0.8 # c unless shop_disk_used_ratio > 0.9"),
             ("unclosed quote", "0.8 unless shop_disk_used_ratio > 0.9", 'x{a=\\"} > 0.8 unless y'),
             ("unicode escape", "0.8 unless", "0.8 \\u0075nless"),
+            ("three comparisons", "0.8 unless shop_disk_used_ratio > 0.9", "0.8 unless shop_disk_used_ratio > 0.9 unless shop_disk_used_ratio > 0.95"),
+            ("backtick", "0.8 unless shop_disk_used_ratio > 0.9", "0.8 unless shop_disk_used_ratio{a=`y`} > 0.9"),
+            ("hash comment", "0.8 unless shop_disk_used_ratio > 0.9", "0.8 unless shop_disk_used_ratio # c > 0.9"),
+            ("no expression", "shop_disk_used_ratio > 0.8 unless shop_disk_used_ratio > 0.9", "> 0.8 unless > 0.9"),
         ):
             with self.subTest(shape=name):
                 result = self.lint_text(base.replace(old, new, 1))
@@ -637,6 +641,14 @@ class BandingTest(unittest.TestCase):
             ("and", '"s > 0.8 and s > 0 unless s > 0.9"'),
             ("or in the expression", '"s or s > 0.8 unless s > 0.9"'),
             ("and in the expression", '"s and s > 0.8 unless s > 0.9"'),
+            # #686 and #670: a set operator glued to a bracket or a name is still the operator in PromQL.
+            ("or glued to a bracket", '"s or(vector(1)) > 0.8 unless s > 0.9"'),
+            ("or between brackets", '"(s)or(b) > 0.8 unless s > 0.9"'),
+            ("or after a call", '"sum(a)or(b) > 0.8 unless s > 0.9"'),
+            ("and glued to a bracket", '"s and(b) > 0.8 unless s > 0.9"'),
+            ("unless glued inside the expression", '"s unless(b) > 0.8 unless s > 0.9"'),
+            ("upper case OR", '"s OR s > 0.8 unless s > 0.9"'),
+            ("upper case AND between brackets", '"(s)AND(b) > 0.8 unless s > 0.9"'),
         ):
             with self.subTest(shape=name):
                 result = self.lint_text(self.unless_family(query.replace("s >", "shop_disk_used_ratio >"), *self.UNLESS_QUERIES[1:]))
@@ -660,6 +672,23 @@ class BandingTest(unittest.TestCase):
     def test_the_greater_or_equal_chain_is_the_form_too(self):
         text = fixture_text("good--AS-5d--three-levels-unless").replace(" > 0.", " >= 0.")
         self.assertEqual(self.lint_text(text).returncode, EXIT_OK)
+
+    def test_names_that_contain_a_set_operator_as_a_substring_are_still_the_form(self):
+        # #686: the expression is split on non-name characters, so a name or a quoted label value with `or` in it must pass.
+        for name, expression in (
+            ("order", "shop_order_total"),
+            ("unless in a name", "unless_total"),
+            ("and in a name", "band_x:android"),
+            ("hyphen and or in label values", 'shop_disk_used_ratio{job=\\"a-b\\",kind=\\"or\\"}'),
+        ):
+            with self.subTest(name=name):
+                text = fixture_text("good--AS-5d--three-levels-unless").replace("shop_disk_used_ratio", expression)
+                self.assertEqual(self.lint_text(text).returncode, EXIT_OK)
+
+    def test_a_metric_name_is_case_sensitive_so_two_cases_are_two_expressions(self):
+        text = fixture_text("good--AS-5d--three-levels-unless").replace(
+            "shop_disk_used_ratio > 0.8 unless shop_disk_used_ratio > 0.9", "Shop_disk_used_ratio > 0.8 unless Shop_disk_used_ratio > 0.9")
+        self.assertIn("different expressions", self.lint_text(text).stdout)
 
     def test_an_expression_with_spaces_inside_it_is_compared_word_by_word(self):
         spaced = fixture_text("good--AS-5d--three-levels-unless").replace("shop_disk_used_ratio", "rate(x[5m])  / y")

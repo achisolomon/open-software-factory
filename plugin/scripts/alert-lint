@@ -784,8 +784,10 @@ def _marker_text(markers):
     return text
 
 
-# Words that make a PromQL expression more than one comparison: a set operator, a vector-matching or bool modifier, or another comparison.
-PROMQL_BREAKERS = {"or", "and", "unless", "bool", "on", "ignoring", "group_left", "group_right", ">", ">=", "<", "<=", "==", "!="}
+# The PromQL set operators: `a or b unless c` is `a or (b unless c)`, so one of them inside the expression opens a level the unless does not exclude.
+PROMQL_SET_OPERATORS = {"or", "and", "unless"}
+# A PromQL name is letters, digits, `_` and `:`; any other character ends a word, so `)or(` and `unless(` are seen.
+NAME_PIECE = re.compile(r"[A-Za-z0-9_:]+")
 
 
 def _threshold_side(tokens):
@@ -794,7 +796,10 @@ def _threshold_side(tokens):
     if len(words) < 3 or words[-2] not in (">", ">=") or not NUMBER.fullmatch(words[-1]):
         return None
     expression = tuple(words[:-2])
-    if any(word[0] != '"' and word.lower() in PROMQL_BREAKERS for word in expression):
+    # A quoted label value is data, not syntax. shortcut: `bool`, `on(` and other comparisons are read as part of E, since
+    # every level shares E and they cannot make two levels open together.
+    pieces = (piece.lower() for word in expression if word[0] != '"' for piece in NAME_PIECE.findall(word))
+    if any(piece in PROMQL_SET_OPERATORS for piece in pieces):
         return None
     return expression, words[-2], float(words[-1])
 
