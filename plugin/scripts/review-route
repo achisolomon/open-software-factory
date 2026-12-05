@@ -25,13 +25,19 @@ migrations, agent instruction files, a deleted guard, a change to the alert lint
 allowlist or script) and a deep route always make Security `required`, whatever the roster says.
 SRE (default per-task) runs on alert resources and attributes, paths under docs/operations/alerts/
 and the `route.paths` and `route.lines` regexes of docs/operations/alerts/config.json (or
---alerts-config PATH). A missing config adds nothing; a present but invalid one (bad JSON, a
-non-list value, a bad or over-long regex) makes SRE soft-required and is named in reasons.
+--alerts-config PATH; an empty PATH is a usage error, exit 2). A missing config adds nothing; a
+present but invalid one (bad JSON, a non-list value, a bad or over-long regex, not a regular file,
+over 64 KB) makes SRE soft-required and is named in reasons. When the config is itself in the diff,
+its patterns come from the merge base (none in --changes-json mode), and the config path is a hard
+Security trigger. All config regexes share a 2 s budget; running out makes SRE soft-required
+("alerts config regex timed out").
 """
 
 import json
 import os
 import re
+import signal
+import stat
 import subprocess
 import sys
 
@@ -42,18 +48,21 @@ DEFAULT_ROSTER = {"security": "per-epic", "ux": "per-epic", "finops": "off", "de
 MAX_UNTRACKED_BYTES = 1_000_000
 ALERTS_CONFIG = os.path.join("docs", "operations", "alerts", "config.json")
 MAX_PATTERN_CHARS = 200  # config regex cap (design 6)
-MAX_LINE_CHARS = 2000  # config regexes see only this much of a line (design 6)
+MAX_LINE_CHARS = 2000  # config regexes see only this much of a line or path (design 6)
+MAX_CONFIG_BYTES = 64 * 1024
+# The caps above do not bound backtracking, so all config-regex matching shares one wall-clock budget.
+REGEX_BUDGET_SECONDS = 2.0
 
 # Alert resources and the attributes whose in-place edit changes when an alert fires: SRE reviews them.
 SRE_LINE = re.compile(
     r"google_monitoring_alert_policy|google_billing_budget|google_logging_metric|aws_cloudwatch_metric_alarm"
-    r"|^\s*(-\s*)?alert\s*:|threshold_value|condition_threshold|notification_channels|alert_strategy"
+    r"|^[ \t]*(-[ \t]*)?alert[ \t]*:|threshold_value|condition_threshold|notification_channels|alert_strategy"
     r"|notification_rate_limit|\[P\d\]",
     re.M,
 )
 SRE_PATH = re.compile(r"(^|/)docs/operations/alerts/")
 # The lint's own config, allowlist and code decide what the lint accepts: a change is a hard Security trigger.
-ALERT_LINT_PATH = re.compile(r"(^|/)docs/operations/alerts/(config\.json|lint-allowlist\.txt)$|(^|/)alert-lint(\.[^/]*)?$")
+ALERT_LINT_PATH = re.compile(r"(^|/)docs/operations/alerts/(config\.json|lint-allowlist\.txt)$|(^|/)alert[-_]lint(\.[^/]*)?(/|$)")
 
 # In a path, or on a removed line (a deleted guard), these words are a hard security trigger.
 SECURITY_WORDS = re.compile(
@@ -175,23 +184,52 @@ def line_rules(path, added, removed):
 def read_alert_routes(path):
     """(path regexes, line regexes, problems) from the alerts config `route` block.
 
-    A missing file is fine: only the built-in SRE triggers run. A present file that is unreadable or
-    invalid, a non-list value, a bad regex or a pattern over MAX_PATTERN_CHARS is skipped and named in
-    problems, so the route fails toward review.
+    A missing file is fine: only the built-in SRE triggers run. A present file that is not a regular
+    file, is over MAX_CONFIG_BYTES, is unreadable or invalid, holds a non-list value, a bad regex or a
+    pattern over MAX_PATTERN_CHARS is named in problems, so the route fails toward review.
     """
     try:
-        with open(path, encoding="utf-8") as fh:
-            config = json.load(fh)
+        info = os.lstat(path)
     except FileNotFoundError:
         return [], [], []
+    except OSError as exc:
+        return [], [], [f"unreadable ({type(exc).__name__})"]
+    if not stat.S_ISREG(info.st_mode):  # a symlink, pipe or device is never opened
+        return [], [], ["not a regular file"]
+    if info.st_size > MAX_CONFIG_BYTES:
+        return [], [], [f"larger than {MAX_CONFIG_BYTES} bytes"]
+    try:
+        with open(path, "rb") as fh:
+            text = fh.read(MAX_CONFIG_BYTES + 1).decode("utf-8")
     except (OSError, ValueError) as exc:
         return [], [], [f"unreadable ({type(exc).__name__})"]
-    block = config.get("route", {}) if isinstance(config, dict) else None
-    if not isinstance(block, dict):
-        return [], [], ["route is not an object"]
-    problems = []
-    compiled = [compile_patterns(block.get(key, []), key, problems) for key in ("paths", "lines")]
-    return compiled[0], compiled[1], problems
+    return parse_alert_routes(text)
+
+
+def base_alert_routes(base, config_rel):
+    """The same, read from the merge base: a diff that edits the config must not run its own patterns."""
+    try:
+        top = git(["rev-parse", "--show-toplevel"]).strip()
+        merge_base = git(["merge-base", base, "HEAD"], top).strip()
+        text = git(["show", f"{merge_base}:{config_rel}"], top)
+    except (OSError, subprocess.CalledProcessError):
+        return [], [], []  # no config at the base: built-in triggers only
+    if len(text.encode("utf-8", "replace")) > MAX_CONFIG_BYTES:
+        return [], [], [f"larger than {MAX_CONFIG_BYTES} bytes"]
+    return parse_alert_routes(text)
+
+
+def parse_alert_routes(text):
+    try:
+        config = json.loads(text)
+        block = config.get("route", {}) if isinstance(config, dict) else None
+        if not isinstance(block, dict):
+            return [], [], ["route is not an object"]
+        problems = []
+        compiled = [compile_patterns(block.get(key, []), key, problems) for key in ("paths", "lines")]
+        return compiled[0], compiled[1], problems
+    except Exception as exc:  # hostile config text must never crash routing; the problem sends it to review
+        return [], [], [f"unreadable ({type(exc).__name__})"]
 
 
 def compile_patterns(value, key, problems):
@@ -205,15 +243,39 @@ def compile_patterns(value, key, problems):
             continue
         try:
             patterns.append(re.compile(text))
-        except re.error:
+        except Exception:  # re.error, but also OverflowError and RecursionError on hostile patterns
             problems.append(f"route.{key} has a bad regex")
     return patterns
 
 
-def sre_line_hit(lines, line_patterns):
-    text = "\n".join(lines)
-    capped = [line[:MAX_LINE_CHARS] for line in lines]
-    return bool(SRE_LINE.search(text)) or any(p.search(line) for p in line_patterns for line in capped)
+class RegexBudgetExceeded(Exception):
+    pass
+
+
+def config_regex_hits(changes, path_patterns, line_patterns):
+    """(indexes of changes the config regexes match, whether the shared time budget ran out)."""
+    hits = set()
+    # shortcut: no wall-clock budget where signal.setitimer is missing (Windows), upgrade with a worker process.
+    timed = bool(path_patterns or line_patterns) and hasattr(signal, "setitimer")
+    if timed:
+        def expire(signum, frame):
+            raise RegexBudgetExceeded()
+        previous = signal.signal(signal.SIGALRM, expire)
+        signal.setitimer(signal.ITIMER_REAL, REGEX_BUDGET_SECONDS)
+    try:
+        for index, change in enumerate(changes):
+            paths = [p[:MAX_LINE_CHARS] for p in (change["path"], change["old_path"]) if p]
+            lines = [line[:MAX_LINE_CHARS] for line in change["added"] + change["removed"]]
+            if (any(p.search(path) for p in path_patterns for path in paths)
+                    or any(p.search(line) for p in line_patterns for line in lines)):
+                hits.add(index)
+    except RegexBudgetExceeded:
+        return hits, True
+    finally:
+        if timed:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+    return hits, False
 
 
 def read_roster(path):
@@ -232,9 +294,10 @@ def read_roster(path):
     return roster
 
 
-def route(changes, problems, roster=None, alert_routes=((), (), ())):
+def route(changes, problems, roster=None, alert_routes=((), (), ()), config_rel=None):
     roster = roster or dict(DEFAULT_ROSTER)
     route_paths, route_lines, config_problems = alert_routes
+    config_hits, regex_timed_out = config_regex_hits(changes, route_paths, route_lines)
     hard, soft = set(), set()
     reasons, deep = [], False
 
@@ -254,21 +317,23 @@ def route(changes, problems, roster=None, alert_routes=((), (), ())):
 
     if not changes and not problems:
         add("unresolved", "(empty diff)")
-    for change in changes:
+    for index, change in enumerate(changes):
         paths = list(dict.fromkeys(p for p in (change["path"], change["old_path"]) if p))
         if all(GENERATED_PATH.search(p.lower()) for p in paths):
             continue
         for path in paths:
             for rule in path_rules(path):
                 add(rule, path)
-            if any(p.search(path) for p in route_paths):
-                add("sre", path)
+            if config_rel and path.lower() == config_rel.lower():
+                add("security", path)  # the config in use decides what the lint accepts
         for rule in line_rules(paths[0], change["added"], change["removed"]):
             add(rule, paths[0])
-        if sre_line_hit(change["added"] + change["removed"], route_lines):
+        if index in config_hits or SRE_LINE.search("\n".join(change["added"] + change["removed"])):
             add("sre", paths[0])
         if change["incomplete"]:
             add("unresolved", paths[0])
+    if regex_timed_out:
+        add("sre", "alerts config regex timed out")
     for problem in config_problems:  # the roster still decides how soon SRE runs
         add("sre", f"alerts config invalid: {problem}")
     for problem in problems:  # the diff itself could not be read: every reviewer, deep
@@ -399,19 +464,27 @@ def main(argv):
         return 0
     facts, argv = pop_option(argv, "--facts")
     alerts_config, argv = pop_option(argv, "--alerts-config")
-    if facts is None or alerts_config is None:
-        try:
-            top = git(["rev-parse", "--show-toplevel"]).strip()
-        except (OSError, subprocess.CalledProcessError):
-            top = os.getcwd()
-        facts = os.path.join(top, "docs", "architecture", "project-facts.md") if facts is None else facts
-        alerts_config = os.path.join(top, ALERTS_CONFIG) if alerts_config is None else alerts_config
-    if "--changes-json" in argv:
-        changes, problems = changes_from_json(sys.stdin.read())
+    if alerts_config == "":
+        print("review-route: --alerts-config needs a path", file=sys.stderr)
+        return 2
+    try:
+        top = git(["rev-parse", "--show-toplevel"]).strip()
+    except (OSError, subprocess.CalledProcessError):
+        top = os.getcwd()
+    facts = os.path.join(top, "docs", "architecture", "project-facts.md") if facts is None else facts
+    alerts_config = os.path.join(top, ALERTS_CONFIG) if alerts_config is None else alerts_config
+    config_rel = os.path.relpath(alerts_config, top).replace(os.sep, "/")
+    json_mode = "--changes-json" in argv
+    base = next((a for a in argv if not a.startswith("-")), "main")
+    changes, problems = changes_from_json(sys.stdin.read()) if json_mode else changes_from_git(base)
+    config_in_diff = any(config_rel.lower() in (c["path"].lower(), c["old_path"].lower()) for c in changes)
+    if not config_in_diff:
+        alert_routes = read_alert_routes(alerts_config)
+    elif json_mode:  # no base to read from: built-in triggers only
+        alert_routes = ([], [], [])
     else:
-        base = next((a for a in argv if not a.startswith("-")), "main")
-        changes, problems = changes_from_git(base)
-    print(json.dumps(route(changes, problems, read_roster(facts), read_alert_routes(alerts_config))))
+        alert_routes = base_alert_routes(base, config_rel)
+    print(json.dumps(route(changes, problems, read_roster(facts), alert_routes, config_rel)))
     return 0
 
 
