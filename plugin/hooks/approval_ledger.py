@@ -252,7 +252,7 @@ def covers(entry, folder):
 
 
 def unguarded_folders():
-    """The ledger folders (approvals, overlay) that the user settings do not deny to a sandboxed Bash call. A sandboxed
+    """The ledger folders (approvals) that the user settings do not deny to a sandboxed Bash call. A sandboxed
     agent that can write the ledger can forge an approval, so the hook does nothing until this list is empty."""
     entries, state = deny_write_entries(), state_dir()
     return [state / name for name in GUARDED_FOLDERS if not any(covers(entry, state / name) for entry in entries)]
@@ -607,8 +607,11 @@ def excluded_command(command, cwd):
 
 
 def sandbox_enabled(cwd):
-    """False when any settings source sets sandbox.enabled to false, or a source cannot be read (RT-008 #445)."""
+    """True only when a user or managed settings file sets sandbox.enabled to true and no source sets anything else.
+    Claude Code's default is off, so a missing key, a string like "false" and an unreadable source all count as off
+    (RT-008 #445). A project file cannot turn it on: an agent can write it."""
     files, _ = settings_sources(cwd)
+    trusted, on = trusted_settings_files(), False
     for file in files:
         try:
             data = json.loads(file.read_text())
@@ -617,17 +620,26 @@ def sandbox_enabled(cwd):
         except (OSError, ValueError):
             return False
         sandbox = data.get("sandbox") if isinstance(data, dict) else None
-        if isinstance(sandbox, dict) and sandbox.get("enabled") is False:
+        if not isinstance(sandbox, dict) or "enabled" not in sandbox:
+            continue
+        if sandbox["enabled"] is not True:
             return False
-    return True
+        on = on or file in trusted
+    return on
 
 
-def git_dir_is_pointer(words, cwd):
-    """True when the repo that git would use has a `.git` file (a pointer to a git dir elsewhere) and not a folder."""
-    folder = next((words[i + 1] for i in range(1, len(words) - 1) if words[i] == "-C"), "")
-    start = Path(os.path.realpath(os.path.join(cwd, folder)))
+def git_dir_is_plain(words, cwd):
+    """True when git, run with these words, uses one real `.git` folder as both git dir and common dir: one -C at most,
+    the nearest `.git` a folder that is not a link, with no `commondir` file in it (RT-008 #457). A `.git` file, a
+    link or a commondir sends git to a config file elsewhere, which no hash covers."""
+    folders = [words[i + 1] for i in range(1, len(words) - 1) if words[i] == "-C"]
+    if words.count("-C") > 1 or len(folders) != words.count("-C"):
+        return False
+    start = Path(os.path.realpath(os.path.join(cwd, *folders)))
     entry = next((p / ".git" for p in (start, *start.parents) if os.path.lexists(p / ".git")), None)
-    return entry is not None and not entry.is_dir()
+    if entry is None:
+        return True  # no repo: git fails, it loads no repo config
+    return entry.is_dir() and not entry.is_symlink() and not os.path.lexists(entry / "commondir")
 
 
 def names_config_file(name, words, cwd):
@@ -639,7 +651,7 @@ def names_config_file(name, words, cwd):
         return any(a == "--config" or a.startswith("--config=") or re.match(r"-[^-]*K", a) for a in args)
     if name == "gcloud":
         return any(a == "--flags-file" or a.startswith("--flags-file=") for a in args)
-    return name == "git" and git_dir_is_pointer(words, cwd)
+    return name == "git" and not git_dir_is_plain(words, cwd)
 
 
 def runs_no_project_code(name, words, cwd):
@@ -864,12 +876,18 @@ def settings_sources(cwd):
     extra = [main] if not main.startswith("dir:") else []
     extra += [os.environ["CLAUDE_PROJECT_DIR"]] if os.environ.get("CLAUDE_PROJECT_DIR") else []
     roots += [Path(p) for p in extra if Path(p) not in roots]
-    files = [home / ".claude" / "settings.json" for home in (home_dir(), Path.home())]
-    for base in MANAGED_DIRS:
-        files += [base / "managed-settings.json", *sorted((base / "managed-settings.d").glob("*.json"))]
+    files = trusted_settings_files()
     for root in roots:
         files += [root / ".claude" / "settings.json", root / ".claude" / "settings.local.json"]
     return list(dict.fromkeys(files)), roots
+
+
+def trusted_settings_files():
+    """The user and managed settings files: the ones an agent cannot write."""
+    files = [home / ".claude" / "settings.json" for home in (home_dir(), Path.home())]
+    for base in MANAGED_DIRS:
+        files += [base / "managed-settings.json", *sorted((base / "managed-settings.d").glob("*.json"))]
+    return list(dict.fromkeys(files))
 
 
 def bash_rule_matches(spec, texts):
@@ -1217,6 +1235,8 @@ def cmd_check(args):
     print(f"approval-ledger version {VERSION}", file=sys.stderr)
     print("sandbox write deny lines for the ledger: " + ("missing, so the hook is inert (run `on` for the lines)"
                                                          if unguarded_folders() else "present"), file=sys.stderr)
+    print("sandbox: " + ("on" if sandbox_enabled(cwd) else "off (not enabled in user or managed settings)"),
+          file=sys.stderr)
     why = never_reason(payload, prefixes)
     if why:
         print(f"never: {why}")

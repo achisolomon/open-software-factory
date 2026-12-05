@@ -54,6 +54,8 @@ class LedgerCase(unittest.TestCase):
                         mock.patch.object(approval_ledger, "MANAGED_DIRS", [])):
             patcher.start()
             self.addCleanup(patcher.stop)
+        for name in DROPPED_ENV:  # patch.dict above restores them on cleanup
+            os.environ.pop(name, None)
         self.web, self.api = self.make_repo("acme-web", "web"), self.make_repo("acme-api", "api")
         self.env = {**{k: v for k, v in os.environ.items() if k not in DROPPED_ENV}, "HOME": str(self.home),
                     "SOFTWARE_FACTORY_HOME": str(self.state)}
@@ -61,9 +63,10 @@ class LedgerCase(unittest.TestCase):
         self.user_settings()
 
     def user_settings(self, guarded=True, **data):
-        """Write the user settings file. By default it carries the sandbox denyWrite lines the hook insists on."""
-        deny = {"sandbox": {"filesystem": {"denyWrite": ["~/.software-factory/approvals"]}}}
-        (self.home / ".claude" / "settings.json").write_text(json.dumps({**(deny if guarded else {}), **data}))
+        """Write the user settings file: sandbox on, and by default the denyWrite lines the hook insists on."""
+        deny = {"filesystem": {"denyWrite": ["~/.software-factory/approvals"]}} if guarded else {}
+        sandbox = {"enabled": True, **deny, **data.pop("sandbox", {})}
+        (self.home / ".claude" / "settings.json").write_text(json.dumps({**data, "sandbox": sandbox}))
 
     def make_repo(self, folder, name):
         repo = self.base / folder
@@ -747,6 +750,28 @@ class SandboxGuardTests(FixRoundCase):  # issue 434
         env = {**self.env, "TEST_MANAGED": str(managed)}
         self.assertEqual(self.behavior(self.request(self.bash("gh issue close 32 -R acme/web"), env=env)), "allow")
 
+    def test_a_narrower_or_string_prefix_entry_does_not_satisfy_the_guard(self):  # issue 458
+        self.seed_approved(self.bash(CLOSE))
+        for label, entries in (("child", ["~/.software-factory/approvals/pending"]),
+                               ("deeper child", ["~/.software-factory/approvals/x/y"]),
+                               ("string prefix", ["~/.software-factory/appro"]),
+                               ("longer name", ["~/.software-factory/approvalsX"]),
+                               ("absolute string prefix", [str(self.state / "approvalsX")]),
+                               ("sibling", ["~/.software-factory/overlay"])):
+            with self.subTest(label):
+                self.user_settings(guarded=False, **deny_write(*entries))
+                self.assertEqual(self.request(self.bash("gh issue close 31 -R acme/web")).stdout, "")
+                self.assertEqual(self.rows("auto"), [])
+
+    def test_a_managed_settings_d_file_satisfies_the_guard(self):
+        self.seed_approved(self.bash(CLOSE))
+        managed = self.base / "managed"
+        (managed / "managed-settings.d").mkdir(parents=True)
+        (managed / "managed-settings.d" / "10-x.json").write_text(json.dumps(deny_write("~/.software-factory")))
+        self.user_settings(guarded=False)
+        env = {**self.env, "TEST_MANAGED": str(managed)}
+        self.assertEqual(self.behavior(self.request(self.bash("gh issue close 31 -R acme/web"), env=env)), "allow")
+
     def test_removing_the_lines_between_request_and_ran_records_nothing(self):
         payload = self.bash(CLOSE)
         self.assertIsNone(self.behavior(self.request(payload)))
@@ -774,6 +799,19 @@ class SandboxOffTests(FixRoundCase):  # issue 435
             with self.subTest(command):
                 self.assertIsNone(self.shape_off(command))
 
+    def test_a_project_binary_named_like_a_safe_program_has_no_off_shape(self):  # issue 459
+        (self.web / "bin").mkdir()
+        (self.web / "bin" / "git").write_text("#!/bin/sh\n")
+        (self.web / "gh").write_text("#!/bin/sh\n")
+        for command in ("bin/git status", f"{self.web}/bin/git status", "./bin/git status", "./gh issue list", "./git log"):
+            with self.subTest(command):
+                self.assertIsNone(self.shape_off(command))
+                self.assertIsNotNone(self.shape_off(command, off=False))
+
+    def test_a_non_list_excluded_commands_counts_as_sandbox_off(self):
+        self.user_settings(sandbox={"excludedCommands": "make"})
+        self.assertIsNone(self.shape_of("Bash", {"command": "make test"}))
+
     def test_the_same_commands_keep_a_shape_inside_the_sandbox(self):
         for command in ("make test", "pytest", "docker compose up -d", "npm run test", "python3 -W x.py evil.py",
                         "node -r ./pre.js main.js"):
@@ -797,9 +835,8 @@ class SandboxOffTests(FixRoundCase):  # issue 435
         self.assertEqual(self.pending_rows(), [])
 
     def test_an_excluded_command_counts_as_sandbox_off(self):
-        (self.home / ".claude" / "settings.json").write_text(json.dumps(
-            {**deny_write("~/.software-factory"), "sandbox": {**deny_write("~/.software-factory")["sandbox"],
-                                                              "excludedCommands": ["terraform *", "gh issue:*", "make"]}}))
+        self.user_settings(sandbox={"filesystem": {"denyWrite": ["~/.software-factory"]},
+                                    "excludedCommands": ["terraform *", "gh issue:*", "make"]})
         self.assertIsNone(self.shape_off("terraform plan", off=False))
         self.assertIsNone(self.shape_off("make test", off=False))
         self.assertEqual(self.shape_off(CLOSE, off=False)["sandbox"], "off")
@@ -832,10 +869,46 @@ class SandboxDisabledTests(FixRoundCase):  # issue 445
                 else:
                     file.write_text(before)
 
-    def test_sandbox_enabled_true_or_absent_stays_on(self):
+    def test_sandbox_enabled_true_in_user_settings_stays_on(self):
         (self.web / ".claude").mkdir()
         (self.web / ".claude" / "settings.json").write_text(json.dumps({"sandbox": {"enabled": True}}))
         self.assertEqual(self.shape_of_log()["sandbox"], "on")
+
+    def test_a_missing_or_not_true_enabled_key_counts_as_sandbox_off(self):
+        for label, user in (("no sandbox block", {}), ("no enabled key", {"sandbox": {"filesystem": {}}}),
+                            ("string false", {"sandbox": {"enabled": "false"}}),
+                            ("string true", {"sandbox": {"enabled": "true"}}), ("null", {"sandbox": {"enabled": None}})):
+            with self.subTest(label):
+                (self.home / ".claude" / "settings.json").write_text(json.dumps(user))
+                self.assertEqual(self.shape_of_log()["sandbox"], "off")
+                self.assertIsNone(self.shape_of("Bash", {"command": "make test"}))
+
+    def test_a_project_file_cannot_turn_the_sandbox_on(self):
+        (self.home / ".claude" / "settings.json").write_text("{}")
+        (self.web / ".claude").mkdir()
+        (self.web / ".claude" / "settings.json").write_text(json.dumps({"sandbox": {"enabled": True}}))
+        self.assertEqual(self.shape_of_log()["sandbox"], "off")
+
+    def test_a_managed_file_can_turn_the_sandbox_on(self):
+        (self.home / ".claude" / "settings.json").write_text("{}")
+        managed = self.base / "managed"
+        managed.mkdir()
+        (managed / "managed-settings.json").write_text(json.dumps({"sandbox": {"enabled": True}}))
+        with mock.patch.object(approval_ledger, "MANAGED_DIRS", [managed]):
+            self.assertEqual(self.shape_of_log()["sandbox"], "on")
+
+    def test_any_source_setting_something_else_than_true_wins_over_a_user_true(self):
+        (self.web / ".claude").mkdir()
+        (self.web / ".claude" / "settings.local.json").write_text(json.dumps({"sandbox": {"enabled": "false"}}))
+        self.assertEqual(self.shape_of_log()["sandbox"], "off")
+
+    def test_check_prints_the_sandbox_state_it_sees(self):
+        for label, data, want in (("on", {}, "sandbox: on"), ("off", {"sandbox": {"enabled": False}}, "sandbox: off")):
+            with self.subTest(label):
+                self.user_settings(**data)
+                done = subprocess.run([sys.executable, "-c", RUNNER, str(SCRIPT), str(self.home), "check", "git", "log"],
+                                      capture_output=True, text=True, env=self.env, cwd=self.web, timeout=30)
+                self.assertIn(want, done.stderr)
 
 
 class ConfigFileTests(FixRoundCase):  # issue 446
@@ -864,6 +937,30 @@ class ConfigFileTests(FixRoundCase):  # issue 446
         self.assertIsNone(self.off(f"git -C {worktree} log --oneline"))
         self.assertIsNotNone(self.off("git log --oneline"))
         self.assertIsNotNone(self.shape_of("Bash", {"command": "git log --oneline"}, worktree))
+
+    def test_git_with_a_second_dash_c_has_no_shape_outside_the_sandbox(self):  # issue 457
+        self.assertIsNotNone(self.off(f"git -C {self.web} log --oneline"))
+        self.assertIsNone(self.off(f"git -C {self.web} -C {self.api} log --oneline"))
+        self.assertIsNone(self.off(f"git -C . -C {self.api} log --oneline"))
+        self.assertIsNotNone(self.shape_of("Bash", {"command": f"git -C . -C {self.api} log --oneline"}))
+
+    def test_git_dir_with_a_commondir_file_or_a_link_has_no_shape_outside_the_sandbox(self):  # issue 457
+        shared = self.base / "shared"
+        (shared / ".git").mkdir(parents=True)
+        (shared / ".git" / "commondir").write_text("../elsewhere\n")
+        linked = self.base / "linked"
+        (self.base / "gitdata").mkdir()
+        linked.mkdir()
+        (linked / ".git").symlink_to(self.base / "gitdata")
+        for label, folder in (("commondir", shared), ("symlink", linked)):
+            with self.subTest(label):
+                self.assertIsNone(self.off("git log --oneline", folder))
+                self.assertIsNone(self.off(f"git -C {folder} log --oneline"))
+                self.assertIsNotNone(self.shape_of("Bash", {"command": "git log --oneline"}, folder))
+
+    def test_a_plain_git_folder_keeps_a_sandbox_off_shape_from_a_subfolder(self):
+        (self.web / "sub").mkdir()
+        self.assertIsNotNone(self.off("git log --oneline", self.web / "sub"))
 
 
 class NpmLockfileTests(FixRoundCase):  # issue 438
