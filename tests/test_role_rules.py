@@ -244,12 +244,12 @@ class ShippedTextTests(unittest.TestCase):
             for line in text(rel).splitlines():
                 if any(anchor in line for anchor in self.NEW_RULE_ANCHORS):
                     with self.subTest(rel=rel, line=line[:40]):
-                        self.assertNotIn("—", line)
+                        self.assertNotIn(chr(0x2014), line)
 
     def test_retro_files_have_no_em_dash(self):
         for rel in (RETRO, RETRO_SKILL):
             with self.subTest(rel=rel):
-                self.assertNotIn("—", text(rel))
+                self.assertNotIn(chr(0x2014), text(rel))
 
     def test_no_plan_ids_in_the_edited_files(self):
         plan_id = re.compile(r"\bT-0\d\d\b|\bD-\d\b|note §")
