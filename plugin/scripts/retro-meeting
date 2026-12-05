@@ -40,6 +40,9 @@ MAX_ROLES = 8
 NOT_ROLES = ("retro", "triage-classifier")
 LEAD_ROLE = "team-lead"
 ROLE_NAME = re.compile(r"[a-z0-9-]{1,40}")
+REASON_KEY = ROLE_NAME  # a hook-block key in a role input: a short kebab word, else counted under OTHER_KEY
+EFFORTS = ("default", "unknown", "low", "medium", "high", "xhigh", "max")  # the effort words retro-scan can show
+OTHER_KEY = "other"
 INPUT_LIMIT = 6000  # bytes per role input
 CAPS = {"view": 300, "issue": 300, "text": 200, "id": 40, "overlay_text": 200}
 EXPECTED = ("down", "up", "hold")
@@ -73,7 +76,7 @@ def meeting_dir(state, day):
 
 def read_json(path, default=None):
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        return json.loads(overlay.read_text_safe(path))
     except (OSError, ValueError):
         return default
 
@@ -83,8 +86,7 @@ def dump(data):
 
 
 def write_json(path, data):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(dump(data), encoding="utf-8")
+    overlay.write_text_safe(path, dump(data))
 
 
 # ---- status (D-23) ----
@@ -118,6 +120,16 @@ def pick_roles(tables, root, max_roles=MAX_ROLES):
     return lead + real[:max_roles], [(r, "over-cap") for r in real[max_roles:]]
 
 
+def fold_keys(counts, known):
+    """{key: count} where a key that `known` does not accept is added up under "other", and a value that is not a count is
+    dropped. Scan keys come from transcript text: only fixed words reach a role's prompt (D-20, #461)."""
+    out = collections.Counter()
+    for key, value in (counts if isinstance(counts, dict) else {}).items():
+        if isinstance(value, int) and not isinstance(value, bool):
+            out[key if known(key) else OTHER_KEY] += value
+    return dict(out)
+
+
 def merge_dispatch(tables, role):
     """One role's rows of all scans summed. shortcut: medians and p90 are n-weighted means, not recomputed from runs."""
     rows = [t[role] for t in tables if isinstance(t.get(role), dict)]
@@ -127,7 +139,7 @@ def merge_dispatch(tables, role):
     efforts = {}
     for row in rows:
         for level, e in (row.get("by_effort") or {}).items():
-            slot = efforts.setdefault(level, {"n": 0, "tokens": 0})
+            slot = efforts.setdefault(level if level in EFFORTS else OTHER_KEY, {"n": 0, "tokens": 0})
             slot["n"] += e.get("n", 0)
             slot["tokens"] += e.get("tokens", 0)
     mean = {k: round(sum(r.get(k, 0) * r.get("n", 0) for r in rows) / n, 1)
@@ -194,7 +206,9 @@ def overlay_verdicts():
 
 def overlay_slice(role, verdicts):
     rows = overlay.read_jsonl(overlay.overlay_file("entries")) + overlay.read_jsonl(overlay.overlay_file("pending"))
-    return [{"id": e.get("id"), "status": e.get("status", "pending"), "text": str(e.get("text", ""))[: CAPS["overlay_text"]],
+    # Text goes out only for an entry the owner approved: a pending one is the lead's own words, not yet approved (D-20).
+    return [{"id": e.get("id"), "status": e.get("status", "pending"),
+             "text": str(e.get("text", ""))[: CAPS["overlay_text"]] if e.get("status") == "active" else "",
              "verdict": verdicts.get(e.get("id"))} for e in rows if e.get("role") == role]
 
 
@@ -209,9 +223,7 @@ def fit(data):
 def top_hook_blocks(scans, limit=5):
     total = collections.Counter()
     for scan in scans:
-        blocks = scan.get("hook_blocks")
-        if isinstance(blocks, dict):
-            total.update({k: v for k, v in blocks.items() if isinstance(v, int)})
+        total.update(fold_keys(scan.get("hook_blocks"), REASON_KEY.fullmatch))
     return dict(total.most_common(limit))
 
 
@@ -255,7 +267,7 @@ def unlisted_scans(state, discussed=None):
     found = []
     for path in sorted((state / overlay.RUNS_DIR).glob("*/*/*.json")):
         day, slug = scan_key(path)
-        if path.stem == slug and not slug.startswith("_") and not slug.endswith(".now") and (day, slug) not in discussed:
+        if not path.is_symlink() and path.stem == slug and not slug.startswith("_") and not slug.endswith(".now") and (day, slug) not in discussed:
             found.append(path)
     return found
 
@@ -411,8 +423,10 @@ def assemble(day, meeting, extra_scrub=None):
             unheard.append((role, reply["rejected"]))
         else:
             replies[role] = reply
-    lead_file = (meeting / "work" / "meeting.md")
-    lead_raw = lead_file.read_text(encoding="utf-8") if lead_file.is_file() else ""
+    try:
+        lead_raw = overlay.read_text_safe(meeting / "work" / "meeting.md")
+    except OSError:
+        lead_raw = ""
     lead_text = {h: section(lead_raw, h) for h in (DISCUSSED, ISSUES)}
     if not all(lead_text.values()):
         write_status(meeting, "failed", "no-minutes")
@@ -425,7 +439,7 @@ def assemble(day, meeting, extra_scrub=None):
     if scrub_text("minutes", text, scrub_patterns(True)):
         write_status(meeting, "failed", "scrub")
         return "failed", "scrub"
-    minutes.write_text(text, encoding="utf-8")
+    overlay.write_text_safe(minutes, text)
     if extra_scrub and not extra_scrub(minutes):  # the launcher's check with the project-name list (retro-check scrub)
         minutes.unlink(missing_ok=True)
         write_status(meeting, "failed", "scrub")
@@ -470,7 +484,7 @@ def main(argv=None):
             root = Path(__file__).resolve().parents[1]
             out = prepare(a.day, a.scan, root, a.meeting, a.max_roles)
         elif a.cmd == "validate":
-            kind = validate(a.meeting, a.role, Path(a.reply).read_text(encoding="utf-8"))
+            kind = validate(a.meeting, a.role, overlay.read_text_safe(a.reply))
             print(json.dumps({"rejected": kind}))
             return 1 if kind else 0
         elif a.cmd == "candidates":

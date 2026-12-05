@@ -36,7 +36,8 @@ AGENT_TIMEOUT = 3600
 MEETING_TIMEOUT, ROLE_TIMEOUT, LEAD_TIMEOUT = 1500, 240, 600  # seconds: the whole meeting, one role call, the lead call
 ROLE_OUTPUT_TOKENS, LEAD_OUTPUT_TOKENS, REPORT_ONLY_OUTPUT_TOKENS = 1000, 4000, 2000
 MEETING_DEFAULTS = {"role_model": "haiku", "lead_model": "sonnet", "max_roles": 8}
-MODEL_NAME = re.compile(r"[a-z0-9.-]{1,40}")
+MODEL_NAME = re.compile(r"[a-z][a-z0-9.-]{0,39}")  # a letter first: a value that starts with "-" could pass as a flag
+LEAD_FILES = ("meeting.md", "candidates.jsonl")  # the lead's two outputs; the launcher reads nothing else from work/
 MEETING_FOLDERS = ("_meeting", "_meeting-report-only")  # under <state>/retros/<day>/; keep in step with retro-meeting
 WORK_DIR = "work"  # the agent's only run subfolder; keep in step with retro-check
 DISALLOWED = ("WebFetch", "WebSearch", "Agent", "mcp__*")
@@ -404,13 +405,14 @@ def meeting_settings(overlay):
 def meeting_agent_command(root, meeting, kind, prompt, settings, role=None, scans=()):
     """The argv of one meeting call, in one place (D-19). kind: "role" (no tools at all, the role's own agent file),
     "lead" (the retro agent: reads the meeting folder and the plugin, writes only <meeting>/work/) or "report-only"
-    (as lead, but reads only the named scan files). No Bash, apply, publish, overlay or project path in any rule. The
-    meeting has no --max-turns: the flag is not in `claude --help` (spike), so the timeouts bound each call."""
-    assert all(safe_rule_path(p) for p in (root, meeting, *scans)), "paths must be rule-safe before they go into a rule"
+    (as lead, but reads only the named scan files). No apply, publish, overlay or project path in any rule, and Bash is
+    denied in every call: read-only shell commands would otherwise run past the allow list (#422, #460). The meeting has
+    no --max-turns: the flag is not in `claude --help` (spike), so the timeouts bound each call."""
+    if not all(safe_rule_path(p) for p in (root, meeting, *scans)):  # not an assert: python -O would drop it
+        raise ValueError("paths must be rule-safe before they go into a rule")
     common = ["claude", "-p", prompt, "--plugin-dir", str(root), "--permission-mode", "dontAsk",
               "--setting-sources", "project", "--strict-mcp-config"]
-    denied = ["--disallowedTools", *DISALLOWED, *(read_rule(Path.home() / f) for f in SECRET_FOLDERS),
-              *(["Bash"] if kind == "report-only" else [])]
+    denied = ["--disallowedTools", *DISALLOWED, "Bash", *(read_rule(Path.home() / f) for f in SECRET_FOLDERS)]
     if kind == "role":
         return [*common, "--agent", f"software-factory:{role}", "--model", settings["role_model"], "--tools", "", *denied]
     reads = [f"Read(/{s})" for s in scans] if kind == "report-only" else [read_rule(meeting)]
@@ -475,6 +477,17 @@ def apply_candidates(root, meeting, chosen, log):
     (meeting / "applied.json").write_text(json.dumps(rows) + "\n", encoding="utf-8")
 
 
+def clear_lead_work(meeting):
+    """A work/ folder with none of the lead's output files, made right before the lead runs. Other sessions can write
+    the state folder, so a planted file must not pass for the lead's. A link is removed, never followed."""
+    work = meeting / WORK_DIR
+    if work.is_symlink():
+        work.unlink()
+    work.mkdir(parents=True, exist_ok=True)
+    for name in LEAD_FILES:
+        (work / name).unlink(missing_ok=True)
+
+
 def hold_meeting(root, state, day, scans, settings, log, mod):
     """The factory meeting after the project loop: role calls, the lead call, apply, assemble. Returns (state, reason)."""
     meeting = state / "retros" / day / mod.MEETING_DIR
@@ -500,7 +513,7 @@ def hold_meeting(root, state, day, scans, settings, log, mod):
             kind = mod.validate(meeting, role, out)
             if kind:
                 log_line(log, f"meeting role {role} reply rejected: {kind}")
-    (meeting / WORK_DIR).mkdir(exist_ok=True)
+    clear_lead_work(meeting)
     code, word = call_model(meeting_agent_command(root, meeting, "lead", lead_prompt(root, meeting), settings),
                             left(LEAD_TIMEOUT), LEAD_OUTPUT_TOKENS, meeting)
     if code is None or code:
@@ -514,7 +527,7 @@ def hold_meeting(root, state, day, scans, settings, log, mod):
 def hold_report_only_meeting(root, state, day, scans, settings, log, mod):
     """One lead call for report-only repos (D-2): no role call, no store, no candidates. Returns (state, reason)."""
     meeting = state / "retros" / day / mod.REPORT_ONLY_DIR
-    (meeting / WORK_DIR).mkdir(parents=True, exist_ok=True)
+    clear_lead_work(meeting)
     mod.write_status(meeting, "running")
     code, word = call_model(meeting_agent_command(root, meeting, "report-only", report_only_prompt(root, meeting, scans), settings,
                                                   scans=scans), LEAD_TIMEOUT, REPORT_ONLY_OUTPUT_TOKENS, meeting)

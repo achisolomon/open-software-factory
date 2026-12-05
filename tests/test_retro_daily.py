@@ -854,6 +854,47 @@ class MeetingLauncherTests(unittest.TestCase):
             for word in ("Bash", "apply", "publish", "overlay", "upstream", str(self.factory)):
                 self.assertNotIn(word, rule)
 
+    def test_every_meeting_argv_denies_bash_the_factory_lead_and_every_role_and_the_report_only_lead(self):  # #460
+        self.put_scan("alpha", self.factory)
+        self.put_scan("plain", self.plain)
+        self.run_meeting()
+        self.assertEqual(len(self.calls), 4)  # team lead and developer, the factory lead, the report-only lead
+        for argv in self.calls:
+            self.assertIn("Bash", argv[argv.index("--disallowedTools") + 1:])
+            self.assertFalse([r for r in argv[argv.index("--allowedTools") + 1:] if r.startswith("Bash")]
+                             if "--allowedTools" in argv else [])
+
+    def test_an_unsafe_rule_path_raises_a_real_error_not_an_assert(self):  # F5
+        with self.assertRaises(ValueError):
+            self.daily.meeting_agent_command(ROOT, Path("/tmp/x) Bash /y"), "lead", "p", self.daily.MEETING_DEFAULTS)
+
+    def test_the_lead_starts_with_an_empty_work_folder_so_a_planted_file_is_not_used(self):  # F3
+        self.put_scan("alpha", self.factory)
+        work = self.meeting() / "work"
+        work.mkdir(parents=True)
+        (work / "candidates.jsonl").write_text('{"id": "planted"}\n')
+        (work / "meeting.md").write_text("PLANTED")
+        self.lead_code = 1  # the lead writes nothing
+        self.run_meeting()
+        self.assertEqual(list(work.iterdir()), [])
+
+    def test_a_linked_work_folder_is_replaced_by_a_real_one(self):  # F3
+        self.put_scan("alpha", self.factory)
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "candidates.jsonl").write_text("keep")
+        self.meeting().mkdir(parents=True)
+        (self.meeting() / "work").symlink_to(elsewhere)
+        self.run_meeting()
+        self.assertFalse((self.meeting() / "work").is_symlink())
+        self.assertEqual((elsewhere / "candidates.jsonl").read_text(), "keep")
+
+    def test_a_model_name_must_start_with_a_letter(self):
+        overlay = mock.Mock()
+        overlay.settings.return_value = {"meeting": {"role_model": "--help", "lead_model": "opus"}}
+        got = self.daily.meeting_settings(overlay)
+        self.assertEqual((got["role_model"], got["lead_model"]), ("haiku", "opus"))
+
     def test_a_role_that_times_out_or_fails_makes_the_meeting_partial_and_is_listed(self):
         self.put_scan("alpha", self.factory)
         self.role_result = lambda argv: (None, "") if "software-developer" in " ".join(argv) else (1, "")
