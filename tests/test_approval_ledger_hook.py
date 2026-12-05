@@ -735,6 +735,13 @@ class SandboxGuardTests(FixRoundCase):  # issue 434
                 self.assertEqual(self.pending_rows(), [])
                 self.assertEqual(self.rows("auto"), [])
 
+    def test_covers_ignores_a_relative_entry_and_strips_one_slash_of_a_double_slash_entry(self):
+        folder = str(self.state / "approvals")
+        for label, entry, expected in (("relative", "approvals", False), ("relative dotted", "./approvals", False),
+                                       ("double slash", "/" + folder, True), ("double slash elsewhere", "//other", False)):
+            with self.subTest(label):
+                self.assertIs(approval_ledger.covers(entry, folder), expected)
+
     def test_a_parent_folder_or_a_managed_file_satisfies_the_guard(self):
         self.seed_approved(self.bash(CLOSE))
         for label, entries in (("home folder", ["~/.software-factory"]), ("approvals only", ["~/.software-factory/approvals"]),
@@ -957,6 +964,22 @@ class ConfigFileTests(FixRoundCase):  # issue 446
                 self.assertIsNone(self.off("git log --oneline", folder))
                 self.assertIsNone(self.off(f"git -C {folder} log --oneline"))
                 self.assertIsNotNone(self.shape_of("Bash", {"command": "git log --oneline"}, folder))
+
+    def test_git_in_or_under_a_bare_looking_folder_has_no_shape_outside_the_sandbox(self):  # issue 462
+        bare = self.base / "fake-bare"
+        (bare / "objects").mkdir(parents=True)
+        (bare / "refs").mkdir()
+        (bare / "HEAD").write_text("ref: refs/heads/main\n")
+        inside_repo = self.web / "sub"
+        inside_repo.mkdir()
+        (inside_repo / "HEAD").write_text("ref: refs/heads/main\n")
+        (inside_repo / "objects").mkdir()
+        (inside_repo / "refs").mkdir()
+        for label, folder in (("working folder", bare), ("-C folder", bare), ("repo above a bare folder", inside_repo)):
+            with self.subTest(label):
+                command = f"git -C {folder} log --oneline" if label == "-C folder" else "git log --oneline"
+                self.assertIsNone(self.off(command, None if label == "-C folder" else folder))
+        self.assertIsNotNone(self.off("git log --oneline", self.web))
 
     def test_a_plain_git_folder_keeps_a_sandbox_off_shape_from_a_subfolder(self):
         (self.web / "sub").mkdir()

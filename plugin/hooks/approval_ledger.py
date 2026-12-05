@@ -628,6 +628,11 @@ def sandbox_enabled(cwd):
     return on
 
 
+def looks_bare(folder):
+    """True when the folder has the files git looks for in a bare repo: HEAD, objects/ and refs/."""
+    return (folder / "HEAD").is_file() and (folder / "objects").is_dir() and (folder / "refs").is_dir()
+
+
 def git_dir_is_plain(words, cwd):
     """True when git, run with these words, uses one real `.git` folder as both git dir and common dir: one -C at most,
     the nearest `.git` a folder that is not a link, with no `commondir` file in it (RT-008 #457). A `.git` file, a
@@ -636,7 +641,13 @@ def git_dir_is_plain(words, cwd):
     if words.count("-C") > 1 or len(folders) != words.count("-C"):
         return False
     start = Path(os.path.realpath(os.path.join(cwd, *folders)))
-    entry = next((p / ".git" for p in (start, *start.parents) if os.path.lexists(p / ".git")), None)
+    entry = None
+    for folder in (start, *start.parents):
+        if looks_bare(folder):  # git takes a bare repo as its git dir (RT-008 #462)
+            return False
+        if os.path.lexists(folder / ".git"):
+            entry = folder / ".git"
+            break
     if entry is None:
         return True  # no repo: git fails, it loads no repo config
     return entry.is_dir() and not entry.is_symlink() and not os.path.lexists(entry / "commondir")
