@@ -276,8 +276,8 @@ class CheckSemanticsTest(unittest.TestCase):
         self.assertNotIn("AS-5d", failing_ids(result.stdout))
 
     def test_the_family_checks_are_linear_in_the_number_of_records(self):
-        # Counts reads of record.tier, the work unit of a family scan, so no clock is involved (#578):
-        # filtering the family per call reads it about COUNT squared times, the index about 2 * COUNT.
+        # Counts reads of record.tier and calls of _environment, the work units of a family scan, so no clock
+        # is involved (#578, #600): a scan per call makes either about COUNT squared, the index about 4 * COUNT.
         module = load_module()
         count = 2000
         text = "".join(
@@ -297,11 +297,16 @@ class CheckSemanticsTest(unittest.TestCase):
         for record in records:
             record._tier = record.__dict__.pop("tier")
             record.__class__ = CountedRecord
+        environments = []
+        original = module._environment
+        module._environment = lambda record: environments.append(1) or original(record)
         context = module.Context(module.load_config(os.path.join(os.devnull, "absent")), records)
         for record in records:
             module._family_has_act_now(record, context)
             module._single_act_now_signal(record, context)
+            module._family_levels(record, context)
         self.assertLessEqual(len(reads), 5 * count)
+        self.assertLessEqual(len(environments), 5 * count)
 
     def test_two_alerts_of_one_family_and_environment_with_the_same_priority_still_fail(self):
         twin = good_text().replace("shop_pages_down", "shop_pages_twin")
@@ -512,7 +517,7 @@ class SafetyTest(unittest.TestCase):
 
 ALLOWLIST = "docs/operations/alerts/lint-allowlist.txt"
 CONFIG = "docs/operations/alerts/config.json"
-LINT_COPY = "scripts/alert-lint"  # where the repo vendors the lint; the base copy is read from the same path
+LINT_COPY = "scripts/factory/alert-lint"  # where a project vendors the lint; the base copy is read from here
 RESOURCE = "google_monitoring_alert_policy.shop_pages_down"
 ISSUE = "https://github.com/example/shop/issues/1"
 OTHER_ISSUE = "https://github.com/example/shop/issues/2"
@@ -566,9 +571,10 @@ class Repo:
         self.git("add", "--", *files)
         self.git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "c")
 
-    def lint(self, *args):
+    def lint(self, *args, root=None):
+        """Run the lint from outside the repository, as CI runs a copy of the base script written to a temp dir."""
         return subprocess.run(
-            [sys.executable, os.path.join(self.path, LINT_COPY), "--root", self.path, *args],
+            [sys.executable, SCRIPT, "--root", root or self.path, *args],
             capture_output=True, text=True, timeout=60,
         )
 
@@ -696,6 +702,28 @@ class ExtraCheckTest(unittest.TestCase):
                 self.tree({}, config=config_json(extra_checks=[path]))
                 self.assert_exit_2(self.lint())
 
+    def test_an_exit_1_without_a_finding_line_exits_2_with_the_last_stderr_line(self):
+        self.tree({"check.sh": "#!/bin/sh\necho 'Traceback' >&2\necho 'ImportError: no helper' >&2\nexit 1\n"})
+        self.assert_exit_2(self.lint(), "ImportError: no helper")
+
+    def test_an_exit_1_with_no_output_at_all_exits_2(self):
+        self.tree({"check.sh": "#!/bin/sh\nexit 1\n"})
+        self.assert_exit_2(self.lint(), "without a finding line")
+
+    def test_stderr_without_a_finding_line_exits_2_even_on_exit_0(self):
+        self.tree({"check.sh": "#!/bin/sh\necho 'warning' >&2\nexit 0\n"})
+        self.assert_exit_2(self.lint(), "without a finding line")
+
+    def test_a_timeout_stops_the_whole_process_group(self):
+        module = load_module()
+        module.EXTRA_CHECK_TIMEOUT = 0.3
+        self.tree({"check.sh": "#!/bin/sh\nsleep 30 &\nwait\n"})  # the grandchild holds the pipes open
+        started = time.monotonic()
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = module.main(["--root", self.root])
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertLess(time.monotonic() - started, 15)  # 30 s without the group kill
+
     def test_a_check_that_outlives_the_timeout_exits_2(self):
         module = load_module()
         module.EXTRA_CHECK_TIMEOUT = 0.3
@@ -734,8 +762,39 @@ class BaseRefTest(unittest.TestCase):
                 self.assertIn("--base-ref", result.stderr)
         self.assertFalse(os.path.exists(os.path.join(repo.path, "pwned")))
 
-    def test_the_ref_is_resolved_with_verify_and_end_of_options(self):
-        self.assertIn('"rev-parse", "--verify", "--end-of-options"', script_text())
+    def test_a_ref_shaped_like_a_git_option_exits_2_and_writes_nothing(self):
+        repo = Repo(self)
+        repo.commit({"main.tf": good_text(), LINT_COPY: script_text()})
+        result = repo.lint("--base-ref=--output=leaked")
+        self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""))
+        self.assertFalse(os.path.exists(os.path.join(repo.path, "leaked")))
+        self.assertFalse(os.path.exists("leaked"))
+
+    def test_a_named_config_is_read_at_the_base_ref(self):
+        base = {"main.tf": good_text().replace("p2_channels", "p3_channels"), LINT_COPY: script_text(),
+                "ci/alerts.json": config_json(channels={"p2": [r"\blocal\.p3_channels\b"]})}
+        repo = Repo(self)
+        repo.commit(base)
+        repo.commit({"ci/alerts.json": config_json()})  # head tightens back to the defaults: no effect
+        result = repo.lint("--base-ref", "HEAD~1", "--config", os.path.join(repo.path, "ci", "alerts.json"))
+        self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
+
+    def test_a_named_config_missing_at_the_base_exits_2(self):
+        repo = Repo(self)
+        repo.commit({"main.tf": good_text(), LINT_COPY: script_text()})
+        repo.commit({"new.json": config_json()})
+        result = repo.lint("--base-ref", "HEAD~1", "--config", os.path.join(repo.path, "new.json"))
+        self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""))
+        self.assertIn("not found at the base ref", result.stderr)
+
+    def test_a_named_config_that_is_a_symlink_in_the_tree_exits_2(self):
+        repo = Repo(self)
+        repo.commit({"main.tf": good_text(), LINT_COPY: script_text(), "real.json": config_json()})
+        os.symlink("real.json", os.path.join(repo.path, "link.json"))
+        result = repo.lint("--base-ref", "HEAD", "--config", os.path.join(repo.path, "link.json"))
+        self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""))
+        self.assertIn("symlink", result.stderr)
+
 
     def test_a_head_config_that_adds_an_extra_check_has_no_effect(self):
         finding = "#!/bin/sh\necho 'main.tf:3 %s X-demo demo finding'\n" % RESOURCE
@@ -813,10 +872,65 @@ class ShrinkRuleTest(unittest.TestCase):
         repo = Repo(self)
         repo.commit({"main.tf": good_text()})
         repo.commit({"main.tf": severity_bad(), ALLOWLIST: entry("AS-1b") + "\n"})
-        write_tree(repo.path, {LINT_COPY: script_text()})
         result = repo.lint("--base-ref", "HEAD~1")
         self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
         self.assertIn("note: first vendoring, shrink check skipped", result.stderr)
+
+    def test_a_lint_run_from_a_copy_outside_the_repo_still_enforces_the_shrink_rule(self):
+        # CI writes the base script to a temp dir and runs it from there; it must still find the base lint in the repo.
+        repo = Repo(self)
+        repo.commit({LINT_COPY: script_text(), "main.tf": good_text()})
+        repo.commit({"main.tf": severity_bad(), ALLOWLIST: entry("AS-1b") + "\n"})
+        with tempfile.TemporaryDirectory() as outside:
+            copy = os.path.join(outside, "alert-lint")
+            write_tree(outside, {"alert-lint": script_text()})
+            result = subprocess.run([sys.executable, copy, "--root", repo.path, "--base-ref", "HEAD~1"],
+                                    capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, EXIT_FAILURES)
+        self.assertIn("only shrinks", result.stdout)
+        self.assertNotIn("first vendoring", result.stderr)
+
+    def test_the_allowlist_is_read_at_the_path_the_base_config_names(self):
+        debt = "debt/list.txt"
+        base = {"main.tf": severity_bad(), CONFIG: config_json(allowlist=debt), debt: entry("AS-1b") + "\n"}
+        head = {"main.tf": both_bad(), debt: entry("AS-1b") + "\n" + entry("AS-2c") + "\n"}
+        result = self.lint_commits(base, head)
+        self.assertEqual(result.returncode, EXIT_FAILURES)
+        self.assertEqual(len([line for line in result.stdout.splitlines() if "only shrinks" in line]), 1, result.stdout)
+        self.assertIn(" AS-2c only shrinks", result.stdout)
+
+    def extra_check_commits(self, head_allowlist, base_allowlist=None):
+        finding = "main.tf:3 %s X-old base finding" % RESOURCE
+        base = {
+            "main.tf": good_text(), CONFIG: config_json(extra_checks=["check.sh"]),
+            "check.sh": "#!/bin/sh\necho '%s'\nexit 1\n" % finding,
+        }
+        if base_allowlist:
+            base[ALLOWLIST] = base_allowlist
+        repo = Repo(self)
+        repo.commit({LINT_COPY: script_text(), **base}, executable=("check.sh",))
+        repo.git("rm", "-q", "--", "check.sh")  # removed at head, together with its config entry
+        repo.commit({CONFIG: config_json(), ALLOWLIST: head_allowlist})
+        return repo.lint("--base-ref", "HEAD~1")
+
+    def test_a_new_entry_of_an_id_known_only_from_a_base_extra_check_fails_even_if_head_removed_the_check(self):
+        result = self.extra_check_commits(entry("X-old", number=3) + "\n")
+        self.assertEqual(result.returncode, EXIT_FAILURES, result.stderr)
+        self.assertIn(" X-old only shrinks", result.stdout)
+
+    def test_an_extra_check_entry_that_the_base_allowlist_has_passes(self):
+        both = entry("X-old", number=3) + "\n"
+        result = self.extra_check_commits(both, base_allowlist=both)
+        self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
+
+    def test_a_root_below_the_repo_top_still_finds_the_base_lint(self):
+        sub = "terraform/"
+        repo = Repo(self)
+        repo.commit({LINT_COPY: script_text(), sub + "main.tf": good_text()})
+        repo.commit({sub + "main.tf": severity_bad(), sub + ALLOWLIST: entry("AS-1b") + "\n"})
+        result = repo.lint("--base-ref", "HEAD~1", root=os.path.join(repo.path, "terraform"))
+        self.assertEqual(result.returncode, EXIT_FAILURES, result.stderr)
+        self.assertIn("only shrinks", result.stdout)
 
     def test_without_a_base_ref_the_allowlist_may_grow(self):
         repo = Repo(self)
