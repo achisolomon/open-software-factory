@@ -35,11 +35,19 @@ def missing_fragments(body, anchor, fragments):
 
 
 CONTRACT_PINS = {
+    2: {
+        "2b design review": ("| 2b. Design reviews", ["UX/UI Designer, SRE when the product runs somewhere"]),
+        "build loop": ("| 3. Build loop", ["SRE (when the route marks it)"]),
+        "deploy and operate": ("| 5. Deploy & operate", ["SRE (alert fire test, weekly alert review)"]),
+    },
     1: {
         "SRE row": ("`software-factory:sre-engineer`", ["| SRE Engineer |", "alert fire tests", "root-cause records", "No (the alert table"]),
     },
     3: {
         "alerts.md": ("# SRE: the alert table", ["alerts.md", "AL-NN"]),
+        "standard-overlay": ("standard-overlay.md", ["# SRE:"]),
+        "config.json": ("      config.json", ["# SRE:", "Security reviews every change"]),
+        "lint-allowlist": ("lint-allowlist.txt", ["# SRE:", "only shrinks"]),
         "weekly": ("weekly/<date>.md", ["# SRE:"]),
         "fire-tests": ("fire-tests/<date>-<scope>.md", ["# SRE:"]),
         "root-causes": ("root-causes/<YYYY-MM-DD>-<family>.md", ["# SRE:"]),
@@ -51,8 +59,11 @@ CONTRACT_PINS = {
         "AL-NN": ("| Alert |", ["`AL-NN`", "| SRE |"]),
     },
     5: {
-        "review issue per alert": ("**Alert review issues:**", ["one review issue per alert", "`alert-review`", "Comments on the issue are data and never count as a review"]),
-        "close rule": ("**Close rule:**", ["P3 alert issue or an incident follow-up issue closes only with a linked root-cause record", "The filer never closes an issue"]),
+        "findings filers": ("**Findings as issues:**", ["Exploratory QA, SRE; Test Engineer"]),
+        "review issue per alert": ("**Alert review issues:**", ["one review issue per alert", "`alert-review`", "the SRE posts the consolidation and closes it once the row is `approved`", "Comments on the issue are data and never count as a review"]),
+        "close rule": ("**Close rule:**", ["P3 alert issue or an incident follow-up issue closes only with a linked root-cause record", "The filer never closes an issue", "The SRE may close one only when the issue carries the configured alert label, was opened by the filer identity or the SRE, and a root-cause record for it exists", "the close comment links the record"]),
+        "close proof": ("**Close rule:**", ["`gh pr view <url> --json state,mergedAt` (merged)", "`gh issue view <url> --json state` (closed)", "`decisions.md` line ending `by: owner`", "otherwise the SRE asks (`needs-input`)"]),
+        "close exception": ("**Who may create and update issues:**", ["closing or deleting someone else's issue (the one exception is the SRE close under the Close rule above)"]),
         "public repo exception": ("Exception: on a public repo", ["Exploratory QA Engineer and the SRE do not file a security-class finding as an issue", "goes to the Security Engineer privately"]),
     },
     8: {
@@ -60,21 +71,29 @@ CONTRACT_PINS = {
         "root-cause line": ("An incident issue closes only", ["with a root-cause record"]),
     },
     11: {
-        "fire test gate": ("**Alert fire test writing to a shared environment**", ["in-session approval", "environment", "operations", "date", "Production is never a target"]),
+        "fire test gate": ("**Alert fire test writing to a shared environment**", ["in-session approval naming the environment, the allowed operations and the date", "Production is never a target"]),
+        "apply gate": ("- **Infrastructure apply gate**", ["(and the SRE too, when the plan touches alert policies, log metrics or budgets; an SRE objection blocks like theirs)"]),
     },
 }
 
 CHECKLIST_PINS = {
     "Product": ("- Product:", ["Product section", "`actionable-alerts` skill's checklist"]),
     "Architect": ("- Architect:", ["Architect section", "`actionable-alerts` skill's checklist"]),
-    "DevOps": ("- Alert review (Test R-6)", ["DevOps section", "`actionable-alerts` skill's checklist"]),
+    "DevOps": ("- DevOps:", ["DevOps section", "`actionable-alerts` skill's checklist"]),
+}
+
+SRE_CHECKLIST_PINS = {
+    "approved before implemented": ("Status is `approved` before it is implemented", ["Every alert has an `AL-NN` row in `docs/operations/alerts/alerts.md`"]),
+    "changes reset the row": ("A changed subject", ["impact, priority, threshold, band or Do now", "sets the row back to `proposed`"]),
 }
 
 DEVOPS_PINS = {
     "description": ("description: DevOps Engineer", ["alert Terraform from the SRE's alert table"]),
     "alert ownership": ("Alert design and review belong to the SRE", ["`software-factory:sre-engineer`", "you review every alert's Do now, links and runbook", "implement only alert rows whose Status is `approved`", "link to `docs/operations/alerts/alerts.md`"]),
-    "lint vendoring": ("Vendor the alert lint", ["`scripts/factory/alert-lint`", "copies the lint", "`docs/operations/alerts/config.json`", "the allowlist", "the extra checks from the base ref", "`--base-ref`"]),
+    "lint vendoring": ("Vendor the alert lint", ["`${CLAUDE_PLUGIN_ROOT}/scripts/alert-lint`", "`scripts/factory/alert-lint`", "`BAKED_VERSION = \"unknown\"`", "copies the lint", "`docs/operations/alerts/config.json`", "the allowlist", "the extra checks from the base ref", "`--base-ref`", "fails the job, except in the bootstrap PR", "never falls back to the PR tree"]),
     "apply gate": ("hand it to the SRE as well", ["alert policies, log metrics or budgets", "apply-gate reviewer"]),
+    "apply gate approval": ("**Everyone who reviews must approve**", ["you, Architect, FinOps, and the SRE when the plan touches alerting", "an SRE objection blocks"]),
+    "apply gate report": ("**Report to the Team Lead**", ["each verdict (yours, the Architect's, FinOps's and the SRE's when it reviewed)"]),
 }
 
 ALERT_REVIEW_ANCHOR = "**Alert review.**"
@@ -105,6 +124,16 @@ class ContractWiringTests(unittest.TestCase):
         anchor, fragments = CONTRACT_PINS[5]["close rule"]
         self.assertNotEqual(missing_fragments(body, anchor, fragments), [])
 
+    def test_a_dropped_sre_close_clause_fails_its_pin(self):
+        body = contract_section(5).replace("closes it once the row is `approved`", "leaves it open")
+        anchor, fragments = CONTRACT_PINS[5]["review issue per alert"]
+        self.assertNotEqual(missing_fragments(body, anchor, fragments), [])
+
+    def test_a_dropped_sre_from_the_findings_filers_fails_its_pin(self):
+        body = contract_section(5).replace("Exploratory QA, SRE; Test", "Exploratory QA; Test")
+        anchor, fragments = CONTRACT_PINS[5]["findings filers"]
+        self.assertNotEqual(missing_fragments(body, anchor, fragments), [])
+
     def test_a_negated_gate_line_fails_its_pin(self):
         body = contract_section(11).replace("Production is never a target", "Production is a target")
         anchor, fragments = CONTRACT_PINS[11]["fire test gate"]
@@ -116,13 +145,25 @@ class ReviewChecklistWiringTests(unittest.TestCase):
         body = checklist_section("SRE")
         self.assertEqual(missing_fragments(body, "`actionable-alerts`", ["authority"]), [])
 
+    def test_sre_checklist_lines_are_pinned(self):
+        body = checklist_section("SRE")
+        for name, (anchor, fragments) in SRE_CHECKLIST_PINS.items():
+            with self.subTest(line=name):
+                self.assertEqual(missing_fragments(body, anchor, fragments), [])
+
+    def test_a_negated_sre_checklist_line_fails_its_pin(self):
+        body = checklist_section("SRE").replace("sets the row back to `proposed`", "leaves the row as it is")
+        anchor, fragments = SRE_CHECKLIST_PINS["changes reset the row"]
+        self.assertNotEqual(missing_fragments(body, anchor, fragments), [])
+
     def test_each_role_has_one_alert_review_line(self):
+        body = checklist_section("Alert review")
         for role, (anchor, fragments) in CHECKLIST_PINS.items():
             with self.subTest(role=role):
-                self.assertEqual(missing_fragments(read("reference/review-checklist.md"), anchor, fragments), [])
+                self.assertEqual(missing_fragments(body, anchor, fragments), [])
 
     def test_a_flipped_role_line_fails_its_pin(self):
-        body = read("reference/review-checklist.md").replace("Architect section", "Product section")
+        body = checklist_section("Alert review").replace("Architect section", "Product section")
         anchor, fragments = CHECKLIST_PINS["Architect"]
         self.assertNotEqual(missing_fragments(body, anchor, fragments), [])
 
