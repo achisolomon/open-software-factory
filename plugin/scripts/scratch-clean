@@ -2,23 +2,32 @@
 """Delete scratch files, folders and throwaway git worktrees, only inside the session's scratch area.
 
 Usage:
-  scratch-clean [--worktree-of REPO] PATH...
+  scratch-clean [--worktree-of REPO] [--discard-changes] PATH...
 
 Each PATH is resolved (symlinks followed) and must lie strictly inside $FACTORY_TMP or $TMPDIR, also resolved.
 Anything else (the root itself, a path outside, a symlink that escapes, both variables unset) is refused with
-exit 2 and nothing at all is deleted. A registered git worktree is removed with `git worktree remove --force`
-and pruned (REPO is the main repository; without --worktree-of it is found from the worktree itself). Other
-paths are deleted. A missing path is reported and skipped. Stdlib only, Python 3.9+.
+exit 2 and nothing at all is deleted. A registered git worktree is removed with `git worktree remove` and
+pruned (REPO is the main repository; without --worktree-of it is found from the worktree itself). A path is
+kept and named with its reason, and the exit code is 3, when it is a worktree with uncommitted changes, holds
+one anywhere below it, has git state that cannot be read (a failed call, a timeout, a locked worktree), or
+cannot be scanned completely (over 100,000 entries, over 5 seconds, an unreadable subfolder; a clean worktree
+with an installed dependency tree can hit this limit). --discard-changes skips these checks (only for a
+throwaway worktree or folder made in this run). Other paths are deleted. A missing path is reported and skipped.
+Stdlib only, Python 3.9+.
 """
 
 import argparse
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+import worktree_safety  # noqa: E402
+
 ROOT_VARS = ("FACTORY_TMP", "TMPDIR")
+EXIT_REFUSED = 2
+EXIT_KEPT = 3
 
 
 def scratch_roots():
@@ -35,40 +44,53 @@ def refusal(raw, roots):
     return f"{raw} is not strictly inside {' or '.join(str(r) for r in roots)}"
 
 
-def git(*args):
-    return subprocess.run(["git", *args], capture_output=True, text=True)
-
-
 def common_git_dir(path):
     """The shared git dir when path is a linked worktree, else None."""
     if not (path / ".git").is_file():
         return None
-    out = git("-C", str(path), "rev-parse", "--path-format=absolute", "--git-common-dir")
+    out = worktree_safety.git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=str(path))
     return out.stdout.strip() or None if out.returncode == 0 else None
 
 
-def remove(raw, repo):
+def explain(reason):
+    """The reason as printed: the first word of an uncommitted keep reads as the full phrase."""
+    if reason.startswith(worktree_safety.UNCOMMITTED):
+        return "uncommitted changes" + reason[len(worktree_safety.UNCOMMITTED):]
+    return reason
+
+
+def remove(raw, repo, discard_changes):
+    """Remove one path. Returns True when it was kept: a dirty or unreadable git folder in it, git refused
+    (locked), or the folder could not be fully scanned."""
     path = Path(os.path.realpath(raw))
     if not path.exists() and not os.path.lexists(raw):
         print(f"scratch-clean: {raw} does not exist, skipped")
-        return
-    common = str(Path(repo).resolve() / ".git") if repo else common_git_dir(path)
+        return False
+    is_worktree = (path / ".git").is_file()
+    common = (str(Path(repo).resolve() / ".git") if repo else common_git_dir(path)) if is_worktree else None
     if common and path.is_dir():
-        result = git(f"--git-dir={common}", "worktree", "remove", "--force", str(path))
-        git(f"--git-dir={common}", "worktree", "prune")
-        if result.returncode != 0 and path.exists():
-            print(f"scratch-clean: git could not remove {raw}: {result.stderr.strip()}", file=sys.stderr)
-            return
+        removed, reason = worktree_safety.remove_worktree(path, common, discard_changes)
     elif os.path.islink(raw) or path.is_file():
         os.unlink(raw)
+        removed, reason = True, ""
     else:
-        shutil.rmtree(path)
+        # A plain folder, or a worktree whose git state cannot be read: keep it when any git folder in it is
+        # dirty or unreadable, or the scan cannot finish.
+        reason = None if discard_changes else worktree_safety.kept_reason(path)
+        removed = not reason
+        if removed:
+            shutil.rmtree(path)
+    if not removed:
+        print(f"scratch-clean: kept {raw}, {explain(reason)}")
+        return True
     print(f"scratch-clean: removed {raw}")
+    return False
 
 
 def main(argv):
     parser = argparse.ArgumentParser(prog="scratch-clean", description=__doc__.split("\n")[0])
     parser.add_argument("--worktree-of", metavar="REPO")
+    parser.add_argument("--discard-changes", action="store_true")
     parser.add_argument("paths", nargs="+")
     args = parser.parse_args(argv)
     roots = scratch_roots()
@@ -76,10 +98,9 @@ def main(argv):
     if problems:
         for problem in problems:
             print(f"scratch-clean: refused, {problem}", file=sys.stderr)
-        return 2
-    for raw in args.paths:
-        remove(raw, args.worktree_of)
-    return 0
+        return EXIT_REFUSED
+    kept = [remove(raw, args.worktree_of, args.discard_changes) for raw in args.paths]
+    return EXIT_KEPT if any(kept) else 0
 
 
 if __name__ == "__main__":
