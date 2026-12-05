@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Daily retro digest: one HTML mail with the KPI scorecard by group, a trend chart per group, and the full report.
+
+  retro-digest build [--day D]            write <state>/digest/<D>/digest.json and digest.html from the day's scans
+  retro-digest preview [--day D] [--out F]  write the HTML to <state>/digest/preview.html (or F) and print that path.
+                                          Sends nothing and reads no Keychain: this is what the owner looks at first
+  retro-digest send [--now]               mail the digest. Does nothing (exit 0) unless "email.enabled" is true in
+                                          <state>/retro-settings.json. Refuses when the strict scrub finds anything or the
+                                          Keychain item is missing. One mail per day (a sent.json marker)
+  retro-digest setup                      print the one-time owner setup steps
+
+Only this script opens a mail connection (D-14). It runs in the launcher, never inside a model run. Recipients and the
+sender are read from <state>/retro-settings.json only; no address is stored in the repo. Stdlib only, Python 3.9+.
+"""
+
+import argparse
+import collections
+import datetime
+import email.message
+import html
+import json
+import os
+from pathlib import Path
+import re
+import smtplib
+import ssl
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import overlay  # noqa: E402
+import retro_kpi  # noqa: E402
+from retro_scrub import scrub_patterns, scrub_text  # noqa: E402
+
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+KEYCHAIN_SERVICE = "software-factory-mail"
+SMTP_HOST, SMTP_PORT, SMTP_TIMEOUT = "smtp.gmail.com", 465, 60
+CHART_POINTS = 14
+CHART_HEIGHT_PX = 40
+NOT_MEASURED = "n/m"
+SKIP_JSON = {"due.json", "fixes.json"}
+SETUP = """Owner setup for the daily digest, once. Each step is yours; no agent runs them.
+1. Run `retro-digest preview`, open the HTML it prints and say yes (or what to change).
+2. In the Google account that sends: turn on 2-step verification and create an app password named for the factory.
+   (A work-domain account may forbid app passwords; then send from a personal account to both recipients.)
+3. Store it in the Keychain, typing the password at the prompt, never on the command line:
+   security add-generic-password -a <sender address> -s software-factory-mail -w
+4. Add this block to <state>/retro-settings.json (a local file, not in any repo). Keep enabled false until step 1 is done:
+   "email": {"enabled": true, "from": "<sender>", "to": ["<recipient 1>", "<recipient 2>"]}
+5. Run `retro-digest send --now` once in a Terminal window and choose "Always Allow" if the Keychain asks, so the
+   unattended run is not blocked by a dialog."""
+
+
+def log(state, message):
+    with open(state / "retro.log", "a", encoding="utf-8") as out:
+        out.write(f"retro-digest: {message}\n")
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def data_days(state):
+    """Days under <state>/retros/ that hold at least one scan file, oldest first."""
+    root = state / overlay.RUNS_DIR
+    return sorted(d.name for d in root.iterdir() if d.is_dir() and DAY.fullmatch(d.name) and day_scans(state, d.name)) \
+        if root.is_dir() else []
+
+
+def day_scans(state, day):
+    """The newest scan of each project of the day: JSON files with a scorecard in <day>/*/."""
+    newest = {}
+    for path in (state / overlay.RUNS_DIR / day).glob("*/*.json"):
+        scan = read_json(path)
+        if path.name in SKIP_JSON or not isinstance(scan, dict) or not isinstance(scan.get("scorecard"), dict):
+            continue
+        key = scan.get("project") or str(path)
+        if key not in newest or path.stat().st_mtime > newest[key][0]:
+            newest[key] = (path.stat().st_mtime, scan)
+    return [scan for _t, scan in newest.values()]
+
+
+def combine(values, how):
+    """One number of several projects: counts add up, ratios and medians are averaged (shortcut: a mean of project
+    ratios, not a ratio of summed counts; upgrade when the store keeps counts)."""
+    values = [v for v in values if v is not None]
+    if not values:
+        return None
+    return round(sum(values) if how == "sum" else sum(values) / len(values), 2)
+
+
+def aggregate(rows):
+    """({group: {key: number or None}}, {key: why}) over per-project (groups, whys) pairs."""
+    groups, whys = {}, {}
+    for group, _title, kpis in retro_kpi.KPI_GROUPS:
+        groups[group] = {}
+        for key, _label, how in kpis:
+            groups[group][key] = combine([g[group][key] for g, _w in rows], how)
+            if groups[group][key] is None:
+                whys[key] = next((w[key] for _g, w in rows if key in w), NOT_MEASURED)
+    return groups, whys
+
+
+def snapshot(day, rows):
+    groups, whys = aggregate(rows)
+    return {"day": day, "projects": len(rows), "groups": groups, "whys": whys}
+
+
+def load_periods(state, day):
+    """(snapshots of earlier days oldest first, this day's snapshot): the earlier ones are the saved digest.json files."""
+    earlier = [s for s in (read_json(p) for p in sorted((state / "digest").glob("*/digest.json")))
+               if isinstance(s, dict) and str(s.get("day")) < day][-(CHART_POINTS - 1):]
+    return earlier, snapshot(day, [retro_kpi.groups_of(scan) for scan in day_scans(state, day)])
+
+
+def report_texts(state, day):
+    """The cross-project report if the day has one, else each project's own report."""
+    folder = state / overlay.RUNS_DIR / day
+    paths = sorted(folder.glob("cross-project/*.md")) or sorted(
+        p for p in folder.glob("*/work/*.md") if not p.name.endswith("-roles.md"))
+    texts = []
+    for path in paths:
+        try:
+            texts.append(path.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+    return texts
+
+
+def number(value):
+    return NOT_MEASURED if value is None else f"{value:g}"
+
+
+def arrow(now, before):
+    if now is None or before is None:
+        return NOT_MEASURED
+    return "same" if now == before else ("up" if now > before else "down")
+
+
+def kpi_rows(snap, last):
+    """[(group title, [(label, this, last, arrow, why)])] in the order of KPI_GROUPS."""
+    out = []
+    for group, title, kpis in retro_kpi.KPI_GROUPS:
+        rows = []
+        for key, label, _how in kpis:
+            now = snap["groups"][group][key]
+            before = last["groups"][group][key] if last else None
+            rows.append((label, number(now), number(before) if last else "first digest", arrow(now, before),
+                         snap["whys"].get(key, "") if now is None else ""))
+        out.append((title, rows))
+    return out
+
+
+def bars(values):
+    """One chart row: a table of vertical bars, scaled to the series maximum. No SVG, no image, no script (D-15)."""
+    top = max((v for v in values if v), default=0)
+    cells = []
+    for v in values:
+        px = 0 if v is None else max(1, round(CHART_HEIGHT_PX * v / top)) if top and v > 0 else 0
+        cells.append(f'<td valign="bottom" style="padding:0 1px"><div style="height:{px}px;width:10px;'
+                     f'background:#3b7ddd"></div></td>')
+    return f'<table cellspacing="0" cellpadding="0"><tr style="height:{CHART_HEIGHT_PX}px">{"".join(cells)}</tr></table>'
+
+
+def html_body(snaps, texts):
+    """The digest HTML: scorecard, one chart block per group, the full report."""
+    snap, last = snaps[-1], (snaps[-2] if len(snaps) > 1 else None)
+    cell = 'style="padding:3px 10px;border-bottom:1px solid #ddd"'
+    parts = [f"<html><body style=\"font-family:sans-serif\"><h1>Retro digest {html.escape(snap['day'])}</h1>",
+             f"<p>{snap['projects']} project(s) this period.</p><h2>Scorecard</h2>"]
+    for title, rows in kpi_rows(snap, last):
+        parts.append(f"<h3>{title}</h3><table cellspacing=\"0\"><tr><th {cell}>KPI</th><th {cell}>This period</th>"
+                     f"<th {cell}>Last period</th><th {cell}></th></tr>")
+        for label, now, before, change, why in rows:
+            note = f" ({html.escape(why)})" if why else ""
+            parts.append(f"<tr><td {cell}>{html.escape(label)}</td><td {cell}>{now}{note}</td><td {cell}>{before}</td>"
+                         f"<td {cell}>{change}</td></tr>")
+        parts.append("</table>")
+    parts.append(f"<h2>Trend, last {CHART_POINTS} digests</h2>")
+    for group, title, kpis in retro_kpi.KPI_GROUPS:
+        parts.append(f"<h3>{title}</h3><table cellspacing=\"0\">")
+        for key, label, _how in kpis:
+            series = [s["groups"][group][key] for s in snaps]
+            parts.append(f"<tr><td {cell}>{html.escape(label)}</td><td {cell}>{bars(series)}</td></tr>")
+        parts.append("</table>")
+    parts.append("<h2>Full report</h2>")
+    parts += [f'<pre style="white-space:pre-wrap">{html.escape(t)}</pre>' for t in texts] or ["<p>No report for this day.</p>"]
+    return "".join(parts) + "</body></html>"
+
+
+def text_body(snaps, texts):
+    snap, last = snaps[-1], (snaps[-2] if len(snaps) > 1 else None)
+    lines = [f"Retro digest {snap['day']}", ""]
+    for title, rows in kpi_rows(snap, last):
+        lines.append(title)
+        lines += [f"  {label}: {now} | {before} | {change}" + (f" ({why})" if why else "") for label, now, before, change, why in rows]
+    return "\n".join(lines + ["", *texts])
+
+
+def render(state, day):
+    """(snapshot, html, plain text) of the day. Writes nothing."""
+    earlier, snap = load_periods(state, day)
+    texts = report_texts(state, day)
+    return snap, html_body(earlier + [snap], texts), text_body(earlier + [snap], texts)
+
+
+def cmd_build(state, day):
+    snap, page, _plain = render(state, day)
+    folder = state / "digest" / day
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "digest.json").write_text(json.dumps(snap, indent=1) + "\n", encoding="utf-8")
+    (folder / "digest.html").write_text(page, encoding="utf-8")
+    return folder / "digest.html"
+
+
+def cmd_preview(state, day, out):
+    _snap, page, _plain = render(state, day)
+    target = Path(out) if out else state / "digest" / "preview.html"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(page, encoding="utf-8")
+    return target
+
+
+def keychain_password(sender):
+    """The app password from the macOS Keychain, or None. The password is never printed or logged."""
+    run = subprocess.run(["security", "find-generic-password", "-a", sender, "-s", KEYCHAIN_SERVICE, "-w"],
+                         capture_output=True, text=True, timeout=30)
+    return run.stdout.strip() if run.returncode == 0 and run.stdout.strip() else None
+
+
+def scrub_hits(*bodies):
+    """{pattern kind: count} over the bodies, strict mode. Never the matched text."""
+    hits = collections.Counter()
+    for body in bodies:
+        hits.update(h["pattern"] for h in scrub_text("digest", body, scrub_patterns(True)))
+    return hits
+
+
+def message(sender, recipients, snap, page, plain):
+    msg = email.message.EmailMessage()
+    msg["Subject"] = f"Retro digest {snap['day']}"
+    msg["From"], msg["To"] = sender, ", ".join(recipients)
+    msg.set_content(plain)
+    msg.add_alternative(page, subtype="html")
+    return msg
+
+
+def cmd_send(state, now):
+    """Exit code. Sends nothing unless email.enabled is true, the scrub is clean and the Keychain has the password."""
+    settings = overlay.settings().get("email")
+    if not isinstance(settings, dict) or settings.get("enabled") is not True:
+        return 0
+    sender, recipients = settings.get("from"), settings.get("to")
+    if not isinstance(sender, str) or not isinstance(recipients, list) or not recipients:
+        log(state, "send refused: email settings need from and to")
+        return 1
+    days = data_days(state)
+    day = days[-1] if days else None
+    if not day or (not now and day != datetime.date.today().isoformat()):
+        return 0
+    folder = state / "digest" / day
+    if (folder / "sent.json").exists():
+        return 0
+    snap, page, plain = render(state, day)
+    hits = scrub_hits(page, plain)
+    if hits:
+        log(state, "send blocked by the scrub: " + ", ".join(f"{k} x{n}" for k, n in sorted(hits.items())))
+        return 1
+    password = keychain_password(sender)
+    if not password:
+        log(state, "send refused: no password in the Keychain")
+        return 1
+    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ssl.create_default_context(), timeout=SMTP_TIMEOUT) as server:
+        server.login(sender, password)
+        server.send_message(message(sender, recipients, snap, page, plain))
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "sent.json").write_text(json.dumps({"day": day}) + "\n", encoding="utf-8")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Daily retro digest.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("build", "preview"):
+        p = sub.add_parser(name)
+        p.add_argument("--day")
+    sub.choices["preview"].add_argument("--out")
+    sub.add_parser("send").add_argument("--now", action="store_true")
+    sub.add_parser("setup")
+    a = ap.parse_args(argv)
+    if a.cmd == "setup":
+        print(SETUP)
+        return 0
+    state = overlay.state_dir()
+    if a.cmd == "send":
+        return cmd_send(state, a.now)
+    day = a.day or next(iter(data_days(state)[::-1]), None)
+    if not day or not DAY.fullmatch(day):
+        print("retro-digest: no retro data to build from", file=sys.stderr)
+        return 1
+    print(cmd_build(state, day) if a.cmd == "build" else cmd_preview(state, day, a.out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

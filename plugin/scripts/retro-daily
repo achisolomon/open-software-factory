@@ -338,6 +338,21 @@ def run_project(root, state, run_dir, project, slug, log):
         return "run-error"
 
 
+def run_digest(root, log):
+    """Build and send the day's digest after the last project. A failure puts one line in the log and nothing else:
+    the retro run's own result never depends on the mail (RT-010)."""
+    try:
+        for sub in ("build", "send"):
+            with open(log, "a", encoding="utf-8") as out:
+                run = subprocess.run([sys.executable, str(root / "scripts" / "retro-digest"), sub],
+                                     stdout=out, stderr=subprocess.STDOUT, timeout=SCAN_TIMEOUT)
+            if run.returncode:
+                raise RuntimeError(f"exit {run.returncode}")
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as err:
+        with open(log, "a", encoding="utf-8") as out:
+            out.write(f"retro: digest {sub} failed: {type(err).__name__}\n")
+
+
 def start_log(log):
     """Rotate a big log to retro.log.1, then add one separator line for this run."""
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -394,6 +409,7 @@ def main():
     slugs = {p: free_slug(day_dir, p, s) for p, s in slug_map([d["project"] for d in due]).items()}
     folders = {d["project"]: project_folder(day_dir, d, slugs[d["project"]]) for d in due}
     results = [(d, run_project(root, state, folders[d["project"]], d, slugs[d["project"]], log)) for d in due]
+    run_digest(root, log)
     failures = [f"{word} {slugs[d['project']]}" for d, word in results if word]
     if failures:
         return fail(state, failures)
