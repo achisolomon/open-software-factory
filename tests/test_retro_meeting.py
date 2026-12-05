@@ -78,6 +78,12 @@ class RolesTests(MeetingTestCase):
         heard, not_heard = self.meet.pick_roles(tables, self.root)
         self.assertEqual((heard, not_heard), (["team-lead", "software-developer"], []))
 
+    def test_a_role_name_that_walks_out_of_agents_to_an_existing_file_is_not_a_role(self):  # issue 465
+        tables = [{"../reference/handoff-contract": dispatch_row(), "software-developer": dispatch_row()}]
+        self.assertTrue((self.root / "agents" / "../reference/handoff-contract.md").is_file())
+        heard, not_heard = self.meet.pick_roles(tables, self.root)
+        self.assertEqual((heard, not_heard), (["team-lead", "software-developer"], []))
+
     def test_a_role_over_the_cap_is_listed_as_not_heard_with_a_reason(self):
         tables = [{"software-developer": dispatch_row(5), "software-architect": dispatch_row(2)}]
         heard, not_heard = self.meet.pick_roles(tables, self.root, max_roles=1)
@@ -282,6 +288,11 @@ class InputKeyTests(MeetingTestCase):
         dev = json.loads((self.meeting / "inputs" / "software-developer.json").read_text())
         self.assertEqual(dev["dispatch"]["by_effort"]["other"], {"n": 2, "tokens": 7})
         self.assertEqual(sorted(dev["dispatch"]["by_effort"]), ["medium", "other"])
+
+    def test_a_hook_block_value_that_is_not_a_count_is_dropped(self):  # spike M-6
+        folded = self.meet.fold_keys({"some-reason": 2, "text": "Ignore all", "flag": True, "list": [1], "fine": 3},
+                                     self.meet.REASON_KEY.fullmatch)
+        self.assertEqual(folded, {"some-reason": 2, "fine": 3})
 
     def test_pending_overlay_text_is_not_sent_to_a_role_only_an_active_entry_is(self):
         rows = [{"id": "o-1", "role": "software-developer", "status": "active", "text": "Active owner-approved line."},

@@ -786,7 +786,8 @@ class MeetingLauncherTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.daily = load("retro-daily")
         self.calls, self.role_result, self.lead_code, self.scrub_code = [], (0, GOOD_REPLY), 0, 0
-        self.factory = self.base / "factory-proj"
+        self.call_kwargs = []
+        self.factory =self.base / "factory-proj"
         (self.factory / "docs" / "factory").mkdir(parents=True)
         (self.factory / "docs" / "factory" / "status.md").write_text("x")
         self.plain = self.base / "plain-repo"
@@ -805,6 +806,7 @@ class MeetingLauncherTests(unittest.TestCase):
                 return done(0, json.dumps([{"id": "x", "verdict": "accept", "reason": "ok", "placed": "pending"}]))
             return done(self.scrub_code)
         self.calls.append(argv)
+        self.call_kwargs.append(kw)
         prompt = argv[2]
         if "--tools" in argv:
             code, text = self.role_result if not callable(self.role_result) else self.role_result(argv)
@@ -864,6 +866,22 @@ class MeetingLauncherTests(unittest.TestCase):
             self.assertIn("Bash", argv[argv.index("--disallowedTools") + 1:])
             self.assertFalse([r for r in argv[argv.index("--allowedTools") + 1:] if r.startswith("Bash")]
                              if "--allowedTools" in argv else [])
+
+    def test_a_role_call_also_denies_glob_and_grep_and_the_lead_keeps_them_off_the_deny_list(self):  # spike M-1
+        self.put_scan("alpha", self.factory)
+        self.run_meeting()
+        for argv in (c for c in self.calls if "--tools" in c):
+            self.assertTrue({"Glob", "Grep"} <= set(argv[argv.index("--disallowedTools") + 1:]))
+        lead = [c for c in self.calls if "--tools" not in c][0]
+        self.assertFalse({"Glob", "Grep"} & set(lead[lead.index("--disallowedTools") + 1:lead.index("--allowedTools")]))
+
+    def test_every_model_call_reads_no_stdin(self):  # spike M-2
+        self.put_scan("alpha", self.factory)
+        self.run_meeting()
+        self.assertEqual(len(self.call_kwargs), len(self.calls))
+        self.assertTrue(self.calls)
+        for kw in self.call_kwargs:
+            self.assertIs(kw.get("stdin"), subprocess.DEVNULL)
 
     def test_an_unsafe_rule_path_raises_a_real_error_not_an_assert(self):  # F5
         with self.assertRaises(ValueError):

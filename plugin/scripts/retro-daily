@@ -428,8 +428,9 @@ def meeting_agent_command(root, meeting, kind, prompt, settings, role=None, scan
     common = ["claude", "-p", prompt, "--plugin-dir", str(root), "--permission-mode", "dontAsk",
               "--setting-sources", "project", "--strict-mcp-config"]
     denied = ["--disallowedTools", *DISALLOWED, "Bash", *(read_rule(Path.home() / f) for f in SECRET_FOLDERS)]
-    if kind == "role":
-        return [*common, "--agent", f"software-factory:{role}", "--model", settings["role_model"], "--tools", "", *denied]
+    if kind == "role":  # --tools "" does not hide Glob and Grep (spike): deny them too, so two layers hold
+        return [*common, "--agent", f"software-factory:{role}", "--model", settings["role_model"], "--tools", "", *denied,
+                "Glob", "Grep"]
     reads = [f"Read(/{s})" for s in scans] if kind == "report-only" else [read_rule(meeting)]
     allowed = [*reads, read_rule(root), f"Edit(/{Path(meeting) / WORK_DIR}/**)"]
     return [*common, "--agent", "software-factory:retro", "--model", settings["lead_model"], *denied, "--allowedTools", *allowed]
@@ -440,7 +441,7 @@ def call_model(argv, timeout, output_cap, cwd):
     to the caller and never logged (it is untrusted and may hold a secret)."""
     try:
         run = subprocess.run(argv, capture_output=True, text=True, cwd=str(cwd), timeout=max(1, timeout),
-                             env=agent_env(output_cap))
+                             env=agent_env(output_cap), stdin=subprocess.DEVNULL)  # an open pipe costs a 3 s wait per call
     except subprocess.TimeoutExpired:
         return None, "timeout"
     except OSError:
