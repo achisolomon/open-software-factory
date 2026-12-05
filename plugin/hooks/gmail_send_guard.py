@@ -1,7 +1,8 @@
-"""PreToolUse hook (Gmail connector tools): lets the daily digest mail leave, and nothing else (RT-010).
+"""PreToolUse hook (every tool): lets the daily digest mail leave, and nothing else (RT-010).
 
 The hook acts only when the environment holds RETRO_DIGEST_SEND, a run id that retro-digest sets for its one headless
-call. Without it the hook does nothing, so normal sessions are untouched. With it, one call is allowed: send_message
+call. Without it the hook does nothing, so normal sessions are untouched. With it, a tool outside Gmail is denied (and
+not noted), and one call is allowed: send_message
 with recipients equal to the `to` of <state>/approvals/email.json, and a subject, body and htmlBody whose SHA-256 equal
 the ones retro-digest wrote to <state>/approvals/digest-send-<run id>.json before the call. Any other field, any other
 Gmail tool, a second send and any fault is denied. The answer ("allowed" or "denied: <fixed reason>") and then the
@@ -21,7 +22,9 @@ import approval_ledger  # noqa: E402
 
 MARKER_ENV = "RETRO_DIGEST_SEND"
 RUN_ID = re.compile(r"[0-9a-f]{32}")
-SEND_TOOL = "mcp__claude_ai_Gmail__send_message"
+GMAIL_PREFIX = "mcp__claude_ai_Gmail__"
+SEND_TOOL = GMAIL_PREFIX + "send_message"
+SCHEMA_TOOL = "ToolSearch"
 ALLOWED_FIELDS = {"to", "subject", "body", "htmlBody"}
 ADDRESS_SEPARATORS = re.compile(r"[,;]")
 
@@ -70,10 +73,11 @@ def check(tool_name, tool_input, run_id):
             raise Denied(f"{field} is not the prepared digest")
 
 
-def write_verdict(run_id, verdict):
-    """Append, so the first line stays the first answer of the run: the launcher reads that one."""
+def write_verdict(run_id, verdict, claim=False):
+    """Append, so the first line stays the first answer of the run: the launcher reads that one. A claim creates the
+    file with O_EXCL and raises FileExistsError when another call got there first: of two parallel sends, one is allowed."""
     path = approval_ledger.approvals_dir() / f"digest-send-{run_id}.verdict"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | (os.O_EXCL if claim else os.O_APPEND) | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "a", encoding="utf-8") as handle:
         handle.write(verdict + "\n")
 
@@ -107,11 +111,21 @@ def main():
             except Exception:
                 pass  # the launcher reads a missing "sent" as a failed send
             return 0
+        tool_name = str(payload.get("tool_name"))
+        if tool_name == SCHEMA_TOOL:
+            return 0  # connector tools are deferred: the call needs this tool to load the send schema. It acts on nothing.
+        if not tool_name.startswith(GMAIL_PREFIX):  # a tool outside Gmail (a calendar create): no run answer
+            print(json.dumps(decision("deny", "Software Factory: only send_message may run during the digest send.")))
+            return 0
         if already_answered(run_id):
             raise Denied("one mail per run")
-        check(str(payload.get("tool_name")), payload.get("tool_input"), run_id)
-        verdict = decision("allow", "the prepared digest mail")
-        note = "allowed"
+        check(tool_name, payload.get("tool_input"), run_id)
+        try:
+            write_verdict(run_id, "allowed", claim=True)
+        except FileExistsError:
+            raise Denied("one mail per run") from None
+        print(json.dumps(decision("allow", "the prepared digest mail")))
+        return 0
     except Denied as err:
         verdict, note = decision("deny", f"Software Factory: {err}."), f"denied: {err}"
     except Exception as err:  # fail closed: any fault in the marked run is a refusal

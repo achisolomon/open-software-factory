@@ -35,6 +35,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
@@ -49,7 +50,7 @@ from retro_scrub import scrub_text  # noqa: E402
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 SEND_TIMEOUT = 240  # seconds for the one headless call
 SEND_MODEL = "haiku"
-SEND_DENIED_TOOLS = ["Bash", "Read", "Write", "Edit", "WebFetch", "WebSearch"]
+SEND_DENIED_TOOLS = ["Bash", "Read", "Write", "Edit", "WebFetch", "WebSearch", "Glob", "Grep", "Agent", "Task", "NotebookEdit"]
 # The call may use the one send tool; --plugin-dir loads the guard hook that checks its arguments.
 SEND_PROMPT = ("Call the tool mcp__claude_ai_Gmail__send_message exactly once, with exactly these arguments and no "
                "others. Every value must stay unchanged, character for character. Call no other tool and write no "
@@ -379,12 +380,17 @@ def cmd_preview(state, day, out):
     return target
 
 
-def load_check():
-    """retro-check as a module (its file name has a dash): it owns the private word list."""
-    loader = SourceFileLoader("retro_check_for_digest", str(Path(__file__).with_name("retro-check")))
+def load_script(name):
+    """A sibling script as a module (its file name has a dash)."""
+    loader = SourceFileLoader(f"{name.replace('-', '_')}_for_digest", str(Path(__file__).with_name(name)))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
     return module
+
+
+def load_check():
+    """retro-check owns the private word list."""
+    return load_script("retro-check")
 
 
 def scrub_hits(day, *bodies):
@@ -417,13 +423,18 @@ def deliver(subject, recipients, plain, page):
         json.dump({name: gmail_send_guard.sha256(text) for name, text in fields.items()}, handle)
     plugin_root = Path(__file__).resolve().parents[1]
     # The prompt goes in on stdin: --disallowedTools takes every word after it, and a large body would hit the argv limit.
+    # Locked down like the meeting calls (#467): no user settings (the plugin's guard hook still loads with --plugin-dir),
+    # no prompts, the env of retro-daily, and an empty folder as cwd. The MCP flags stay open: the send is a connector.
     argv = ["claude", "-p", "--model", SEND_MODEL, "--output-format", "json", "--plugin-dir", str(plugin_root),
-            "--allowedTools", "mcp__claude_ai_Gmail__send_message", "--disallowedTools", *SEND_DENIED_TOOLS]
+            "--permission-mode", "dontAsk", "--setting-sources", "project",
+            "--allowedTools", gmail_send_guard.SEND_TOOL, "--disallowedTools", *SEND_DENIED_TOOLS]
     prompt = SEND_PROMPT + json.dumps({"to": recipients, **fields}, ensure_ascii=False)
+    env = {**load_script("retro-daily").agent_env(), gmail_send_guard.MARKER_ENV: run_id}
     try:
         try:
-            run = subprocess.run(argv, input=prompt, capture_output=True, text=True, timeout=SEND_TIMEOUT,
-                                 env={**os.environ, gmail_send_guard.MARKER_ENV: run_id})
+            with tempfile.TemporaryDirectory() as empty_cwd:
+                run = subprocess.run(argv, input=prompt, capture_output=True, text=True, timeout=SEND_TIMEOUT,
+                                     env=env, cwd=empty_cwd)
         except subprocess.TimeoutExpired:
             raise DigestError("timeout") from None
         except OSError:

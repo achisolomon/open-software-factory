@@ -32,7 +32,7 @@
         ]
       },
       {
-        "matcher": "mcp__claude_ai_Gmail__.*",
+        "matcher": "",
         "hooks": [
           {
             "type": "command",

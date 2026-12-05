@@ -123,6 +123,24 @@ class MarkedRunTests(GuardTestCase):
                 self.assertEqual(self.decision(output), "deny")
                 (self.approvals / f"digest-send-{RUN_ID}.verdict").unlink()
 
+    def test_a_tool_outside_gmail_is_denied_and_leaves_no_answer_behind(self):
+        for name in ("mcp__claude_ai_Google_Calendar__create_event", "Glob", "Agent"):
+            with self.subTest(name=name):
+                self.assertEqual(self.decision(self.run_hook(self.pre(tool_name=name))), "deny")
+                self.assertFalse((self.approvals / f"digest-send-{RUN_ID}.verdict").exists())
+        self.assertEqual(self.decision(self.run_hook(self.pre())), "allow")
+
+    def test_tool_search_is_left_to_the_normal_flow_so_the_deferred_send_schema_can_load(self):
+        self.assertIsNone(self.run_hook(self.pre(tool_name="ToolSearch")))
+        self.assertFalse((self.approvals / f"digest-send-{RUN_ID}.verdict").exists())
+
+    def test_of_two_parallel_sends_that_both_passed_the_first_look_only_one_is_allowed(self):
+        with mock.patch.object(self.guard, "already_answered", return_value=False):
+            first = self.run_hook(self.pre())
+            second = self.run_hook(self.pre())
+        self.assertEqual([self.decision(first), self.decision(second)], ["allow", "deny"])
+        self.assertEqual(self.verdict_lines(), ["allowed", "denied: one mail per run"])
+
     def test_a_second_send_in_the_same_run_is_denied_and_the_first_answer_stays_first(self):
         self.assertEqual(self.decision(self.run_hook(self.pre())), "allow")
         self.assertEqual(self.decision(self.run_hook(self.pre())), "deny")
@@ -191,11 +209,11 @@ class RecipientSplitTests(GuardTestCase):
 
 
 class HookRegistrationTests(unittest.TestCase):
-    def test_hooks_json_registers_the_guard_for_every_gmail_tool_and_the_send_results(self):
+    def test_hooks_json_registers_the_guard_for_every_tool_and_the_send_results(self):
         hooks = json.loads((HOOKS / "hooks.json").read_text())["hooks"]
         found = {event: [group["matcher"] for group in groups if any("gmail_send_guard.py" in h["command"] for h in group["hooks"])]
                  for event, groups in hooks.items()}
-        self.assertEqual(found["PreToolUse"], ["mcp__claude_ai_Gmail__.*"])
+        self.assertEqual(found["PreToolUse"], [""])  # every tool: the guard denies the ones outside Gmail in a marked run
         self.assertEqual(found["PostToolUse"], [SEND])
         self.assertEqual(found["PostToolUseFailure"], [SEND])
 

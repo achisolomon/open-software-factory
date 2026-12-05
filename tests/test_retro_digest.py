@@ -447,6 +447,15 @@ class SendTests(DigestTestCase):
         self.assertEqual(argv[argv.index("--allowedTools") + 1], "mcp__claude_ai_Gmail__send_message")
         self.assertTrue({"Bash", "Read", "Write", "Edit", "WebFetch", "WebSearch"} <= set(argv[argv.index("--disallowedTools"):]))
         self.assertGreater(call["timeout"], 0)
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+        self.assertTrue({"Glob", "Grep", "Agent", "Task", "NotebookEdit"} <= set(argv[argv.index("--disallowedTools"):]))
+        # the guard loads as a hook of the plugin, which --plugin-dir brings in even with project-only settings
+        plugin = Path(argv[argv.index("--plugin-dir") + 1])
+        self.assertIn("gmail_send_guard.py", (plugin / "hooks" / "hooks.json").read_text())
+        self.assertNotIn("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", call["env"])
+        self.assertNotIn("CLAUDECODE", call["env"])
+        self.assertEqual(call["env"]["RETRO_HEADLESS"], "1")  # agent_env of retro-daily
         mail = json.loads(call["input"].split("\n", 1)[1])
         self.assertEqual(mail["to"], ["one@example.com", "two@example.com"])
         self.assertEqual(mail["subject"], f"Retro digest {DAY}")
