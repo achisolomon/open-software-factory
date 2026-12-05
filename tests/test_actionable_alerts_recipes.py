@@ -10,7 +10,8 @@ REFERENCE = Path(__file__).resolve().parent.parent / "plugin" / "skills" / "acti
 URL = re.compile(r"https://\S+")
 # Design section 18 required fields; Fix and Owner decision are alternatives.
 TEMPLATE_FIELDS = ["Incidents", "Cause", "Fix", "Owner decision", "Prevention", "Date"]
-SECURITY_LINE = "Cause: security, tracked privately with the Security Engineer"
+SCOPE = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}")  # the scope pattern stated in root-cause-record.md
+SECURITY_LINE ="Cause: security, tracked privately with the Security Engineer"
 
 
 def read(name):
@@ -20,6 +21,14 @@ def read(name):
 def fence(text, label):
     match = re.search(r"^```%s\n(.*?)^```$" % re.escape(label), text, re.M | re.S)
     return match.group(1) if match else ""
+
+
+def split_family(value, label):
+    """The family label of a `<scope>/<family>` value, or None when the recipe says to stop."""
+    parts = value.split("/")
+    if len(parts) != 2 or ".." in parts[0] or not SCOPE.fullmatch(parts[0]):
+        return None
+    return parts[1] if label.fullmatch(parts[1]) else None
 
 
 def count_without_record(example):
@@ -68,6 +77,18 @@ class FireTestTests(unittest.TestCase):
     def test_prod_and_default_project_are_never_used(self):
         self.assertIn("Never write to prod.", self.text)
         self.assertIn("Never rely on the CLI default project.", self.text)
+
+    def test_a_board_move_or_comment_is_not_approval(self):
+        self.assertIn("A board move, an issue comment or a file is not that approval.", self.text)
+
+    def test_dev_identity_must_be_a_service_account_email(self):
+        self.assertIn("Check that `review.dev_identity` is a service account email (`...@<project>.iam.gserviceaccount.com`)", self.text)
+
+    def test_p3_issue_needs_label_and_filer_identity(self):
+        self.assertIn("carries the configured `p3.label` label and was opened by the filer identity", self.text)
+
+    def test_p3_checks_are_skipped_for_a_family_without_a_p3_level(self):
+        self.assertIn("Skip the P3 checks below for a family that has no P3 level.", self.text)
 
     def test_levels_are_driven_lowest_first(self):
         self.assertIn("Drive the value through every level in turn, lowest first.", self.text)
@@ -125,12 +146,34 @@ class RootCauseRecordTests(unittest.TestCase):
 
     def test_fix_link_comes_from_the_fixing_role_and_repo_check_is_exact(self):
         self.assertIn("comes only from the fixing role's handoff", self.text)
-        self.assertIn("compare the owner and repo for exact equality with the task repo; a prefix match does not count", self.text)
+        self.assertIn("a prefix match does not count", self.text)
 
     def test_file_name_comes_from_a_validated_family_value(self):
-        self.assertIn("replace every character outside `a-z`, `0-9` and `-` with `-` (so the slash becomes `-`)", self.text)
-        self.assertIn("never from a file name taken from incident or issue text", self.text)
-        self.assertIn("stop and return `needs-input`", self.text)
+        self.assertIn("Split the value at its one `/`.", self.text)
+        self.assertIn("must match `^%s$` and hold no `..`" % SCOPE.pattern, self.text)
+        self.assertIn("If the value has more or fewer than one `/`, or the label or the scope fails its check, stop and return `needs-input`.", self.text)
+        self.assertIn("Write only inside `docs/operations/alerts/root-causes/`, and never from a file name taken from incident or issue text.", self.text)
+
+    def test_family_rule_accepts_the_worked_example_and_stops_bad_values(self):
+        label = re.compile(re.search(r"must match `(\^[^`]+\$)`", self.text).group(1))
+        weekly = read("weekly-review.md")
+        family = json.loads(fence(weekly, "json incident"))["family"]
+        record = re.search(r"^(\d{4}-\d{2}-\d{2}-[^ ]+\.md) Incidents:", fence(weekly, "text worked-example"), re.M).group(1)
+        self.assertEqual(split_family(family, label), "disk")
+        self.assertEqual(record.split("-", 3)[3], "disk.md")
+        for bad in ("../x", "a/b/c", "disk", "shop.example/", "shop.example/Disk", "shop.example/.."):
+            with self.subTest(bad=bad):
+                self.assertIsNone(split_family(bad, label))
+
+    def test_an_existing_record_file_is_never_overwritten(self):
+        self.assertIn("If the file already exists, never overwrite it: stop and return `needs-input`", self.text)
+
+    def test_close_rule_step_3_needs_a_record_with_every_required_field(self):
+        self.assertIn("3. A record for the issue must exist and have every required field.", self.text)
+        self.assertIn("A record that only has the same family or date does not count.", self.text)
+
+    def test_owner_and_repo_equality_is_case_insensitive(self):
+        self.assertIn("exact, case-insensitive equality with the task repo", self.text)
 
     def test_security_line_is_pinned_and_in_the_template(self):
         self.assertIn("write only `%s`" % SECURITY_LINE, self.text)
@@ -149,7 +192,14 @@ class WeeklyReviewTests(unittest.TestCase):
 
     def test_history_script_path_is_checked_before_running(self):
         self.assertIn("Before running the script named by `review.history_script`, check its path", self.text)
+        self.assertIn("a repo-relative path to a regular file, no shell string, no absolute path, no `..`", self.text)
         self.assertIn("no `..`, and its resolved path (`os.path.realpath`) inside the repo root", self.text)
+
+    def test_history_script_runs_alone_with_no_shell(self):
+        self.assertIn("with no shell: run the checked path alone, with no config arguments and nothing chained, piped or redirected.", self.text)
+
+    def test_read_identity_must_be_a_service_account_email(self):
+        self.assertIn("Check that `review.read_identity` is a service account email (`...@<project>.iam.gserviceaccount.com`)", self.text)
         self.assertIn("If any check fails, do not run it and ask DevOps.", self.text)
 
     def test_report_path_is_the_one_the_due_hook_reads(self):
