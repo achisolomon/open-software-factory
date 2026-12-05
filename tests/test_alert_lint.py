@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -66,7 +67,27 @@ def classify_fixture(name):
 
 
 def failing_ids(stdout):
-    return {FAILURE_LINE.match(line).group("id") for line in stdout.splitlines()}
+    ids = set()
+    for line in stdout.splitlines():
+        match = FAILURE_LINE.match(line)
+        assert match, "output line does not match the format <file>:<line> <resource> <id> <message>: %r" % line
+        ids.add(match.group("id"))
+    return ids
+
+
+def good_text():
+    with open(os.path.join(FIXTURES, "good--AS-1a", "main.tf"), encoding="utf-8") as handle:
+        return handle.read()
+
+
+def write_tree(base, files):
+    """Create {relative path: text} under base and return base."""
+    for relative, text in files.items():
+        path = os.path.join(base, relative)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    return base
 
 
 class FixtureRunnerTest(unittest.TestCase):
@@ -152,9 +173,28 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(len(result.stderr.strip().splitlines()), 1, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
-    def test_missing_config_uses_defaults(self):
-        result = run_lint("--root", self.root, "--config", os.path.join(self.tmp.name, "absent.json"))
+    def test_missing_default_config_uses_defaults(self):
+        result = run_lint("--root", self.root)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (EXIT_OK, "", ""))
+
+    def test_a_named_config_that_does_not_exist_exits_2(self):
+        result = run_lint("--root", self.root, "--config", os.path.join(self.tmp.name, "absent.json"))
+        self.assertEqual(result.returncode, EXIT_ERROR)
+        self.assertEqual(len(result.stderr.strip().splitlines()), 1)
+
+    def test_a_root_that_is_not_a_directory_exits_2_with_its_own_message(self):
+        result = run_lint("--root", os.path.join(self.tmp.name, "absent"))
+        self.assertEqual(result.returncode, EXIT_ERROR)
+        self.assertIn("--root", result.stderr)
+
+    def test_config_over_the_size_cap_exits_2(self):
+        self.assert_config_error({"version": 1, "lint": {"dev_paths": ["x" * 1_100_000]}})
+
+    def test_deeply_nested_config_exits_2_not_1(self):
+        self.assert_config_error("[" * 100_000)
+
+    def test_history_script_must_be_a_repo_relative_path(self):
+        self.assert_config_error({"version": 1, "review": {"history_script": "/bin/sh"}})
 
     def test_valid_config_overrides_a_default(self):
         config = {"version": 1, "lint": {"env_suffixes": ["staging"]}}
@@ -186,8 +226,77 @@ class ConfigTest(unittest.TestCase):
     def test_uncompilable_regex_exits_2(self):
         self.assert_config_error({"version": 1, "lint": {"traffic_metrics": ["("]}})
 
-    def test_path_escaping_the_root_exits_2(self):
-        self.assert_config_error({"version": 1, "lint": {"paths": ["../elsewhere"]}})
+    def test_path_escaping_the_root_with_dotdot_exits_2_even_when_the_target_exists(self):
+        outer = write_tree(self.tmp.name, {"root/main.tf": "", "outside/other.tf": good_text()})
+        result = run_lint("--root", os.path.join(outer, "root"),
+                          "--config", self.write_config({"version": 1, "lint": {"paths": ["../outside"]}}))
+        self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""))
+        self.assertEqual(len(result.stderr.strip().splitlines()), 1)
+
+    def test_a_symlinked_lint_path_that_leaves_the_root_exits_2(self):
+        outer = write_tree(self.tmp.name, {"root/main.tf": "", "outside/other.tf": good_text()})
+        os.symlink(os.path.join(outer, "outside"), os.path.join(outer, "root", "link"))
+        result = run_lint("--root", os.path.join(outer, "root"),
+                          "--config", self.write_config({"version": 1, "lint": {"paths": ["link"]}}))
+        self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""))
+        self.assertIn("outside the root", result.stderr)
+
+
+class CheckSemanticsTest(unittest.TestCase):
+    def lint_tree(self, files):
+        with tempfile.TemporaryDirectory() as tmp:
+            return run_lint("--root", write_tree(tmp, files))
+
+    def test_tier_values_are_early_and_act_now(self):
+        result = self.lint_tree({"main.tf": good_text().replace('"act-now"', '"build-up"')})
+        self.assertEqual(result.returncode, EXIT_FAILURES)
+        self.assertIn("user_labels.tier must be early or act-now", result.stdout)
+        self.assertIn("AS-5a", failing_ids(result.stdout))
+
+    def test_an_early_alert_is_accepted_beside_an_act_now_sibling(self):
+        early = (
+            good_text().replace("shop_pages_down", "shop_pages_slow").replace('"act-now"', '"early"')
+            .replace('priority = "p2"', 'priority = "p3"').replace('"ERROR"', '"WARNING"')
+            .replace("[P2]", "[P3]").replace("p2_channels", "p3_channels")
+        )
+        result = self.lint_tree({"a.tf": good_text(), "b.tf": early})
+        self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
+
+    def test_a_dev_and_a_prod_copy_of_one_family_do_not_collide(self):
+        dev = good_text().replace("(prod)", "(dev)")
+        result = self.lint_tree({"prod/main.tf": good_text(), "dev/main.tf": dev})
+        self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
+
+    def test_two_alerts_of_one_family_and_environment_with_the_same_priority_still_fail(self):
+        twin = good_text().replace("shop_pages_down", "shop_pages_twin")
+        result = self.lint_tree({"a.tf": good_text(), "b.tf": twin})
+        self.assertEqual(result.returncode, EXIT_FAILURES)
+        self.assertIn("AS-5d", failing_ids(result.stdout))
+
+    def test_a_dev_act_now_does_not_satisfy_a_prod_family(self):
+        prod_early = good_text().replace('"act-now"', '"early"')
+        result = self.lint_tree({"prod/main.tf": prod_early, "dev/main.tf": good_text().replace("(prod)", "(dev)")})
+        self.assertEqual(result.returncode, EXIT_FAILURES)
+        self.assertIn("AS-5b", failing_ids(result.stdout))
+
+    def test_gcp_and_tf_checks_are_registered_on_the_raw_resource_type(self):
+        module = load_module()
+        raw = {i: f[1] for i, f in module.CHECK_FUNCS.items() if i.startswith(("GCP-", "TF-"))}
+        self.assertTrue(raw)
+        self.assertEqual(set(raw.values()), {"google_monitoring_alert_policy"})
+
+    def test_a_second_platform_mapping_does_not_run_the_gcp_checks(self):
+        module = load_module()
+        module.MAPPERS["other_alert_policy"] = module.gcp_alert
+        for_each = good_text().replace('combiner     = "OR"', 'combiner     = "OR"\n  for_each = {}')
+        with tempfile.TemporaryDirectory() as tmp:
+            write_tree(tmp, {
+                "gcp/main.tf": for_each,
+                "other/main.tf": for_each.replace("google_monitoring_alert_policy", "other_alert_policy"),
+            })
+            lines = module.lint(tmp, module.load_config(os.path.join(tmp, "absent.json")))
+        self.assertEqual([line for line in lines if " TF-1 " in line and line.startswith("other/")], [])
+        self.assertEqual(len([line for line in lines if " TF-1 " in line and line.startswith("gcp/")]), 1)
 
 
 class VersionTest(unittest.TestCase):
@@ -219,6 +328,18 @@ class SafetyTest(unittest.TestCase):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
         }
         self.assertFalse(called & FORBIDDEN_CALLS)
+
+    def test_no_process_spawning_or_getattr_reach(self):
+        spawners = re.compile(r"^(system|popen|exec\w*|spawn\w*|posix_spawn\w*)$")
+        for node in ast.walk(self.tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                if func.value.id in ("os", "subprocess") and spawners.match(func.attr):
+                    self.fail("%s.%s call at line %d" % (func.value.id, func.attr, node.lineno))
+            if isinstance(func, ast.Name) and func.id == "getattr":
+                self.fail("getattr call at line %d" % node.lineno)
 
     def test_no_shell_true(self):
         for node in ast.walk(self.tree):
@@ -258,11 +379,74 @@ class SafetyTest(unittest.TestCase):
         self.assert_clean_error(self.lint_text("}\n"))
 
     def test_failure_output_has_no_control_characters(self):
-        result = self.lint_text(
-            'resource "google_monitoring_alert_policy" "p" {\n  display_name = "[P1] \x1b[31mred (prod)"\n}\n'
-        )
+        # AS-1b echoes the severity, so the escape byte reaches the output unless _safe replaces it.
+        text = good_text().replace('severity     = "ERROR"', 'severity     = "\x1b[31mERROR"')
+        result = self.lint_text(text)
         self.assertEqual(result.returncode, EXIT_FAILURES)
         self.assertNotIn("\x1b", result.stdout)
+        self.assertIn("?[31mERROR", result.stdout)
+
+    def assert_fast_and_reports(self, text, check_id):
+        started = time.monotonic()
+        result = self.lint_text(text)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(result.returncode, EXIT_FAILURES, result.stderr)
+        self.assertIn(check_id, failing_ids(result.stdout))
+
+    def test_as_3b_with_200_blank_lines_and_no_step_is_fast_and_still_reported(self):
+        steps = re.search(r"      1\. .*\n      3\. [^\n]*\n", good_text(), re.S).group(0)
+        text = good_text().replace(steps, "\n" * 200 + "      read the runbook\n")
+        self.assert_fast_and_reports(text, "AS-3b")
+
+    def test_as_3b_with_blank_lines_only_under_do_now_is_fast_and_still_reported(self):
+        steps = re.search(r"      1\. .*\n      3\. [^\n]*\n", good_text(), re.S).group(0)
+        self.assert_fast_and_reports(good_text().replace(steps, "      \n" * 2000), "AS-3b")
+
+    def test_the_label_regex_is_not_quadratic_on_a_long_word_run(self):
+        module = load_module()
+        started = time.monotonic()
+        for _ in range(200):
+            module.LABEL_PAIR.findall("w" * module.MAX_LINE)
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_joined_multi_line_values_are_capped_before_any_regex(self):
+        module = load_module()
+        block = module.parse_hcl("a = [\n" + '  "%s",\n' % ("x" * 1500) * 20 + "]\n")
+        self.assertLessEqual(len(block.attrs["a"][0]), module.MAX_LINE)
+
+    def test_heredoc_bodies_are_capped(self):
+        module = load_module()
+        block = module.parse_hcl("a = <<-EOT\n" + ("y" * 1000 + "\n") * 100 + "EOT\n")
+        self.assertLessEqual(len(block.attrs["a"][0]), module.MAX_HEREDOC)
+
+    def test_a_symlinked_tf_file_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_tree(tmp, {"real/bad.tf": 'resource "google_monitoring_alert_policy" "p" {\n}\n'})
+            os.makedirs(os.path.join(tmp, "root"))
+            os.symlink(os.path.join(tmp, "real", "bad.tf"), os.path.join(tmp, "root", "link.tf"))
+            result = run_lint("--root", os.path.join(tmp, "root"))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (EXIT_OK, "", ""))
+
+    def test_a_file_over_the_2_mb_cap_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "big.tf"), "w", encoding="utf-8") as handle:
+                handle.write("#" * 2_000_001)
+            result = run_lint("--root", tmp)
+        self.assert_clean_error(result)
+        self.assertIn("larger than", result.stderr)
+
+    def test_skip_dirs_are_not_walked_unless_the_config_empties_them(self):
+        bad = 'resource "google_monitoring_alert_policy" "p" {\n}\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            write_tree(tmp, {".terraform/modules/bad.tf": bad})
+            skipped = run_lint("--root", tmp)
+            config = os.path.join(tmp, "config.json")
+            with open(config, "w", encoding="utf-8") as handle:
+                json.dump({"version": 1, "lint": {"skip_dirs": []}}, handle)
+            walked = run_lint("--root", tmp, "--config", config)
+        self.assertEqual((skipped.returncode, skipped.stdout), (EXIT_OK, ""))
+        self.assertEqual(walked.returncode, EXIT_FAILURES)
 
 
 if __name__ == "__main__":
