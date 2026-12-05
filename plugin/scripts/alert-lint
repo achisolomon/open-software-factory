@@ -784,39 +784,63 @@ def _marker_text(markers):
     return text
 
 
-def _unless(record):
-    """(lower query, higher query or None) when the level is one PromQL condition `lower [unless higher]`, else None.
+# Words that make a PromQL expression more than one comparison: a set operator, a vector-matching or bool modifier, or another comparison.
+PROMQL_BREAKERS = {"or", "and", "unless", "bool", "on", "ignoring", "group_left", "group_right", ">", ">=", "<", "<=", "==", "!="}
 
-    shortcut: the higher query is compared as text (white space collapsed, `unless` any case) with the next level's
-    own query, and the queries are assumed to nest (a higher level's series are inside the lower one's); upgrade by
-    evaluating the expressions when a project needs more than the chained-threshold form.
+
+def _threshold_side(tokens):
+    """(expression words, operator, number) for `<expression> > <number>` or `>=`, else None."""
+    words = [token for token in tokens if token[0] not in ASCII_SPACE]
+    if len(words) < 3 or words[-2] not in (">", ">=") or not NUMBER.fullmatch(words[-1]):
+        return None
+    expression = tuple(words[:-2])
+    if any(word[0] != '"' and word.lower() in PROMQL_BREAKERS for word in expression):
+        return None
+    return expression, words[-2], float(words[-1])
+
+
+def _unless(record):
+    """((expression, operator, number), the same for the unless side or None) for one PromQL condition `E > t [unless E > t2]`, else None.
+
+    Only the chained-threshold form is read: one comparison, `>` or `>=`, against a literal number, with
+    an optional `unless` and one more such comparison. Everything else (a set operator such as `or`, a glued `unless(`,
+    a grouping, a `#` comment) is not read, so the family fails closed.
+    shortcut: the tokenizer splits on white space and double quotes only, so `x>1` (no spaces) and PromQL single
+    quotes or backticks are unreadable and fail closed (single quotes and backticks are refused outright); upgrade by
+    a PromQL parser if a project needs another shape.
     """
     if len(record.conditions) != 1 or record.conditions[0].kind != "condition_prometheus_query_language":
         return None
     tokens = _plain_tokens(_hcl_text(record.conditions[0], "query"))
-    # A `#` comment can swallow the rest of a multi-line query, so it is not ours to read.
-    if not tokens or any(token[0] != '"' and "#" in token for token in tokens):
+    # A `#` comment can swallow the rest of a multi-line query, and a single quote or backtick opens a string the tokenizer does not see.
+    if not tokens or any(token[0] != '"' and any(char in token for char in "#'`") for token in tokens):
         return None
-    sides, current = [], []
+    sides = [[]]
     for token in tokens:
         if token[0] != '"' and token.lower() == "unless":
-            sides.append(current)
-            current = []
+            sides.append([])
         else:
-            current.append(" " if token[0] in ASCII_SPACE else token)
-    queries = ["".join(side).strip() for side in sides + [current]]
-    return (queries[0], queries[1] if len(queries) == 2 else None) if len(queries) <= 2 and all(queries) else None
+            sides[-1].append(token)
+    parsed = [_threshold_side(side) for side in sides]
+    return None if len(sides) > 2 or None in parsed else (parsed[0], parsed[1] if len(parsed) == 2 else None)
 
 
 def _unless_problems(levels, queries):
-    """(owner level, message) for a level whose unless is not the next level's query, and a top level that has one."""
+    """(owner level, message) unless the levels (lowest first) read one expression, rise in number, and each unless is the next level's own comparison."""
+    lowers = [lower for lower, _ in queries]
+    if len({lower[0] for lower in lowers}) > 1:
+        return [(levels[0], "levels read different expressions, so their bands cannot exclude each other")]
     problems = []
     for index, (level, (lower, higher)) in enumerate(zip(levels, queries)):
         if index == len(levels) - 1:
             if higher:
                 problems.append((level, "%s is the top level and has an unless, so nothing fires above it" % level.resource))
-        elif higher != queries[index + 1][0] or lower == queries[index + 1][0]:
-            problems.append((level, "%s must be its own query, then unless the different query of the next level %s" % (level.resource, levels[index + 1].resource)))
+            continue
+        following = lowers[index + 1]
+        if higher != following:
+            problems.append((level, "%s must end with unless and the comparison of the next level %s, written the same" % (level.resource, levels[index + 1].resource)))
+        elif not lower[2] < following[2]:
+            problems.append((level, "%s must have a number below the next level %s" % (level.resource, levels[index + 1].resource)))
     return problems
 
 

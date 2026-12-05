@@ -532,7 +532,6 @@ class BandingTest(unittest.TestCase):
             with self.subTest(filter=text):
                 self.assertIsNone(self.module._marker(self.level(text)))
 
-
     def test_an_hcl_unicode_escape_in_a_quoted_filter_is_not_a_marker(self):
         # #646: HCL renders \u and \U escapes, so what the lint reads is not what Cloud Logging gets (fail closed).
         marker = r'jsonPayload.alert_level = \"P2\"'  # a real marker clause stays readable next to the hiding escape
@@ -598,6 +597,84 @@ class BandingTest(unittest.TestCase):
                 result = self.lint_text(base.replace(old, new, 1))
                 self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
                 self.assertIn("no recognized banding", result.stdout)
+
+    UNLESS_QUERIES = (
+        '"shop_disk_used_ratio > 0.8 unless shop_disk_used_ratio > 0.9"',
+        '"shop_disk_used_ratio > 0.9 unless shop_disk_used_ratio > 0.95"',
+        '"shop_disk_used_ratio > 0.95"',
+    )
+
+    def unless_family(self, p3, p2, p1):
+        """The good unless fixture with the three level queries replaced (each an HCL string literal)."""
+        text = fixture_text("good--AS-5d--three-levels-unless")
+        for old, new in zip(self.UNLESS_QUERIES, (p3, p2, p1)):
+            text = text.replace(old, new, 1)
+        return text
+
+    def test_a_chain_that_reads_a_different_expression_on_each_level_fails(self):
+        # #678: every unless names the next level's query, yet the levels are three metrics that do not nest.
+        result = self.lint_text(self.unless_family('"a > 0.8 unless b > 0.9"', '"b > 0.9 unless c > 0.95"', '"c > 0.95"'))
+        self.assertEqual((result.returncode, failing_ids(result.stdout)), (EXIT_FAILURES, {"AS-5d"}))
+        self.assertIn("different expressions", result.stdout)
+
+    def test_an_inverted_chain_fails_because_the_numbers_do_not_rise(self):
+        result = self.lint_text(self.unless_family(
+            '"e > 0.9 unless e > 0.8"', '"e > 0.8 unless e > 0.95"', '"e > 0.95"'))
+        self.assertEqual((result.returncode, failing_ids(result.stdout)), (EXIT_FAILURES, {"AS-5d"}))
+        self.assertIn("disk_p3 must have a number below", result.stdout)
+
+    def test_a_level_whose_number_equals_the_next_level_fails_even_when_the_chain_links(self):
+        # #675 M3: the unless equals the next query, but the level and the next level start at the same number.
+        result = self.lint_text(self.unless_family(
+            '"e > 0.9 unless e > 0.9"', '"e > 0.9 unless e > 0.95"', '"e > 0.95"'))
+        self.assertIn("disk_p3 must have a number below", result.stdout)
+
+    def test_an_or_before_the_unless_is_not_the_form_because_unless_binds_tighter(self):
+        # #673: `a or b unless c` is `a or (b unless c)`, so the level is open whenever `a` is.
+        for name, query in (
+            ("or before", '"s > 0.8 or s > 0 unless s > 0.9"'),
+            ("or after", '"s > 0.8 unless s > 0.9 or s > 0"'),
+            ("and", '"s > 0.8 and s > 0 unless s > 0.9"'),
+            ("or in the expression", '"s or s > 0.8 unless s > 0.9"'),
+            ("and in the expression", '"s and s > 0.8 unless s > 0.9"'),
+        ):
+            with self.subTest(shape=name):
+                result = self.lint_text(self.unless_family(query.replace("s >", "shop_disk_used_ratio >"), *self.UNLESS_QUERIES[1:]))
+                self.assertEqual((result.returncode, failing_ids(result.stdout)), (EXIT_FAILURES, {"AS-5d"}))
+                self.assertIn("no recognized banding", result.stdout)
+
+    def test_an_unless_glued_to_a_parenthesis_or_a_comparison_glued_to_its_number_is_not_the_form(self):
+        # #670: `unless(` is still the unless operator in PromQL, so a form the lint cannot read must fail, not pass.
+        for name, query in (
+            ("glued unless", '"shop_disk_used_ratio > 0.8 unless(shop_disk_used_ratio > 0.9)"'),
+            ("spaced group", '"shop_disk_used_ratio > 0.8 unless (shop_disk_used_ratio > 0.9)"'),
+            ("glued comparison", '"shop_disk_used_ratio>0.8 unless shop_disk_used_ratio > 0.9"'),
+            ("single quote", '"shop_disk_used_ratio{a=\'x\'} > 0.8 unless shop_disk_used_ratio > 0.9"'),
+            ("less than", '"shop_disk_used_ratio < 0.8 unless shop_disk_used_ratio > 0.9"'),
+        ):
+            with self.subTest(shape=name):
+                result = self.lint_text(self.unless_family(query, *self.UNLESS_QUERIES[1:]))
+                self.assertEqual((result.returncode, failing_ids(result.stdout)), (EXIT_FAILURES, {"AS-5d"}))
+                self.assertIn("no recognized banding", result.stdout)
+
+    def test_the_greater_or_equal_chain_is_the_form_too(self):
+        text = fixture_text("good--AS-5d--three-levels-unless").replace(" > 0.", " >= 0.")
+        self.assertEqual(self.lint_text(text).returncode, EXIT_OK)
+
+    def test_an_expression_with_spaces_inside_it_is_compared_word_by_word(self):
+        spaced = fixture_text("good--AS-5d--three-levels-unless").replace("shop_disk_used_ratio", "rate(x[5m])  / y")
+        self.assertEqual(self.lint_text(spaced).returncode, EXIT_OK)
+
+    def test_two_budgets_with_one_name_in_two_directories_are_two_families(self):
+        # #675 M10: without a suffix in the name, the directory is the environment.
+        budgets = fixture_text("bad-AS-5d--budget-split").replace(" (prod)", "")
+        head, tail = budgets.split('resource "google_billing_budget" "monthly_spend_late"')
+        late = 'resource "google_billing_budget" "monthly_spend_late"' + tail
+        with tempfile.TemporaryDirectory() as tmp:
+            apart = run_lint("--root", write_tree(tmp, {"a/main.tf": head, "b/main.tf": late}))
+        with tempfile.TemporaryDirectory() as tmp:
+            together = run_lint("--root", write_tree(tmp, {"a/main.tf": head, "a/more.tf": late}))
+        self.assertEqual((apart.returncode, together.returncode), (EXIT_OK, EXIT_FAILURES))
 
     def test_two_mechanisms_in_one_family_fail_when_one_is_an_unless(self):
         marker = fixture_text("good--AS-5d--three-levels-marker")
