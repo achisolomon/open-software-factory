@@ -10,8 +10,8 @@ project path to <state>/retros/<today>/<slug>/due.json (retro-check publish read
 that folder, and starts one headless Retro run per project, so one failing project does not stop the others. Each
 project has its own folder, so a run reads and publishes for its own project only (#200). At most MAX_PROJECTS_PER_DAY
 run a day, factory rows first; the rest stay due for the next day. A row marked "report_only" (a repo that is not a
-factory project, see retro-scan) gets a scan without github and a report in <folder>/work/ only: its allow list has no
-overlay, upstream, apply, verdicts, trend, lessons or publish rule. The agent may write only <folder>/work/ and <state>/upstream/; the
+factory project, see retro-scan) gets a scan without github and a report in <folder>/work/ only: it has no Bash tool
+(the launcher scrubs the report after the run) and no read of the project. The agent may write only <folder>/work/ and <state>/upstream/; the
 launcher's files are out of its reach (#192). A failure leaves <state>/retro-failed, which
 holds only fixed status words, an exit code and a project slug, never child output (the full output is in
 <state>/retro.log). Stdlib only, Python 3.9+.
@@ -19,8 +19,6 @@ holds only fixed status words, an exit code and a project slug, never child outp
 
 import datetime
 import hashlib
-import importlib.util
-from importlib.machinery import SourceFileLoader
 import json
 import os
 from pathlib import Path
@@ -91,19 +89,16 @@ def spellings(path):
     return [f'"{path}"'] if " " in path else [path, f'"{path}"']
 
 
-def scrub_commands(root, report):
-    """Every accepted spelling of the report-only scrub line; the quoted one (last) is the line the prompt gives."""
-    return [f"python3 {root}/scripts/retro-check scrub {p}" for p in spellings(str(report))]
+def safe_rule_path(path):
+    """True when the path holds only SAFE_PROJECT characters, so it cannot split a tool list into another rule (#422)."""
+    return bool(SAFE_PROJECT.fullmatch(str(path)))
 
 
-def report_only_tools(root, run_dir, project, slug):
-    """The whole allow list of a report-only run (D-2): reads of this run, the plugin and the project, the scrub of its
-    own report, and writes to <run>/work/. No overlay or upstream folder, no apply, verdicts, trend, lessons or publish."""
-    assert safe_project(project), "project path must pass safe_project() before it goes into a rule"
-    work = run_dir / WORK_DIR
-    return [*(read_rule(folder) for folder in (run_dir, root, project)),
-            *(f"Bash({line})" for line in scrub_commands(root, work / f"{slug}.md")),
-            f"Edit(/{work}/**)"]
+def report_only_tools(root, run_dir):
+    """The whole allow list of a report-only run (D-2): reads of this run and the plugin, and writes to <run>/work/.
+    No Bash (the launcher scrubs the report), no read of the project, no overlay or upstream folder."""
+    assert safe_rule_path(root) and safe_rule_path(run_dir), "paths must be rule-safe before they go into a rule"
+    return [read_rule(run_dir), read_rule(root), f"Edit(/{run_dir / WORK_DIR}/**)"]
 
 
 def check_commands(root, run_dir, project, slug):
@@ -238,18 +233,22 @@ def scan_project(root, run_dir, project, slug):
 
 
 def is_report_only(row):
-    return row.get("report_only") is True
+    """True for the scan's mark, and for a row with no mark whose folder is not a factory project (fail closed)."""
+    mark = row.get("report_only")
+    return mark is True or (mark is None and not os.path.isfile(Path(row["project"]) / "docs" / "factory" / "status.md"))
 
 
 def agent_command(root, state, run_dir, row, slug, prompt):
     """Headless call, locked down (#193): no user or local settings, no MCP, no network, no sub-agents, no prompts.
-    Each rule is its own argv item; the prompt comes first so the variadic tool flags cannot swallow it."""
+    Each rule is its own argv item; the prompt comes first so the variadic tool flags cannot swallow it. A report-only
+    run also loses Bash: read-only shell commands would run without an allow rule and reach past the Read rules (#422)."""
     project = row["project"]
-    allowed = (report_only_tools(root, run_dir, project, slug) if is_report_only(row)
-               else allowed_tools(root, state, run_dir, project, slug))
+    report_only = is_report_only(row)
+    allowed = (report_only_tools(root, run_dir) if report_only else allowed_tools(root, state, run_dir, project, slug))
+    denied = [*disallowed_tools(Path.home(), project), *(["Bash"] if report_only else [])]
     return ["claude", "-p", prompt, "--plugin-dir", str(root), "--agent", "software-factory:retro",
             "--permission-mode", "dontAsk", "--setting-sources", "project", "--strict-mcp-config",
-            "--disallowedTools", *disallowed_tools(Path.home(), project),
+            "--disallowedTools", *denied,
             "--allowedTools", *allowed]
 
 
@@ -267,42 +266,49 @@ def safe_project(project):
     return bool(SAFE_PROJECT.fullmatch(project)) and Path(project).is_absolute() and project == str(Path(project).resolve())
 
 
-def retro_scan_module():
-    """The retro-scan script as a module, so the home-folder rule has one copy (RT-003). Found next to this file, else
-    in the newest installed plugin copy (like load_overlay)."""
-    path = Path(__file__).resolve().with_name("retro-scan")
-    if not path.is_file():
-        path = newest_plugin() / "scripts" / "retro-scan"
-    spec = importlib.util.spec_from_loader("retro_scan", SourceFileLoader("retro_scan", str(path)))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def too_broad(project):
     """True for the home folder, any folder above it (such as /Users or /), or a path that is the same folder by file
-    identity (a symlink, a case variant, `..`). A project inside home is fine."""
-    return retro_scan_module().is_home_or_above(Path(project), Path.home().resolve())
+    identity (a symlink, a case variant, `..`). A project inside home is fine. Without the overlay module: refused."""
+    overlay = load_overlay()
+    return overlay is None or overlay.is_home_or_above(Path(project), Path.home().resolve())
 
 
 def prompt_for(root, state, run_dir, row, slug):
-    """The headless prompt. A report-only row gets the report and its scrub line only, no verdicts or trend line."""
+    """The headless prompt. A report-only row gets the report only: no command, verdicts or trend line."""
     head = (f"Scheduled retro. Plugin root: {root}. State: {state}. Run folder: {run_dir}/. "
             f"Scan file (already made, read it): {run_dir}/{slug}.json. Use {slug} as the slug. "
             f"Write only in {run_dir}/{WORK_DIR}/. Projects (JSON): {json.dumps([row])}\n")
     if is_report_only(row):
-        return (f"Report only: yes. {head}Do the report-only steps: write the report to {run_dir}/{WORK_DIR}/{slug}.md, "
-                f"then run this command line exactly as written, nothing added or re-quoted:\n"
-                f"{scrub_commands(root, run_dir / WORK_DIR / f'{slug}.md')[-1]}")
+        return (f"Report only: yes. {head}Do the report-only steps: write the report to {run_dir}/{WORK_DIR}/{slug}.md. "
+                f"You have no Bash tool: run no command.")
     lines = "\n".join(check_lines(root, run_dir, row["project"], slug))
     return (f"{head}For verdicts and trend, run these command lines exactly as written, nothing added or "
             f"re-quoted:\n{lines}")
+
+
+def scrub_report(root, run_dir, slug, log):
+    """Failure word, or None when the report-only report is clean. A report with a hit is deleted: it is never read."""
+    report = run_dir / WORK_DIR / f"{slug}.md"
+    try:
+        with open(log, "a", encoding="utf-8") as out:
+            run = subprocess.run([sys.executable, str(root / "scripts" / "retro-check"), "scrub", str(report)],
+                                 stdout=out, stderr=subprocess.STDOUT, timeout=SCAN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return "scrub-timeout"
+    if run.returncode:
+        report.unlink(missing_ok=True)
+        return f"scrub-failed {run.returncode}"
+    return None
 
 
 def run_agent(root, state, run_dir, project, slug, log):
     """Failure word, or None when the headless run succeeded."""
     if too_broad(project["project"]) or not safe_project(project["project"]):
         return "bad-project"  # a read rule on the whole home folder or disk would defeat the scoping (#197)
+    if Path(run_dir).resolve().is_relative_to(project["project"]):
+        return "bad-project"  # the run must start outside the project, or its settings and hooks would load (#422 F4)
+    if not all(safe_rule_path(p) for p in (root, state, run_dir)):
+        return "bad-state"  # these go into rules too: a `) Bash /y` in them would split into a bare Bash rule (#422 F3)
     problem = scan_project(root, run_dir, project, slug)
     if problem:
         return problem
@@ -317,7 +323,19 @@ def run_agent(root, state, run_dir, project, slug, log):
         return "agent-timeout"
     except OSError:
         return "agent-not-started"
-    return f"agent-failed {run.returncode}" if run.returncode else None
+    if run.returncode:
+        return f"agent-failed {run.returncode}"
+    return scrub_report(root, run_dir, slug, log) if is_report_only(project) else None
+
+
+def run_project(root, state, run_dir, project, slug, log):
+    """run_agent(), but an unexpected error ends only this project: its type goes to the log, the others still run."""
+    try:
+        return run_agent(root, state, run_dir, project, slug, log)
+    except Exception as err:  # noqa: BLE001 - see docstring
+        with open(log, "a", encoding="utf-8") as out:
+            out.write(f"retro: {type(err).__name__} while running {slug}\n")
+        return "run-error"
 
 
 def start_log(log):
@@ -367,14 +385,15 @@ def main():
         (state / "retro-failed").unlink(missing_ok=True)
         return 0
     today = datetime.date.today().isoformat()
-    due = sorted(due, key=is_report_only)  # factory first (stable), so the cap never drops one for a report-only row
+    # factory first (stable), so the cap never drops one for a report-only row; report-only rows by most sessions
+    due = sorted(due, key=lambda d: (is_report_only(d), -d.get("sessions", 0) if is_report_only(d) else 0))
     due = [d for d in due[:MAX_PROJECTS_PER_DAY] if claim(state, today, d["project"])]
     if not due:  # another run today has these projects; its result stays in retro-failed
         return 0
     day_dir = state / "retros" / today
     slugs = {p: free_slug(day_dir, p, s) for p, s in slug_map([d["project"] for d in due]).items()}
     folders = {d["project"]: project_folder(day_dir, d, slugs[d["project"]]) for d in due}
-    results = [(d, run_agent(root, state, folders[d["project"]], d, slugs[d["project"]], log)) for d in due]
+    results = [(d, run_project(root, state, folders[d["project"]], d, slugs[d["project"]], log)) for d in due]
     failures = [f"{word} {slugs[d['project']]}" for d, word in results if word]
     if failures:
         return fail(state, failures)

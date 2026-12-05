@@ -73,6 +73,15 @@ def unsafe_state_dir(path):
         (folder / ".git").exists() for folder in (real, *real.parents))
 
 
+def is_home_or_above(folder, home):
+    """True when folder is home or a folder above it. Compared by file identity, so a case variant on a case-insensitive
+    disk is the same folder. A folder that is gone cannot be stat-ed and is compared as text."""
+    try:
+        return any(os.path.samestat(os.stat(folder), os.stat(p)) for p in (home, *home.parents))
+    except OSError:
+        return folder == home or folder in home.parents
+
+
 def state_dir():
     default = Path.home() / ".software-factory"
     chosen = os.environ.get("SOFTWARE_FACTORY_HOME")

@@ -72,7 +72,8 @@ class RetroDailyTests(unittest.TestCase):
 
     def run_main(self, due, agent_codes):
         """Run main() with a scan listing `due` and one headless exit code per project. Returns (code, agent calls)."""
-        scan = done(0, json.dumps([{"project": p, "sha": "abc1234", "since": "2026-11-01"} for p in due]))
+        scan = done(0, json.dumps([{"project": p, "sha": "abc1234", "since": "2026-11-01", "report_only": False}
+                                   for p in due]))
         agents = iter(agent_codes)
         calls = []
         self.scans = []
@@ -117,8 +118,8 @@ class RetroDailyTests(unittest.TestCase):
 
     def prompt_of_run_agent(self, project):
         with mock.patch.object(self.daily.subprocess, "run", return_value=done(0)) as run:
-            self.assertIsNone(self.daily.run_agent(Path("/opt/plugin"), self.state, self.base, {"project": project},
-                                                   "alpha", self.base / "log"))
+            self.assertIsNone(self.daily.run_agent(Path("/opt/plugin"), self.state, self.base,
+                                                   {"project": project, "report_only": False}, "alpha", self.base / "log"))
         return run.call_args_list[-1].args[0][2]  # claude -p <prompt>
 
     def test_every_retro_check_line_in_the_prompt_matches_an_allow_rule_exactly(self):  # RT-001
@@ -400,46 +401,112 @@ class RetroDailyTests(unittest.TestCase):
             return self.daily.main(), calls, scans
 
     @staticmethod
-    def row(project, report_only=False):
-        return ({"project": project, "sha": None, "since": "2026-11-01", "sessions": 2, "report_only": True} if report_only
-                else {"project": project, "sha": "abc1234", "since": "2026-11-01"})
+    def row(project, report_only=False, sessions=2):
+        return ({"project": project, "sha": None, "since": "2026-11-01", "sessions": sessions, "report_only": True}
+                if report_only else {"project": project, "sha": "abc1234", "since": "2026-11-01", "report_only": False})
 
-    def report_rules(self, project="/w/acme", slug="acme"):
-        return self.daily.report_only_tools(Path("/opt/plugin"), RUN_H, project, slug)
+    def report_rules(self):
+        return self.daily.report_only_tools(Path("/opt/plugin"), RUN_H)
 
-    def test_a_report_only_allow_list_is_the_reads_the_scrub_of_its_report_and_the_work_folder_only(self):  # RT-003 AC1
-        report = f"{RUN_H}/work/acme.md"
-        self.assertEqual(self.report_rules(), [
-            f"Read(/{RUN_H}/**)", "Read(//opt/plugin/**)", "Read(//w/acme/**)",
-            f"Bash(python3 /opt/plugin/scripts/retro-check scrub {report})",
-            f'Bash(python3 /opt/plugin/scripts/retro-check scrub "{report}")',
-            f"Edit(/{RUN_H}/work/**)"])
+    def test_a_report_only_allow_list_is_two_reads_and_the_work_folder_with_no_bash_and_no_project_read(self):  # RT-003 AC1, #422 F1 F2
+        self.assertEqual(self.report_rules(), [f"Read(/{RUN_H}/**)", "Read(//opt/plugin/**)", f"Edit(/{RUN_H}/work/**)"])
         rules = " ".join(self.report_rules())
-        for banned in ("apply", "publish", "verdicts", "trend", "lessons", "upstream", "overlay"):
+        for banned in ("Bash", "apply", "publish", "verdicts", "trend", "lessons", "upstream", "overlay", "/w/acme"):
             self.assertNotIn(banned, rules, banned)
-        self.assertFalse([r for r in self.report_rules() if r.startswith("Bash(") and "*" in r])
 
-    def test_a_report_with_a_space_in_its_path_has_only_the_quoted_scrub_rule(self):  # RT-003
-        run_dir = Path("/h/my state/retros/2026-11-14/acme")
-        rules = self.daily.report_only_tools(Path("/opt/plugin"), run_dir, "/w/acme web", "acme")
-        scrub = [r for r in rules if "scrub" in r]
-        self.assertEqual(scrub, [f'Bash(python3 /opt/plugin/scripts/retro-check scrub "{run_dir}/work/acme.md")'])
+    def test_a_report_only_call_denies_bash_and_starts_in_the_run_folder_while_a_factory_call_keeps_bash(self):  # #422 F1 F4
+        report = self.daily.agent_command(Path("/opt/plugin"), STATE_H, RUN_H, self.row("/w/acme", True), "acme", "p")
+        denied = report[report.index("--disallowedTools") + 1:report.index("--allowedTools")]
+        self.assertIn("Bash", denied)
+        self.assertFalse([r for r in report[report.index("--allowedTools") + 1:] if r.startswith("Bash")])
+        factory = self.daily.agent_command(Path("/opt/plugin"), STATE_H, RUN_H, self.row("/w/alpha"), "alpha", "p")
+        self.assertNotIn("Bash", factory[factory.index("--disallowedTools") + 1:factory.index("--allowedTools")])
 
     def test_a_factory_rows_allow_list_is_the_rt001_list_when_the_row_has_no_report_only_mark(self):  # RT-003 AC2
-        for row in ({"project": "/w/alpha"}, {"project": "/w/alpha", "report_only": False}):
+        for row in ({"project": "/w/alpha", "report_only": False},
+                    {"project": str(self.factory_folder())}):  # no mark, but a factory project
             cmd = self.daily.agent_command(Path("/opt/plugin"), STATE_H, RUN_H, row, "alpha", "p")
-            self.assertEqual(cmd[cmd.index("--allowedTools") + 1:], EXPECTED_TOOLS)
+            expected = EXPECTED_TOOLS if row["project"] == "/w/alpha" else self.daily.allowed_tools(
+                Path("/opt/plugin"), STATE_H, RUN_H, row["project"], "alpha")
+            self.assertEqual(cmd[cmd.index("--allowedTools") + 1:], expected)
 
-    def test_a_report_only_prompt_names_the_scrub_line_and_no_verdicts_trend_or_upstream_step(self):  # RT-003
+    def factory_folder(self):
+        folder = self.base / "repos" / "fac"
+        (folder / "docs" / "factory").mkdir(parents=True, exist_ok=True)
+        (folder / "docs" / "factory" / "status.md").write_text("x")
+        return folder
+
+    def test_a_row_without_the_report_only_mark_is_report_only_unless_the_project_is_a_factory_project(self):  # Architect Minor 2
+        plain = self.base / "repos" / "plain"
+        plain.mkdir(parents=True)
+        self.assertTrue(self.daily.is_report_only({"project": str(plain)}))
+        self.assertTrue(self.daily.is_report_only({"project": "/w/gone"}))
+        self.assertFalse(self.daily.is_report_only({"project": str(self.factory_folder())}))
+        self.assertFalse(self.daily.is_report_only({"project": str(plain), "report_only": False}))
+        cmd = self.daily.agent_command(Path("/opt/plugin"), STATE_H, RUN_H, {"project": str(plain)}, "plain", "p")
+        self.assertEqual(cmd[cmd.index("--allowedTools") + 1:], self.report_rules())
+
+    def test_a_report_only_prompt_names_no_command_and_no_verdicts_trend_or_upstream_step(self):  # RT-003, #422 F1
         row = self.row("/w/acme", report_only=True)
         prompt = self.daily.prompt_for(Path("/opt/plugin"), STATE_H, RUN_H, row, "acme")
         self.assertIn("Report only: yes", prompt)
-        rules = self.report_rules()
-        scrub = [l for l in prompt.splitlines() if l.startswith("python3 ")]
-        self.assertEqual(len(scrub), 1)
-        self.assertIn(f"Bash({scrub[0]})", rules)
-        for banned in ("verdicts", "trend", "publish", "apply", "lessons", "upstream", "overlay"):
+        self.assertFalse([l for l in prompt.splitlines() if l.startswith("python3 ")])
+        for banned in ("verdicts", "trend", "publish", "apply", "lessons", "upstream", "overlay", "scrub"):
             self.assertNotIn(banned, prompt)
+
+    def test_a_state_root_or_run_path_that_could_split_into_a_bare_bash_rule_is_refused_with_bad_state(self):  # #422 F3
+        for bad in ("/tmp/x) Bash /y", "/tmp/x,Bash", "/tmp/x) Bash"):
+            for args in ((Path("/opt/plugin"), Path(bad), self.base), (Path(bad), self.state, self.base),
+                         (Path("/opt/plugin"), self.state, Path(bad))):
+                with self.subTest(path=bad, args=args), mock.patch.object(self.daily.subprocess, "run") as run:
+                    word = self.daily.run_agent(*args, self.row("/w/acme", report_only=True), "acme", self.base / "log")
+                self.assertEqual(word, "bad-state")
+                run.assert_not_called()
+
+    def test_a_run_folder_inside_the_project_is_refused(self):  # #422 F4
+        project = self.base / "repos" / "acme"
+        (project / "run").mkdir(parents=True)
+        with mock.patch.object(self.daily.subprocess, "run") as run:
+            word = self.daily.run_agent(Path("/opt/plugin"), self.state, project / "run",
+                                        self.row(str(project), report_only=True), "acme", self.base / "log")
+        self.assertEqual(word, "bad-project")
+        run.assert_not_called()
+
+    def test_the_launcher_scrubs_a_report_only_report_and_a_hit_fails_the_run_and_deletes_the_report(self):  # #422 F1
+        (self.base / "work").mkdir()
+        report = self.base / "work" / "acme.md"
+        report.write_text("report")
+        project = self.row(str(self.base / "repos" / "acme"), report_only=True)
+        for scrub_code, word, kept in ((0, None, True), (1, "scrub-failed 1", False)):
+            report.write_text("report")
+            seen = []
+
+            def fake_run(cmd, **kw):
+                seen.append(cmd)
+                return done(scrub_code if "scrub" in cmd else 0)
+
+            with self.subTest(scrub_code=scrub_code), mock.patch.object(self.daily.subprocess, "run", side_effect=fake_run):
+                got = self.daily.run_agent(self.daily.plugin_root(), self.state, self.base, project, "acme", self.base / "log")
+            scrub = [c for c in seen if "scrub" in c]
+            self.assertEqual((got, report.exists(), len(scrub)), (word, kept, 1))
+            self.assertEqual(scrub[0][-2:], ["scrub", str(report)])
+
+    def test_a_crash_in_one_project_ends_only_that_project_and_the_others_still_run(self):
+        real = self.daily.run_agent
+        calls = []
+
+        def flaky(root, state, run_dir, project, slug, log):
+            calls.append(slug)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            return real(root, state, run_dir, project, slug, log)
+
+        with mock.patch.object(self.daily, "run_agent", side_effect=flaky):
+            code, agent_calls = self.run_main(["/w/alpha", "/w/beta"], [0])
+        self.assertEqual((code, len(calls), len(agent_calls)), (1, 2, 1))
+        self.assertIn("run-error alpha", (self.state / "retro-failed").read_text())
+        self.assertIn("RuntimeError", (self.state / "retro.log").read_text())
+        self.assertNotIn("boom", (self.state / "retro-failed").read_text())
 
     def test_a_factory_prompt_is_not_marked_report_only(self):  # RT-003
         prompt = self.daily.prompt_for(Path("/opt/plugin"), STATE_H, RUN_H, self.row("/w/alpha"), "alpha")
@@ -474,7 +541,7 @@ class RetroDailyTests(unittest.TestCase):
             self.assertEqual(word, "bad-project")
             run.assert_not_called()
         with self.assertRaises(AssertionError):
-            self.report_rules("/w/a$b")
+            self.daily.report_only_tools(Path("/opt/plugin"), Path("/h/a$b"))
 
     def test_one_factory_and_one_report_only_row_both_run_and_the_project_folders_are_left_untouched(self):  # RT-003
         factory, plain = self.base / "repos" / "alpha", self.base / "repos" / "acme"
@@ -490,7 +557,21 @@ class RetroDailyTests(unittest.TestCase):
         self.assertTrue((day / "acme" / "work").is_dir())
         report_cmd = next(c for c in calls if f"Read(/{day}/acme/**)" in c)
         self.assertEqual(report_cmd[report_cmd.index("--allowedTools") + 1:],
-                         self.daily.report_only_tools(self.daily.plugin_root(), day / "acme", str(plain), "acme"))
+                         self.daily.report_only_tools(self.daily.plugin_root(), day / "acme"))
+
+    def test_a_report_only_run_starts_in_its_run_folder_never_in_the_project(self):  # #422 F4
+        plain = self.base / "repos" / "acme"
+        plain.mkdir(parents=True)
+        cwds = []
+
+        def fake_run(cmd, **kw):
+            cwds.append(kw.get("cwd")) if cmd[0] == "claude" else None
+            return done(0, json.dumps([self.row(str(plain), report_only=True)]))
+
+        with mock.patch.object(self.daily.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(self.daily.main(), 0)
+        day = next((self.state / "retros").iterdir())
+        self.assertEqual(cwds, [str(day / "acme")])
 
     def test_the_cap_covers_both_kinds_and_orders_factory_rows_before_report_only_rows(self):  # RT-003 req 4
         rows = [*(self.row(f"/w/r{n}", report_only=True) for n in range(4)), *(self.row(f"/w/f{n}") for n in range(3))]
@@ -499,11 +580,17 @@ class RetroDailyTests(unittest.TestCase):
         self.assertEqual((code, started), (0, ["/w/f0", "/w/f1", "/w/f2", "/w/r0", "/w/r1"]))
         self.assertEqual(len(calls), self.daily.MAX_PROJECTS_PER_DAY)
 
+    def test_report_only_rows_run_in_order_of_most_sessions_after_the_factory_rows(self):  # Architect Minor 4
+        rows = [self.row("/w/r1", True, sessions=1), self.row("/w/r9", True, sessions=9), self.row("/w/f0"),
+                self.row("/w/r5", True, sessions=5)]
+        code, calls, scans = self.run_rows(rows, [0] * 4)
+        self.assertEqual([c[c.index("--project") + 1] for c in scans], ["/w/f0", "/w/r9", "/w/r5", "/w/r1"])
+
     def test_the_retro_agent_report_only_section_allows_the_report_and_nothing_else(self):  # RT-003 req 5
         text = (ROOT / "agents" / "retro.md").read_text(encoding="utf-8")
         section = text.split("# Report-only projects", 1)[1].split("\n# ", 1)[0]
         for allowed in ("steps 1, 4 and 7 only", "at most 2 proposed changes as text under \"Ask the user\"",
-                        "Run the `scrub` line the prompt gives", "report <path>"):
+                        "You have no Bash tool", "The launcher scrubs the report", "report <path>"):
             self.assertIn(allowed, section)
         for forbidden in ("no candidates file", "no `apply`", "no `verdicts`", "no `trend`", "no `lessons`",
                           "no `publish`", "no upstream draft", "no overlay entry", "no git command",

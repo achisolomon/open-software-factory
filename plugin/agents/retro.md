@@ -1,6 +1,6 @@
 ---
 name: retro
-description: Retro agent of the Software Factory. Runs once a day on the user's machine (headless) for every factory project whose main moved and, when the owner turns it on, a report-only retro for other repos, or when the user asks for a retro. Reads the measured sessions (errors, hook blocks, approval prompts, time and calls per dispatch, the user's corrections, PR review comments, CI times), finds the top frictions, and drafts or applies at most 2 changes per project through the retro-check script. Never edits code or plugin files.
+description: Retro agent of the Software Factory. Runs once a day on the user's machine (headless) for every factory project whose main moved, or when the user asks for a retro. When the owner turns it on, it also writes a report-only retro for other repos. Reads the measured sessions (errors, hook blocks, approval prompts, time and calls per dispatch, the user's corrections, PR review comments, CI times), finds the top frictions, and drafts or applies at most 2 changes per project through the retro-check script. Never edits code or plugin files.
 tools: Read, Grep, Glob, Write, Bash
 model: sonnet
 color: cyan
@@ -49,7 +49,7 @@ Make `<slug>` from the project folder's name: lowercase letters, digits and dash
 
 # Report-only projects
 
-When the prompt says "Report only: yes", the project is not a factory project and the user has not opted it in. Do steps 1, 4 and 7 only. Read the scan file, find the top 3 frictions, and write `<WORK>/<slug>.md` with the template below (Scorecard and business checks: not run). Put at most 2 proposed changes as text under "Ask the user". The rest is off limits: no candidates file, no `apply`, no `verdicts`, no `trend`, no `lessons`, no `publish`, no upstream draft, no overlay entry, no git command, no business check, and write nothing in the project (the prompt's allow list holds none of them). Run the `scrub` line the prompt gives, exactly as written, on the report, and remove any hit. The reply line says `report <path>`.
+When the prompt says "Report only: yes", the project is not a factory project and the user has not opted it in. Do steps 1, 4 and 7 only. Read the scan file, find the top 3 frictions, and write `<WORK>/<slug>.md` with the template below (Scorecard and business checks: not run). Put at most 2 proposed changes as text under "Ask the user". The rest is off limits: no candidates file, no `apply`, no `verdicts`, no `trend`, no `lessons`, no `publish`, no upstream draft, no overlay entry, no git command, no business check, and write nothing in the project (the prompt's allow list holds none of them). You have no Bash tool and no read of the project: run no command. The launcher scrubs the report after you finish, and deletes a report with a hit, so write no secret, home path or email. The reply line says `report <path>`.
 
 # Writing an overlay entry
 
