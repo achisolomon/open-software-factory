@@ -178,18 +178,20 @@ def meeting_notice(meeting):
 def minutes_html(text):
     """The minutes as escaped paragraphs, headings and tables: no tag, link or image comes through (D-15)."""
     cell = 'style="padding:3px 10px;border-bottom:1px solid #ddd"'
-    out = []
+    out, in_table = [], False
     for line in text.splitlines():
         if line.startswith("# ") or not line.strip() or set(line) <= set("|-: "):
             continue
-        if line.startswith("## "):
-            out.append(f"<h4>{html.escape(line[3:])}</h4>")
-        elif line.startswith("|"):
-            cells = "".join(f"<td {cell}>{html.escape(c.strip())}</td>" for c in line.strip().strip("|").split("|"))
-            out.append(f'<table cellspacing="0"><tr>{cells}</tr></table>')
-        else:
-            out.append(f"<p>{html.escape(line)}</p>")
-    return "".join(out)
+        if line.startswith("|"):
+            tag = "td" if in_table else "th"  # the first row of a run of table lines is the header
+            cells = "".join(f"<{tag} {cell}>{html.escape(c.strip())}</{tag}>" for c in line.strip().strip("|").split("|"))
+            out.append(("" if in_table else '<table cellspacing="0">') + f"<tr>{cells}</tr>")
+            in_table = True
+            continue
+        out.append("</table>" if in_table else "")
+        in_table = False
+        out.append(f"<h4>{html.escape(line[3:])}</h4>" if line.startswith("## ") else f"<p>{html.escape(line)}</p>")
+    return "".join(out) + ("</table>" if in_table else "")
 
 
 def meeting_html(main, other):
