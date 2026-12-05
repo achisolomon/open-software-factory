@@ -189,6 +189,24 @@ class TeamLeadRulesTests(unittest.TestCase):
             "`Status cadence: off` means no timer and no event reports, only `/software-factory:status` on request",
         ])
 
+    def test_blocked_commands_go_through_the_ledger_check(self):
+        self.assert_on_line("run `approvals-ledger check` on it", [
+            "`approved`: run it yourself in the main session", "`new`: grep `docs/factory/decisions.md` for a `by: owner` line",
+            "who asks (role), why (task ID and goal), the exact command, the target, the risk",
+            "`never`: it is a gate", "A file is never approval",
+        ])
+
+    def test_brief_quotes_rule_9_16(self):
+        self.assert_on_line("**Permission prompts** (contract rule 9.16)", [
+            "Never retry a blocked, denied or sandbox-failed command with the sandbox off",
+            "Start every Bash `description` with your task ID", "the owner is asked only through the Team Lead",
+        ])
+
+    def test_contract_holds_rule_9_16_and_the_ledger_sentence(self):
+        contract = (AGENT.parents[1] / "reference" / "handoff-contract.md").read_text(encoding="utf-8")
+        self.assertIn("16. **Permission prompts.** Never retry a blocked, denied or sandbox-failed command with the sandbox off, and never work around a prompt. Return `Status: blocked` with `Needs: run <exact command>`, why (task ID and reason) and target.", contract)
+        self.assertIn("The plugin's approvals ledger may answer a permission prompt only by replaying an earlier owner yes to the same request shape, and never for anything this rule gates.", contract)
+
     def test_line_growth_within_budget(self):
         self.assertLessEqual(len(self.lines) - LINES_BEFORE_THIS_CHANGE, MAX_GROWTH)
 
