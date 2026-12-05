@@ -144,6 +144,29 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assertIn("row change or a gate", row)
         self.assertIn("`Status cadence`", row)
 
+    def test_project_manager_uses_github_tools_first_and_single_gh_calls_as_fallback(self):
+        text = read("plugin/agents/project-manager.md")
+        for fragment in (
+            "GitHub tools first, `gh` as the fallback",
+            "unless `project-facts.md` says `GitHub access: gh`",
+            "one command per Bash call",
+            "`-R <owner/repo>` on every `gh issue` and `gh label` call",
+            "`--owner <owner>` on every `gh project` call",
+            "never turn the sandbox off for `gh`",
+            "`projects_write`",
+        ):
+            self.assertIn(fragment, text)
+
+    def test_project_manager_tools_frontmatter_keeps_github_tools_and_bash(self):
+        tools = re.search(r"^tools: (.*)$", read("plugin/agents/project-manager.md"), re.M).group(1)
+        self.assertEqual(
+            tools,
+            "Read, Grep, Glob, Bash, mcp__github__issue_read, mcp__github__list_issues, "
+            "mcp__github__search_issues, mcp__github__issue_write, mcp__github__add_issue_comment, "
+            "mcp__github__list_label, mcp__github__label_write, mcp__github__projects_get, "
+            "mcp__github__projects_list, mcp__github__projects_write",
+        )
+
     def test_release_files_contain_no_em_dash(self):
         for name in ("CHANGELOG.md", "README.md", "plugin/README.md", "docs/TRUST.md", "docs/provenance.md"):
             self.assertNotIn("\N{EM DASH}", read(name), name)
