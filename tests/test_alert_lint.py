@@ -70,7 +70,8 @@ def failing_ids(stdout):
     ids = set()
     for line in stdout.splitlines():
         match = FAILURE_LINE.match(line)
-        assert match, "output line does not match the format <file>:<line> <resource> <id> <message>: %r" % line
+        if not match:
+            raise AssertionError("output line does not match <file>:<line> <resource> <id> <message>: %r" % line)
         ids.add(match.group("id"))
     return ids
 
@@ -267,6 +268,26 @@ class CheckSemanticsTest(unittest.TestCase):
         result = self.lint_tree({"prod/main.tf": good_text(), "dev/main.tf": dev})
         self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
 
+    def test_interpolated_environment_suffixes_fall_back_to_the_directory(self):
+        interpolated = good_text().replace("(prod)", "(${var.env})")
+        result = self.lint_tree({"prod/main.tf": interpolated, "dev/main.tf": interpolated})
+        self.assertNotIn("AS-5d", failing_ids(result.stdout))
+
+    def test_the_family_checks_are_linear_in_the_number_of_records(self):
+        module = load_module()
+        text = "".join(
+            'resource "google_monitoring_alert_policy" "p%d" {\n  user_labels = {\n    family = "f"\n'
+            '    tier = "act-now"\n  }\n}\n' % number
+            for number in range(8000)
+        )
+        records = [module.gcp_alert("a.tf", block) for block in module.parse_hcl(text).kids("resource")]
+        context = module.Context(module.load_config(os.path.join(os.devnull, "absent")), records)
+        started = time.monotonic()
+        for record in records:
+            module._family_has_act_now(record, context)
+            module._single_act_now_signal(record, context)
+        self.assertLess(time.monotonic() - started, 2.0)
+
     def test_two_alerts_of_one_family_and_environment_with_the_same_priority_still_fail(self):
         twin = good_text().replace("shop_pages_down", "shop_pages_twin")
         result = self.lint_tree({"a.tf": good_text(), "b.tf": twin})
@@ -427,6 +448,31 @@ class SafetyTest(unittest.TestCase):
             os.symlink(os.path.join(tmp, "real", "bad.tf"), os.path.join(tmp, "root", "link.tf"))
             result = run_lint("--root", os.path.join(tmp, "root"))
         self.assertEqual((result.returncode, result.stdout, result.stderr), (EXIT_OK, "", ""))
+
+    def test_a_named_pipe_called_main_tf_is_skipped_not_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkfifo(os.path.join(tmp, "pipe.tf"))
+            result = run_lint("--root", tmp)  # a read of the pipe would block until the 60 s timeout
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (EXIT_OK, "", ""))
+
+    def test_a_default_config_symlinked_outside_the_root_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_tree(tmp, {"root/main.tf": "", "outside/config.json": '{"version": 1}'})
+            os.makedirs(os.path.join(tmp, "root", "docs", "operations", "alerts"))
+            os.symlink(os.path.join(tmp, "outside", "config.json"),
+                       os.path.join(tmp, "root", "docs", "operations", "alerts", "config.json"))
+            result = run_lint("--root", os.path.join(tmp, "root"))
+        self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""))
+        self.assertIn("outside the root", result.stderr)
+
+    def test_a_default_config_inside_the_root_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_tree(tmp, {
+                "main.tf": good_text(),
+                "docs/operations/alerts/config.json": '{"version": 1, "lint": {"env_suffixes": ["staging"]}}',
+            })
+            result = run_lint("--root", tmp)
+        self.assertEqual(failing_ids(result.stdout), {"AS-2c"})
 
     def test_a_file_over_the_2_mb_cap_exits_2(self):
         with tempfile.TemporaryDirectory() as tmp:

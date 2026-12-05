@@ -412,22 +412,27 @@ def check(check_id, kind="alert", resource=None):
 def _environment(record):
     """The environment suffix of the subject, else the directory: a dev and a prod copy are separate families."""
     suffix = re.search(r" \(([^()]*)\)$", record.subject or "")
-    return suffix.group(1) if suffix else os.path.dirname(record.file)
+    # An interpolated suffix (${var.env}) is the same text in every copy, so it cannot tell them apart.
+    return suffix.group(1) if suffix and "${" not in suffix.group(1) else os.path.dirname(record.file)
 
 
 class Context:
     def __init__(self, config, records):
         self.config = config["lint"]
-        self.families = {}
+        self.families = {}  # (environment, family) -> records, built once so the family checks stay linear
+        self.act_now = {}  # the same key -> its act-now records
         for record in records:
             if record.kind == "alert" and record.family:
-                self.families.setdefault((_environment(record), record.family), []).append(record)
+                key = (_environment(record), record.family)
+                self.families.setdefault(key, []).append(record)
+                if record.tier == "act-now":
+                    self.act_now.setdefault(key, []).append(record)
 
     def family_of(self, record):
         return self.families.get((_environment(record), record.family), [])
 
     def act_now_in(self, record):
-        return [r for r in self.family_of(record) if r.tier == "act-now"]
+        return self.act_now.get((_environment(record), record.family), [])
 
 
 def _matches_any(patterns, text):
@@ -542,7 +547,7 @@ def _link_count(record, ctx):
 @check("AS-5a")
 def _tier_set(record, ctx):
     if record.tier not in TIERS:
-        return "user_labels.tier must be early or act-now"
+        return "user_labels.tier must be %s" % " or ".join(TIERS)
 
 
 @check("AS-5b")
@@ -719,6 +724,15 @@ def lint(root, config):
     return ["%s:%d %s %s %s" % row for row in sorted(failures)]
 
 
+def _default_config_inside(root):
+    """The default config path, refused when it resolves outside the root (a symlink must not leak outside files)."""
+    path = os.path.join(root, DEFAULT_CONFIG_PATH)
+    real_root, real_path = os.path.realpath(root), os.path.realpath(path)
+    if os.path.lexists(path) and os.path.commonpath([real_root, real_path]) != real_root:
+        raise LintError("the default config resolves outside the root: %s" % DEFAULT_CONFIG_PATH)
+    return real_path
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="alert-lint", description="Lint Terraform alert policies.")
     parser.add_argument("--root", default=".", help="repository root (default: current directory)")
@@ -731,7 +745,8 @@ def main(argv=None):
     try:
         if not os.path.isdir(args.root):
             raise LintError("--root is not a directory: %s" % args.root)
-        config = load_config(args.config or os.path.join(args.root, DEFAULT_CONFIG_PATH), required=bool(args.config))
+        config_path = args.config or _default_config_inside(args.root)
+        config = load_config(config_path, required=bool(args.config))
         lines = lint(args.root, config)
     except LintError as exc:
         print("alert-lint: error: %s" % _safe(str(exc)), file=sys.stderr)
