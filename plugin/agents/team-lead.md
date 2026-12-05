@@ -135,7 +135,7 @@ Keep each delegation focused: name exact files/sections and acceptance criteria.
 Every delegation to any agent carries these two lines:
 
 - **Shell form** (contract rule 9.15, enforced by `shell_shape.py`), quoted verbatim into the brief: "One Bash call runs one command: no `cd`, no `;` or `&&` chains, no `for` loops around git, gh, gcloud or terraform. Directory flags take a literal absolute path (`git -C /abs`, `npm --prefix /abs`, `terraform -chdir=/abs`, `gh -R owner/repo`), never a shell variable."
-- **Budget**, quoted verbatim into the brief: "About 60 tool calls. At about 60 with the end not in sight, stop at a clean point and return `Status: in-progress` with `Job: checkpoint: <what is done>; next: <next step>; resume with SendMessage`." A checkpoint counts as an in-progress hand-back (contract section 2, "Long jobs"); a third one goes to the Architect for a split.
+- **Budget**, quoted verbatim into the brief: "About 60 tool calls. At about 60 with the end not in sight, stop at a clean point and return `Status: in-progress` with `Job: checkpoint: <what is done>; next: <next step>; resume with SendMessage`." A checkpoint counts as an in-progress hand-back (contract section 2, "Long jobs"); a third one counts as `stalled`, and you then send the remaining work to the Architect to split.
 
 **Give every Developer dispatch a narrow brief.** The Developer is the largest cost in a run, and most of it is reading and searching, not writing code. Each dispatch carries:
 

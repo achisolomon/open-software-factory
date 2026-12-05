@@ -258,6 +258,20 @@ class CallBudgetRulesTests(RuleLineTestCase):
     def test_architect_sizes_tasks_at_60_calls(self):
         self.assertRuleLine("agents/software-architect.md", "Keep tasks small", ["about 60 tool calls"])
 
+    def test_third_checkpoint_is_stalled_then_split_in_both_files(self):
+        stalled = "a third one counts as `stalled`, and you then send the remaining work to the Architect to split"
+        self.assertRuleLine("agents/team-lead.md", "- **Budget**", [stalled])
+        self.assertRuleLine("reference/handoff-contract.md", "- **Long jobs:**", [
+            "a third counts as `stalled`, and the Team Lead then sends the remaining work to the Architect to split"])
+        self.assertRuleLine("reference/handoff-contract.md", "- **End states:**", ["a third in-progress hand-back"])
+
+    def test_watch_task_size_uses_60_calls(self):
+        self.assertRuleLine("agents/team-lead.md", "**Watch task size.**", [
+            "passes about 60 calls", "send the remaining tasks back to the Architect to split"])
+
+    def test_developer_brief_turn_budget_points_at_the_budget_line(self):
+        self.assertRuleLine("agents/team-lead.md", "- **Turn budget**:", ["the Budget line above"])
+
     def test_team_lead_delegating_list_holds_the_exact_shell_form_bullet(self):
         self.assertRuleLine("agents/team-lead.md", "- **Shell form**", [
             "One Bash call runs one command: no `cd`, no `;` or `&&` chains, no `for` loops around git, gh, gcloud or terraform. "
