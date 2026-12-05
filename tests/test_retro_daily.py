@@ -132,6 +132,13 @@ class RetroDailyTests(unittest.TestCase):
                 self.assertEqual(rules.count(f"Bash({line})"), 1, line)
             self.assertIn(f'--project "{project}" --metrics "{self.base}/alpha.json"', lines[0])
 
+    def test_retro_agent_runs_the_prompts_exact_lines_in_the_verdicts_and_trend_steps(self):  # RT-001
+        steps = (ROOT / "agents" / "retro.md").read_text(encoding="utf-8").splitlines()
+        rule = "run the exact command line the prompt gives; do not re-quote it and do not drop `python3`"
+        for sub in ("retro-check verdicts", "retro-check trend"):
+            step = next(s for s in steps if sub in s and s[:2] in ("2.", "3."))
+            self.assertIn(rule, step)
+
     def test_a_project_path_that_cannot_be_quoted_safely_is_refused_with_bad_project(self):  # RT-001
         for bad in ('/w/a"b', "/w/a$b", "/w/a`b", "/w/a\nb"):
             with mock.patch.object(self.daily.subprocess, "run") as run:
