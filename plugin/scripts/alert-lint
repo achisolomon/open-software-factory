@@ -2,7 +2,7 @@
 """Lint Terraform alert policies against the actionable-alerts standard.
 
 Usage:
-  alert-lint [--root DIR] [--config PATH]
+  alert-lint [--root DIR] [--config PATH] [--base-ref REF]
   alert-lint --version
 
 Reads the *.tf files under the config's lint.paths (default: the whole root) with its own small
@@ -10,18 +10,40 @@ parser (blocks, attributes, strings, heredocs; no HCL library, nothing is evalua
 resource is mapped to one neutral record; the AS-* checks run on the record, the GCP-* and TF-*
 checks on the raw block. Output: `<file>:<line> <resource> <check-id> <message>`, one per failure.
 
+Allowlist (config lint.allowlist): one line per accepted failure, `<file>:<line> <resource> <check-id>
+<text with an issue URL>`. The key is (file, resource, check id). A listed failure passes; a line
+without an issue URL, or an entry that matches no failure (stale), fails. Extra checks (config
+lint.extra_checks) are repo-relative executables run as an argument list with `--root <root>`; their
+stdout lines use the same format and join the failures.
+
+With --base-ref the config, the allowlist and the extra checks are read from that commit, so a pull
+request cannot loosen the lint it is checked by, and the allowlist may only shrink against it.
+
 Exit codes: 0 ok, 1 failures, 2 usage, parse or config error (one line on stderr, no traceback).
 The config is JSON (default <root>/docs/operations/alerts/config.json); a missing file means defaults.
-Stdlib only, Python 3.9+. Never evals, never shells out, never follows symlinks.
+Stdlib only, Python 3.9+. Never evals, never uses a shell, never follows symlinks.
 
 shortcut: expressions, `for_each` maps, `/* */` comments and one-line blocks are not evaluated or
 parsed; upgrade path is a `--plan-json` mode on `terraform show -json` (deferred).
+shortcut: an extra check's output is read whole before it is capped; upgrade by streaming if one
+ever prints more than memory allows.
+shortcut: with --base-ref an extra check runs from a flat copy of its base file (no siblings, no
+extension) with the scratch directory as its working directory, so it must be one self-contained
+file that names every check id it prints literally; upgrade by extracting the base tree of its
+directory when a check needs helpers. A check that exits 1 without a finding line, or writes
+anything to stderr, makes the lint exit 2 (a crash must not pass as clean): an extra check writes
+nothing to stderr.
+
+The shrink rule reads the base lint from scripts/factory/alert-lint at the base ref, wherever this
+copy runs from (CI runs a copy of the base script written outside the checkout).
 """
 
 import argparse
+import ast
 import json
 import os
 import re
+import subprocess
 import sys
 
 # Replaced when the script is vendored into a project (as `owner-rules`); the plugin copy has no version.
@@ -34,6 +56,14 @@ MAX_FILE_BYTES = 2_000_000
 MAX_CONFIG_BYTES = 1_000_000
 # Heredoc bodies hold the whole alert text, so they get a larger cap than one line; no regex on them nests.
 MAX_HEREDOC = 20_000
+EXTRA_CHECK_TIMEOUT = 120  # seconds, per extra check
+GIT_TIMEOUT = 30
+REAP_TIMEOUT = 2  # seconds to wait for a killed extra check's pipes to close
+SIGKILL = 9  # the signal module is outside the allowed imports
+# <file>:<line> <resource> <check-id> <message>: the base format of a failure, an allowlist entry and an extra check line.
+OUTPUT_LINE = re.compile(r"^(\S+):(\d+) (\S+) (\S+) (.+)$")
+REGULAR_FILE_MODES = (b"100644", b"100755")
+VENDORED_LINT = "scripts/factory/alert-lint"  # where a project vendors this script, relative to the repo top
 DEFAULT_CONFIG_PATH = os.path.join("docs", "operations", "alerts", "config.json")
 
 CHECKS = {
@@ -173,20 +203,35 @@ SCHEMA = {
 }
 
 
+def default_config():
+    return json.loads(json.dumps(DEFAULT_CONFIG))  # a deep copy with the allowed imports
+
+
 def load_config(path, required=False):
     """Defaults overlaid with the file at path. A missing file means defaults, unless it was named on the command line."""
-    config = json.loads(json.dumps(DEFAULT_CONFIG))  # a deep copy with the allowed imports
     if not os.path.isfile(path):
         if required:
             raise LintError("config file not found: %s" % path)
-        return config
+        return default_config()
     try:
         if os.path.getsize(path) > MAX_CONFIG_BYTES:
             raise LintError("config is larger than %d bytes" % MAX_CONFIG_BYTES)
         with open(path, encoding="utf-8") as handle:
-            raw = json.load(handle)
-    except (OSError, ValueError, RecursionError) as exc:
-        raise LintError("config %s is not readable JSON: %s" % (path, type(exc).__name__))
+            text = handle.read()
+    except (OSError, ValueError) as exc:
+        raise LintError("config %s is not readable: %s" % (path, type(exc).__name__))
+    return config_from_text(text, "config %s" % path)
+
+
+def config_from_text(text, label):
+    """Defaults overlaid with the JSON text; label names the source in an error."""
+    if len(text) > MAX_CONFIG_BYTES:
+        raise LintError("%s is larger than %d bytes" % (label, MAX_CONFIG_BYTES))
+    config = default_config()
+    try:
+        raw = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise LintError("%s is not readable JSON: %s" % (label, type(exc).__name__))
     if not isinstance(raw, dict):
         raise LintError("config must be a JSON object")
     if type(raw.get("version")) is not int or raw["version"] != 1:
@@ -710,7 +755,8 @@ def collect_records(root, config):
     return records
 
 
-def lint(root, config):
+def builtin_failures(root, config):
+    """The (file, line, resource, check id, message) rows of the built-in checks."""
     records = collect_records(root, config)
     context = Context(config, records)
     failures = []
@@ -721,7 +767,258 @@ def lint(root, config):
             message = function(record, context)
             if message:
                 failures.append((record.file, record.line, record.resource, check_id, message))
-    return ["%s:%d %s %s %s" % row for row in sorted(failures)]
+    return failures
+
+
+# ---------------------------------------------------------------- extra checks
+
+def _contained(real_root, relative, what):
+    """The resolved path of a repo-relative entry, refused when it is absolute, climbs with .. or resolves outside the root."""
+    if not _is_relpath(relative):
+        raise LintError("%s must be a repo-relative path: %s" % (what, relative))
+    path = os.path.realpath(os.path.join(real_root, relative))
+    if os.path.commonpath([real_root, path]) != real_root:
+        raise LintError("%s resolves outside the root: %s" % (what, relative))
+    return path
+
+
+def _kill_group(process):
+    try:
+        os.killpg(process.pid, SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        # The group already ended (macOS raises PermissionError for an exited, unreaped group); make sure the child is gone.
+        process.kill()
+    try:
+        process.communicate(timeout=REAP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        # A descendant that started its own session still holds the pipes: stop waiting for them.
+        process.stdout.close()
+        process.stderr.close()
+        process.wait()
+
+
+def _run_check(program, label, directory, real_root):
+    """Run one extra check as an argument list (never a shell) in its own process group; parse stdout into failure rows."""
+    try:
+        process = subprocess.Popen(
+            [program, "--root", real_root], cwd=directory, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise LintError("extra check %s cannot run: %s" % (label, exc.strerror))
+    try:
+        stdout, stderr = process.communicate(timeout=EXTRA_CHECK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _kill_group(process)
+        raise LintError("extra check %s timed out after %s s" % (label, EXTRA_CHECK_TIMEOUT))
+    if process.returncode not in (0, 1):
+        raise LintError("extra check %s exited %d" % (label, process.returncode))
+    rows = []
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        match = OUTPUT_LINE.match(line[:MAX_LINE])
+        if not match:
+            raise LintError("extra check %s printed a line that is not <file>:<line> <resource> <check-id> <message>" % label)
+        rows.append((match.group(1), int(match.group(2)), match.group(3), match.group(4), match.group(5)))
+    if stderr.strip() or (not rows and process.returncode == 1):  # fail closed: a crash must not pass as a run
+        detail = stderr.strip().splitlines()[-1][:200] if stderr.strip() else "no output"
+        reason = "after writing to stderr" if rows else "without a finding line"
+        raise LintError("extra check %s exited %d %s (%s)" % (label, process.returncode, reason, detail))
+    return rows
+
+
+def _scratch_dir():
+    parent = os.environ.get("TMPDIR") or "/tmp"
+    path = os.path.join(parent, "alert-lint-%d-%s" % (os.getpid(), os.urandom(6).hex()))
+    try:
+        os.mkdir(path, 0o700)  # fails when the name exists, so a planted directory or link is never reused
+    except OSError as exc:
+        raise LintError("cannot create a scratch directory: %s" % exc.strerror)
+    return path
+
+
+def _remove_scratch(path):
+    if path is None:
+        return
+    try:
+        for name in os.listdir(path):  # flat: only the copies written below
+            os.unlink(os.path.join(path, name))
+        os.rmdir(path)
+    except OSError:
+        pass  # a leftover empty temp directory is not worth failing the lint
+
+
+def _write_executable(path, data):
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(data)
+
+
+def run_extra_checks(real_root, paths, base):
+    """Run every configured extra check: from the checked-out tree, or, with a base ref, from a copy of the base blob."""
+    rows, scratch = [], None
+    try:
+        for index, relative in enumerate(paths):
+            directory = real_root
+            if base is None:
+                program = _contained(real_root, relative, "extra check")
+                if not os.path.isfile(program):
+                    raise LintError("extra check is not a regular file: %s" % relative)
+            else:
+                data = base.blob(relative)
+                if data is None:
+                    raise LintError("extra check is not a regular file at the base ref: %s" % relative)
+                scratch = scratch or _scratch_dir()
+                program = os.path.join(scratch, "check-%d" % index)
+                _write_executable(program, data)
+                directory = scratch  # not the PR tree: a base check must not pick up a helper the PR planted
+            rows += _run_check(program, relative, directory, real_root)
+    finally:
+        _remove_scratch(scratch)
+    return rows
+
+
+# ---------------------------------------------------------------- base ref
+
+def _git(root, *args):
+    """stdout of one git call (an argument list, never a shell), or None when git exits non-zero."""
+    try:
+        done = subprocess.run(["git", "--literal-pathspecs", "-C", root, *args], capture_output=True, timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LintError("git cannot run: %s" % type(exc).__name__)
+    return done.stdout if done.returncode == 0 else None
+
+
+class BaseRef:
+    """A commit the config, the allowlist and the extra checks are read from, instead of the checked-out tree."""
+
+    def __init__(self, root, ref):
+        if not ref or ref.startswith("-"):
+            raise LintError("--base-ref must be a ref name, not an option: %s" % ref)
+        self.root = root
+        found = _git(root, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+        if found is None:
+            raise LintError("--base-ref is not a commit of this repository: %s" % ref)
+        self.sha = found.decode("ascii", "replace").strip()
+
+    def blob(self, relative, full_tree=False):
+        """The bytes of a regular file at the base commit, None when absent. Relative to the root, or to the repo top with full_tree."""
+        scope = ["--full-tree"] if full_tree else []
+        listing = _git(self.root, "ls-tree", "-z", *scope, self.sha, "--", relative)
+        if listing is None:
+            raise LintError("git cannot list %s at the base ref" % relative)
+        if not listing:
+            return None
+        mode, kind, name = listing.split(b"\0")[0].partition(b"\t")[0].split(b" ")
+        if mode not in REGULAR_FILE_MODES or kind != b"blob":
+            raise LintError("%s is not a regular file at the base ref" % relative)
+        data = _git(self.root, "cat-file", "blob", name.decode("ascii", "replace"))
+        if data is None or len(data) > MAX_FILE_BYTES:
+            raise LintError("%s cannot be read at the base ref or is larger than %d bytes" % (relative, MAX_FILE_BYTES))
+        return data
+
+
+def base_config(base, root, config_argument):
+    """The config at the base commit: the default path (absent means defaults) or the named path (absent exits 2).
+
+    The named path is taken lexically, never resolved through the checked-out tree, so a symlink in the PR cannot pick the file read.
+    """
+    if not config_argument:
+        data = base.blob(DEFAULT_CONFIG_PATH)
+        return default_config() if data is None else config_from_text(data.decode("utf-8", "replace"), "base config")
+    absolute_root = os.path.abspath(root)
+    relative = os.path.relpath(os.path.abspath(config_argument), absolute_root)
+    if not _is_relpath(relative):
+        raise LintError("--config must be inside the root when --base-ref is used")
+    if os.path.islink(os.path.join(absolute_root, relative)):
+        raise LintError("--config is a symlink in the checked-out tree: %s" % relative)
+    data = base.blob(relative)
+    if data is None:
+        raise LintError("config file not found at the base ref: %s" % relative)
+    return config_from_text(data.decode("utf-8", "replace"), "base config")
+
+
+# ---------------------------------------------------------------- allowlist and shrink rule
+
+def parse_allowlist(text, issue_url):
+    """(entries, problems): an entry is ((file, resource, check id), line number); a problem is a failure row."""
+    wanted = re.compile(issue_url)
+    entries, problems = [], []
+    for number, raw in enumerate(text.split("\n"), 1):
+        line = raw[:MAX_LINE].strip()
+        if not line or line.startswith("#"):
+            continue
+        match = OUTPUT_LINE.match(line)
+        if match and wanted.search(match.group(5)):
+            entries.append(((match.group(1), match.group(3), match.group(4)), number))
+        else:
+            problems.append((number, "allowlist line needs <file>:<line> <resource> <check-id> and an issue URL"))
+    return entries, problems
+
+
+def checks_keys(source):
+    """The keys of the literal CHECKS dict in lint source, read with ast (nothing runs; a comment does not count)."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        raise LintError("the base lint is not parseable Python")
+    for node in tree.body:
+        targets = node.targets if isinstance(node, ast.Assign) else []
+        named = any(isinstance(target, ast.Name) and target.id == "CHECKS" for target in targets)
+        if named and isinstance(node.value, ast.Dict):
+            try:
+                return set(ast.literal_eval(node.value))
+            except ValueError:
+                break
+    raise LintError("the base lint has no literal CHECKS dict")
+
+
+def make_known(check_ids, extra_texts):
+    """A predicate: is this check id known at the base (a CHECKS key, or a word-bounded mention in a base extra check)?"""
+    def is_known(check_id):
+        bounded = re.compile(r"(?<![\w-])%s(?![\w])" % re.escape(check_id))
+        return check_id in check_ids or any(bounded.search(text) for text in extra_texts)
+    return is_known
+
+
+def grown_entries(head, base_keys, is_known):
+    """The head entries the base did not allow: a new key of a known id, or any new key on a resource that already has base debt."""
+    allowed = set(base_keys)
+    indebted = {key[:2] for key in base_keys}
+    return [(key, number) for key, number in head if key not in allowed and (is_known(key[2]) or key[:2] in indebted)]
+
+
+def _shrink_rows(base, settings, entries):
+    source = base.blob(VENDORED_LINT, full_tree=True)
+    if source is None:
+        print("note: first vendoring, shrink check skipped", file=sys.stderr)
+        return []
+    texts = [(base.blob(path) or b"").decode("utf-8", "replace") for path in settings["extra_checks"]]
+    known = make_known(checks_keys(source.decode("utf-8", "replace")), texts)
+    base_entries, _ = parse_allowlist((base.blob(settings["allowlist"]) or b"").decode("utf-8", "replace"), settings["issue_url"])
+    grown = grown_entries(entries, [key for key, _ in base_entries], known)
+    return [(settings["allowlist"], number, key[1], key[2], "only shrinks: the entry is not in the base allowlist") for key, number in grown]
+
+
+def lint(root, config, base=None):
+    """Sorted output lines: built-in and extra-check failures minus the allowlist, stale and grown entries."""
+    real_root = os.path.realpath(root)
+    settings = config["lint"]
+    failures = builtin_failures(root, config) + run_extra_checks(real_root, settings["extra_checks"], base)
+    path = _contained(real_root, settings["allowlist"], "allowlist")
+    text = read_file(path) if os.path.isfile(path) else ""
+    entries, problems = parse_allowlist(text, settings["issue_url"])
+    allowed = {key for key, _ in entries}
+    raised = {(file, resource, check_id) for file, _, resource, check_id, _ in failures}
+    rows = [row for row in failures if (row[0], row[2], row[3]) not in allowed]
+    rows += [(settings["allowlist"], number, "-", "allowlist", message) for number, message in problems]
+    rows += [(settings["allowlist"], number, key[1], key[2], "stale: the entry matches no failure")
+             for key, number in entries if key not in raised]
+    if base is not None:
+        rows += _shrink_rows(base, settings, entries)
+    return ["%s:%d %s %s %s" % row for row in sorted(rows)]
 
 
 def _default_config_inside(root):
@@ -737,6 +1034,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="alert-lint", description="Lint Terraform alert policies.")
     parser.add_argument("--root", default=".", help="repository root (default: current directory)")
     parser.add_argument("--config", help="config JSON (default: <root>/%s)" % DEFAULT_CONFIG_PATH)
+    parser.add_argument("--base-ref", help="read the config, allowlist and extra checks from this commit; the allowlist may only shrink")
     parser.add_argument("--version", action="store_true", help="print the baked version and exit")
     args = parser.parse_args(argv)
     if args.version:
@@ -745,9 +1043,13 @@ def main(argv=None):
     try:
         if not os.path.isdir(args.root):
             raise LintError("--root is not a directory: %s" % args.root)
-        config_path = args.config or _default_config_inside(args.root)
-        config = load_config(config_path, required=bool(args.config))
-        lines = lint(args.root, config)
+        base = None
+        if args.base_ref is None:
+            config = load_config(args.config or _default_config_inside(args.root), required=bool(args.config))
+        else:
+            base = BaseRef(os.path.realpath(args.root), args.base_ref)
+            config = base_config(base, args.root, args.config)
+        lines = lint(args.root, config, base)
     except LintError as exc:
         print("alert-lint: error: %s" % _safe(str(exc)), file=sys.stderr)
         return 2
