@@ -239,5 +239,31 @@ class ShippedTextTests(unittest.TestCase):
                 self.assertIsNone(plan_id.search(text(rel)))
 
 
+class CallBudgetRulesTests(RuleLineTestCase):
+    CHECKPOINT = "`Status: in-progress` with `Job: checkpoint: <what is done>; next: <next step>; resume with SendMessage`"
+
+    def test_no_plugin_file_keeps_the_old_call_budget(self):
+        old_budget = re.compile(r"80 tool calls|80 Developer tool calls|about 120|120 calls")
+        for path in sorted(ROOT.rglob("*.md")):
+            with self.subTest(path=path.name):
+                self.assertIsNone(old_budget.search(path.read_text()))
+
+    def test_four_role_files_and_the_contract_state_the_60_call_checkpoint(self):
+        for rel, anchor in ((DEVELOPER, "**Turn budget.**"), (DEVOPS, "**Turn budget.**"),
+                            ("agents/team-lead.md", "- **Budget**"),
+                            ("reference/handoff-contract.md", "**Task size:**")):
+            with self.subTest(rel=rel):
+                self.assertRuleLine(rel, anchor, ["about 60", self.CHECKPOINT])
+
+    def test_architect_sizes_tasks_at_60_calls(self):
+        self.assertRuleLine("agents/software-architect.md", "Keep tasks small", ["about 60 tool calls"])
+
+    def test_team_lead_delegating_list_holds_the_exact_shell_form_bullet(self):
+        self.assertRuleLine("agents/team-lead.md", "- **Shell form**", [
+            "One Bash call runs one command: no `cd`, no `;` or `&&` chains, no `for` loops around git, gh, gcloud or terraform. "
+            "Directory flags take a literal absolute path (`git -C /abs`, `npm --prefix /abs`, `terraform -chdir=/abs`, "
+            "`gh -R owner/repo`), never a shell variable."])
+
+
 if __name__ == "__main__":
     unittest.main()

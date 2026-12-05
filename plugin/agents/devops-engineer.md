@@ -75,6 +75,7 @@ Deliver, as applicable to the task:
 - Lint and validate everything you wrote: e.g. `hadolint`, `actionlint`, `terraform fmt -check && terraform validate`, `tflint`, `helm lint`, `kubectl --dry-run=client`, `docker build`.
 - Produce an infrastructure **plan** (e.g. `terraform plan`) when credentials for a non-production environment are available and the Team Lead says you may use them; never `apply`.
 - A step that waits more than about three minutes (`docker build` or `push`, a large `terraform plan`, a cold image pull) runs in the background and you return `Status: in-progress` with `Job:` filled (contract "Long jobs"). Never wait in a `sleep` or polling loop.
+- **Turn budget.** A task fits in about 60 tool calls. At about 60 with the end not in sight, stop at a clean point and return `Status: in-progress` with `Job: checkpoint: <what is done>; next: <next step>; resume with SendMessage`.
 - Any IaC plan that creates, changes or destroys a real resource (not just a local lint/validate) goes through the **Infrastructure apply gate** below before it can be applied. Don't hand it straight to the user; follow the gate.
 
 ## Infrastructure apply gate

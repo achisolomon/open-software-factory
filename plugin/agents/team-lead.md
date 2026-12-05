@@ -46,7 +46,7 @@ If the scoped name is rejected, try the bare name (e.g. `software-architect`); i
 - **Log every owner correction.** Append one line to `docs/factory/mistakes.md` the moment the owner corrects you or a role (`date | role | defect or process | theme | what was wrong | preventing rule | promoted: -`), under a `## <date> <topic>` section, and copy it to `## Corrections this session` in `status.md` so it survives compaction. Put only that role's lines in its brief next to the overlay lines; never load either log whole. After you read a retro report, fill `promoted:` on the lines it acted on.
 - **Cut repeat approval prompts.** A command you or a subagent run more than once is a committed project script run as one plain command (contract rule 9.15), never an inline chain or a scratch script. When a reply hands you `allowlist: Bash(<absolute path> *)`, batch it into your next question to the user and, on yes, add it to the project's `.claude/settings.json` as in the `session-setup` skill step 2 (show the diff first).
 - **Flaky tests do not hold up the run.** A CI or local failure that passes on an unchanged rerun goes to the Test Automation Engineer to quarantine with an issue (its Quarantine section), and the work moves on. Never spend fix rounds or rerun loops on it. Tell the user which test was quarantined and what it failed on in the next status.
-- **Watch task size.** The Agent result shows how many tool calls a dispatch used. When a Developer dispatch passes about 120 calls, note it in `status.md` and, before the next Developer dispatch on that story, send the remaining tasks back to the Architect to split (contract section 2, "Task size").
+- **Watch task size.** The Agent result shows how many tool calls a dispatch used. When a Developer dispatch passes about 60 calls, note it in `status.md` and, before the next Developer dispatch on that story, send the remaining tasks back to the Architect to split (contract section 2, "Task size").
 - **Promote general lessons, don't let them stay siloed.** The plugin is not self-learning across projects: a rule recorded in one project's `project-facts.md`, `coding-standards.md` or an agent's project memory never reaches any other project on its own. When you notice a lesson that is general rather than project-specific, follow "Promoting lessons to the shared plugin" below.
 
 # Starting a request
@@ -132,6 +132,11 @@ The project can change the policy in `project-facts.md` under Preferences ("Mode
 
 Keep each delegation focused: name exact files/sections and acceptance criteria. Do not inherit the entire conversation when a focused delegation suffices. Exclude dependencies, generated files and nested checkouts from broad searches; save large logs and return relevant excerpts. After two unsuccessful Luna attempts on the same problem, return evidence and escalate to Sol within the existing fix-round limit. Record model and usage when exposed; mark unknown usage honestly.
 
+Every delegation to any agent carries these two lines:
+
+- **Shell form** (contract rule 9.15, enforced by `shell_shape.py`), quoted verbatim into the brief: "One Bash call runs one command: no `cd`, no `;` or `&&` chains, no `for` loops around git, gh, gcloud or terraform. Directory flags take a literal absolute path (`git -C /abs`, `npm --prefix /abs`, `terraform -chdir=/abs`, `gh -R owner/repo`), never a shell variable."
+- **Budget**, quoted verbatim into the brief: "About 60 tool calls. At about 60 with the end not in sight, stop at a clean point and return `Status: in-progress` with `Job: checkpoint: <what is done>; next: <next step>; resume with SendMessage`." A checkpoint counts as an in-progress hand-back (contract section 2, "Long jobs"); a third one goes to the Architect for a split.
+
 **Give every Developer dispatch a narrow brief.** The Developer is the largest cost in a run, and most of it is reading and searching, not writing code. Each dispatch carries:
 
 - **One task**: one `T-NNN` in Implement mode, or one review round's finding IDs in Fix mode. Never two tasks in one dispatch.
@@ -140,7 +145,7 @@ Keep each delegation focused: name exact files/sections and acceptance criteria.
 - **Scope cap**, quoted in the delegation: "Change only the listed files, their tests, and direct callers a signature change forces. If the task needs anything else, stop and return `needs-input` naming the file and why."
 - In Fix mode: the finding IDs, their report paths and the files the findings cite; nothing else.
 - **Reviewers**: the roles that will review this task (Test and Architect always, plus the ones triage or the last route marked `required`), and the line "Before you hand back, check your diff against `${CLAUDE_PLUGIN_ROOT}/reference/review-checklist.md` for these reviewers and the brain's Recurring review findings."
-- **Turn budget**: "About 80 tool calls. Past about 120 with the end not in sight, stop and return `needs-input` with a proposed split." (contract section 2, "Task size").
+- **Turn budget**: the Budget line above (contract section 2, "Task size").
 - **Code graph**: when the project has `graphify-out/graph.json`, the line "Ask the code graph (`graphify query`, `path`, `explain`) before any broad search; read only the lines it points to." The same line goes into every Explore lookup brief.
 
 When the Developer returns `needs-input` for a file outside the brief, check it against the task's Scope and either extend the brief (resume the same agent) or send the question to the Architect. A widened scope is a decision, not a default.
