@@ -714,6 +714,65 @@ class ExtraCheckTest(unittest.TestCase):
         self.tree({"check.sh": "#!/bin/sh\necho 'warning' >&2\nexit 0\n"})
         self.assert_exit_2(self.lint(), "without a finding line")
 
+    def test_a_finding_then_stderr_then_exit_1_exits_2(self):
+        self.tree({"check.sh": "#!/bin/sh\necho '%s'\necho 'boom' >&2\nexit 1\n" % self.FINDING})
+        self.assert_exit_2(self.lint(), "after writing to stderr (boom)")
+
+    def timed_out_main(self, **limits):
+        module = load_module()
+        module.EXTRA_CHECK_TIMEOUT = 0.3
+        for name, value in limits.items():
+            setattr(module, name, value)
+        stderr = io.StringIO()
+        started = time.monotonic()
+        with contextlib.redirect_stderr(stderr):
+            code = module.main(["--root", self.root])
+        return code, stderr.getvalue(), time.monotonic() - started, module
+
+    def test_a_timeout_with_a_grandchild_in_its_own_session_holding_the_pipes_exits_2_soon(self):
+        script = ("#!/usr/bin/env python3\nimport os, time\n"
+                  "if os.fork() == 0:\n    os.setsid()\n    time.sleep(8)\n    os._exit(0)\n"
+                  "time.sleep(30)\n")
+        self.tree({"check.sh": script})
+        code, message, elapsed, _ = self.timed_out_main(REAP_TIMEOUT=0.3)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("timed out", message)
+        self.assertLess(elapsed, 5)  # about 0.6 s; waiting for the grandchild's pipes takes 8 s
+
+    def test_a_group_kill_refused_with_permission_error_still_exits_2_without_a_traceback(self):
+        self.tree({"check.sh": "#!/bin/sh\nexec sleep 30\n"})
+        module = load_module()
+
+        def refuse(*_):
+            raise PermissionError
+
+        original = module.os.killpg
+        module.os.killpg = refuse
+        self.addCleanup(setattr, module.os, "killpg", original)
+        module.EXTRA_CHECK_TIMEOUT = 0.3
+        stderr = io.StringIO()
+        started = time.monotonic()
+        with contextlib.redirect_stderr(stderr):
+            code = module.main(["--root", self.root])
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("timed out", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertLess(time.monotonic() - started, 5)  # the child was killed directly, not left for 30 s
+
+    def test_a_group_that_already_ended_is_not_an_error(self):
+        self.tree({"check.sh": "#!/bin/sh\nexec sleep 30\n"})
+        module = load_module()
+
+        def gone(*_):
+            raise ProcessLookupError
+
+        original = module.os.killpg
+        module.os.killpg = gone
+        self.addCleanup(setattr, module.os, "killpg", original)
+        module.EXTRA_CHECK_TIMEOUT = 0.3
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(module.main(["--root", self.root]), EXIT_ERROR)
+
     def test_a_timeout_stops_the_whole_process_group(self):
         module = load_module()
         module.EXTRA_CHECK_TIMEOUT = 0.3
@@ -795,6 +854,19 @@ class BaseRefTest(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""))
         self.assertIn("symlink", result.stderr)
 
+    def test_a_base_extra_check_that_crashes_after_a_finding_exits_2(self):
+        base = {"main.tf": good_text(), LINT_COPY: script_text(), CONFIG: config_json(extra_checks=["check.sh"]),
+                "check.sh": "#!/bin/sh\necho 'main.tf:3 %s X-demo f'\necho 'boom' >&2\nexit 1\n" % RESOURCE}
+        result = self.lint_commits(base, {"note.txt": "x"}, base_exec=("check.sh",))
+        self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""))
+        self.assertIn("after writing to stderr", result.stderr)
+
+    def test_a_base_extra_check_runs_with_a_working_directory_that_is_not_the_pr_tree(self):
+        # The head plants helper.txt in the tree root; the base check reports it if its cwd is the tree.
+        base = {"main.tf": good_text(), LINT_COPY: script_text(), CONFIG: config_json(extra_checks=["check.sh"]),
+                "check.sh": "#!/bin/sh\nif [ -e helper.txt ]; then\n  echo 'main.tf:3 %s X-planted helper'\n  exit 1\nfi\nexit 0\n" % RESOURCE}
+        result = self.lint_commits(base, {"helper.txt": "planted"}, base_exec=("check.sh",))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (EXIT_OK, "", ""))
 
     def test_a_head_config_that_adds_an_extra_check_has_no_effect(self):
         finding = "#!/bin/sh\necho 'main.tf:3 %s X-demo demo finding'\n" % RESOURCE

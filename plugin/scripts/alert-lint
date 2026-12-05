@@ -30,11 +30,12 @@ ever prints more than memory allows.
 shortcut: with --base-ref an extra check runs from a flat copy of its base file (no siblings, no
 extension) with the scratch directory as its working directory, so it must be one self-contained
 file that names every check id it prints literally; upgrade by extracting the base tree of its
-directory when a check needs helpers. A check that exits 1 without a finding line, or writes to
-stderr without one, makes the lint exit 2 (a crash must not pass as clean).
+directory when a check needs helpers. A check that exits 1 without a finding line, or writes
+anything to stderr, makes the lint exit 2 (a crash must not pass as clean): an extra check writes
+nothing to stderr.
 
-The shrink rule reads the base lint from VENDORED_LINT at the base ref, wherever this copy runs
-from (CI runs a copy of the base script written outside the checkout).
+The shrink rule reads the base lint from scripts/factory/alert-lint at the base ref, wherever this
+copy runs from (CI runs a copy of the base script written outside the checkout).
 """
 
 import argparse
@@ -57,6 +58,8 @@ MAX_CONFIG_BYTES = 1_000_000
 MAX_HEREDOC = 20_000
 EXTRA_CHECK_TIMEOUT = 120  # seconds, per extra check
 GIT_TIMEOUT = 30
+REAP_TIMEOUT = 2  # seconds to wait for a killed extra check's pipes to close
+SIGKILL = 9  # the signal module is outside the allowed imports
 # <file>:<line> <resource> <check-id> <message>: the base format of a failure, an allowlist entry and an extra check line.
 OUTPUT_LINE = re.compile(r"^(\S+):(\d+) (\S+) (\S+) (.+)$")
 REGULAR_FILE_MODES = (b"100644", b"100755")
@@ -781,10 +784,17 @@ def _contained(real_root, relative, what):
 
 def _kill_group(process):
     try:
-        os.killpg(process.pid, 9)  # 9 is SIGKILL; the signal module is outside the allowed imports
-    except ProcessLookupError:
-        pass  # the group already ended
-    process.communicate()  # reap the child and close its pipes
+        os.killpg(process.pid, SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        # The group already ended (macOS raises PermissionError for an exited, unreaped group); make sure the child is gone.
+        process.kill()
+    try:
+        process.communicate(timeout=REAP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        # A descendant that started its own session still holds the pipes: stop waiting for them.
+        process.stdout.close()
+        process.stderr.close()
+        process.wait()
 
 
 def _run_check(program, label, directory, real_root):
@@ -812,9 +822,10 @@ def _run_check(program, label, directory, real_root):
         if not match:
             raise LintError("extra check %s printed a line that is not <file>:<line> <resource> <check-id> <message>" % label)
         rows.append((match.group(1), int(match.group(2)), match.group(3), match.group(4), match.group(5)))
-    if not rows and (process.returncode == 1 or stderr.strip()):  # a crash must not pass as a clean run
+    if stderr.strip() or (not rows and process.returncode == 1):  # fail closed: a crash must not pass as a run
         detail = stderr.strip().splitlines()[-1][:200] if stderr.strip() else "no output"
-        raise LintError("extra check %s exited %d without a finding line (%s)" % (label, process.returncode, detail))
+        reason = "after writing to stderr" if rows else "without a finding line"
+        raise LintError("extra check %s exited %d %s (%s)" % (label, process.returncode, reason, detail))
     return rows
 
 
@@ -907,6 +918,7 @@ class BaseRef:
         if data is None or len(data) > MAX_FILE_BYTES:
             raise LintError("%s cannot be read at the base ref or is larger than %d bytes" % (relative, MAX_FILE_BYTES))
         return data
+
 
 def base_config(base, root, config_argument):
     """The config at the base commit: the default path (absent means defaults) or the named path (absent exits 2).
