@@ -533,6 +533,94 @@ class BandingTest(unittest.TestCase):
                 self.assertIsNone(self.module._marker(self.level(text)))
 
 
+    def test_an_hcl_unicode_escape_in_a_quoted_filter_is_not_a_marker(self):
+        # #646: HCL renders \u and \U escapes, so what the lint reads is not what Cloud Logging gets (fail closed).
+        marker = r'jsonPayload.alert_level = \"P2\"'  # a real marker clause stays readable next to the hiding escape
+        for name, text in (
+            ("escaped quote", r'"%s AND t:\u0022 AND x=1 AND y=\u0022"' % marker),
+            ("escaped quote, long form", r'"%s AND t:\U00000022 AND x=1 AND y=\U00000022"' % marker),
+            ("escaped comment marker", r'"%s AND x \u002d\u002d y"' % marker),
+            ("escaped parentheses with OR", r'"\u0028a=1 AND %s AND b=2\u0029 \u004fR c=3"' % marker),
+            ("escaped newline", r'"%s AND x\n"' % marker),
+        ):
+            with self.subTest(shape=name):
+                self.assertIsNone(self.module._marker(self.level(text)))
+
+    def test_an_escaped_backslash_is_still_read_and_a_marker_stays_a_marker(self):
+        record = self.level(r'"c=3 AND jsonPayload.alert_level = \"P2\" AND path=\"a\\b\""')
+        self.assertEqual(self.module._marker(record), ("jsonPayload.alert_level", "P2"))
+
+    def test_a_no_break_space_inside_the_marker_clause_is_not_a_marker(self):
+        # #647: only an ASCII space or tab may sit around the `=`; a regex \s would let U+00A0 through.
+        for gap in (" ", "  ", " "):
+            with self.subTest(gap=repr(gap)):
+                record = self.level('"c=3 AND jsonPayload.alert_level%s= \\"P2\\""' % gap)
+                self.assertIsNone(self.module._marker(record))
+        self.assertEqual(self.module._marker(self.level('"jsonPayload.alert_level\t= \\"P2\\""')), ("jsonPayload.alert_level", "P2"))
+
+    def test_the_unless_fixtures_name_the_level_whose_unless_is_not_the_next_query(self):
+        result = self.lint_text(fixture_text("bad-AS-5d--unless-wrong-expr"))
+        self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
+        self.assertIn("disk_p2", result.stdout)
+        self.assertNotIn("disk_p3", result.stdout)
+        self.assertIn("unless", result.stdout)
+
+    def test_unless_is_case_insensitive_and_spacing_does_not_matter(self):
+        text = fixture_text("good--AS-5d--three-levels-unless").replace("0.8 unless", "0.8   UNLESS   ").replace("> 0.9 unless", ">  0.9 Unless")
+        self.assertEqual((self.lint_text(text).returncode), EXIT_OK)
+
+    def test_a_top_level_with_an_unless_fails_because_nothing_fires_above_it(self):
+        text = fixture_text("good--AS-5d--three-levels-unless").replace('"shop_disk_used_ratio > 0.95"', '"shop_disk_used_ratio > 0.95 unless shop_disk_used_ratio > 0.99"')
+        result = self.lint_text(text)
+        self.assertIn("top level", result.stdout)
+        self.assertIn("disk_p1", result.stdout)
+
+    def test_a_lower_level_without_an_unless_overlaps_the_next(self):
+        text = fixture_text("good--AS-5d--three-levels-unless").replace(" unless shop_disk_used_ratio > 0.9\"", '"')
+        result = self.lint_text(text)
+        self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
+        self.assertIn("disk_p3", result.stdout)
+
+    def test_an_unless_that_names_its_own_query_leaves_the_level_empty(self):
+        text = fixture_text("good--AS-5d--three-levels-unless").replace("0.8 unless shop_disk_used_ratio > 0.9", "0.8 unless shop_disk_used_ratio > 0.8")
+        self.assertIn("AS-5d", failing_ids(self.lint_text(text).stdout))
+
+    def test_a_query_the_lint_cannot_read_is_not_banded_and_fails_closed(self):
+        base = fixture_text("good--AS-5d--three-levels-unless")
+        for name, old, new in (
+            ("two unless", "0.8 unless shop_disk_used_ratio > 0.9", "0.8 unless shop_disk_used_ratio > 0.9 unless x"),
+            ("template", "> 0.9 unless", "> ${var.floor} unless"),
+            ("promql comment", "0.8 unless shop_disk_used_ratio > 0.9", "0.8 # c unless shop_disk_used_ratio > 0.9"),
+            ("unclosed quote", "0.8 unless shop_disk_used_ratio > 0.9", 'x{a=\\"} > 0.8 unless y'),
+            ("unicode escape", "0.8 unless", "0.8 \\u0075nless"),
+        ):
+            with self.subTest(shape=name):
+                result = self.lint_text(base.replace(old, new, 1))
+                self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
+                self.assertIn("no recognized banding", result.stdout)
+
+    def test_two_mechanisms_in_one_family_fail_when_one_is_an_unless(self):
+        marker = fixture_text("good--AS-5d--three-levels-marker")
+        unless = fixture_text("good--AS-5d--three-levels-unless")
+        head = marker[:marker.index('resource "google_monitoring_alert_policy" "disk_p2"')]
+        tail = unless[unless.index('resource "google_monitoring_alert_policy" "disk_p2"'):]
+        self.assertIn("mix banding mechanisms", self.lint_text(head + tail).stdout)
+
+    def test_the_budget_split_names_both_budgets_on_the_first(self):
+        result = self.lint_text(fixture_text("bad-AS-5d--budget-split"))
+        self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
+        self.assertEqual(len(result.stdout.strip().splitlines()), 1)
+        self.assertIn("monthly_spend_early", result.stdout.splitlines()[0])
+        self.assertIn("monthly_spend_late", result.stdout)
+
+    def test_budgets_of_different_names_or_environments_are_different_families(self):
+        text = fixture_text("bad-AS-5d--budget-split")
+        for old, new in (("[P2] Monthly spend of example-project (prod)", "[P2] Monthly spend of other-project (prod)"),
+                         ("[P2] Monthly spend of example-project (prod)", "[P2] Monthly spend of example-project (dev)")):
+            with self.subTest(change=new):
+                self.assertEqual(self.lint_text(text.replace(old, new)).returncode, EXIT_OK)
+
+
 class VersionTest(unittest.TestCase):
     def test_version_prints_unknown_in_the_plugin_copy(self):
         result = run_lint("--version")

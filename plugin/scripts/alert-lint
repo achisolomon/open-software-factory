@@ -132,6 +132,9 @@ MARKER_CLAUSE = re.compile(r'((?:jsonPayload|metric\.labels)\.alert_level)[ \t]*
 ASCII_SPACE = " \t\r\n"
 BAND_COMBINER = "AND_WITH_MATCHING_RESOURCE"  # plain AND is met by two different time series, so it does not band
 NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
+# A quoted HCL string with no escape but \" and \\: any other (\uNNNN, \UNNNNNNNN, \n) can hide what Terraform renders.
+PLAIN_ESCAPES = re.compile(r'[^\\]*(?:\\["\\][^\\]*)*')
+BUDGET_PRIORITY_PREFIX = re.compile(r"^\[P[123]\] ")
 FLOOR_COMPARISONS = {"COMPARISON_GT": False, "COMPARISON_GE": True}  # value: is the bound itself inside the band
 CEILING_COMPARISONS = {"COMPARISON_LT": False, "COMPARISON_LE": True}
 TIERS = ("early", "act-now")
@@ -451,15 +454,17 @@ MAPPERS = {"google_monitoring_alert_policy": gcp_alert, "google_billing_budget":
 
 # ---------------------------------------------------------------- checks
 
-CHECK_FUNCS = {}  # id -> (record kind, raw resource type or None, function(record, context) -> message or None)
+CHECK_FUNCS = {}  # id -> (record kinds, raw resource type or None, function(record, context) -> message or None)
 
 ALERT_POLICY = "google_monitoring_alert_policy"
 
 
 def check(check_id, kind="alert", resource=None):
-    """Register a check. A neutral AS-* check names only the record kind; a GCP-* or TF-* check also names the raw type."""
+    """Register a check. A neutral AS-* check names only the record kind (or a tuple of kinds); a GCP-* or TF-* check also names the raw type."""
+    kinds = (kind,) if isinstance(kind, str) else kind
+
     def register(function):
-        CHECK_FUNCS[check_id] = (kind, resource, function)
+        CHECK_FUNCS[check_id] = (kinds, resource, function)
         return function
     return register
 
@@ -476,12 +481,22 @@ class Context:
         self.config = config["lint"]
         self.families = {}  # (environment, family) -> records, built once so the family checks stay linear
         self.act_now = {}  # the same key -> its act-now records
+        self.budgets = {}  # (environment, display name without its [P<N>] prefix) -> budgets of that family
         for record in records:
             if record.kind == "alert" and record.family:
                 key = (_environment(record), record.family)
                 self.families.setdefault(key, []).append(record)
                 if record.tier == "act-now":
                     self.act_now.setdefault(key, []).append(record)
+            elif record.kind == "budget" and record.subject:
+                self.budgets.setdefault(self._budget_key(record), []).append(record)
+
+    @staticmethod
+    def _budget_key(record):
+        return (_environment(record), BUDGET_PRIORITY_PREFIX.sub("", record.subject))
+
+    def budgets_of(self, record):
+        return self.budgets.get(self._budget_key(record), []) if record.subject else []
 
     def family_of(self, record):
         return self.families.get((_environment(record), record.family), [])
@@ -640,13 +655,18 @@ def _tokens(text):
     return tokens
 
 
+def _plain_tokens(text):
+    """_tokens, or None for a Terraform template (`${`, `%{`, filled in only at apply) the lint cannot read."""
+    return None if "${" in text or "%{" in text else _tokens(text)
+
+
 def _and_clauses(text):
     """The AND clauses of a filter that is a flat AND chain, split outside quoted strings; None for any other shape.
 
     Parentheses, OR, NOT, a minus or `--` comment, an unclosed quote and a Terraform template (`${`, `%{`, filled
     in only at apply) are not a flat chain: the filter is then not ours to read (fail closed).
     """
-    tokens = None if "${" in text or "%{" in text else _tokens(text)
+    tokens = _plain_tokens(text)
     if tokens is None:
         return None
     clauses, current = [], []
@@ -661,18 +681,24 @@ def _and_clauses(text):
     return clauses + ["".join(current).strip()]
 
 
-def _filter_text(cond):
-    """The filter as Terraform sends it: HCL escapes are undone in a quoted string, never in a heredoc."""
-    attr = cond.attrs.get("filter")
-    text = cond.lit("filter") or ""
-    return text if attr is None or attr[2] else re.sub(r'\\(["\\])', r"\1", text)
+def _hcl_text(cond, name):
+    """Attribute `name` as Terraform sends it: \\" and \\\\ are undone in a quoted string, never in a heredoc.
+
+    A quoted string with any other escape (\\uNNNN, \\UNNNNNNNN, \\n) is unreadable: the escape can render a quote,
+    a parenthesis, `--` or OR the tokenizer never sees, so the text is empty (fail closed, #646).
+    """
+    attr = cond.attrs.get(name)
+    text = cond.lit(name) or ""
+    if attr is None or attr[2]:
+        return text
+    return re.sub(r'\\(["\\])', r"\1", text) if PLAIN_ESCAPES.fullmatch(text) else ""
 
 
 def _marker(record):
     """(field, value) when every condition is a flat AND chain with the same one structured level field, else None."""
     found = set()
     for cond in record.conditions:
-        mine = {m.groups() for m in map(MARKER_CLAUSE.fullmatch, _and_clauses(_filter_text(cond)) or []) if m}
+        mine = {m.groups() for m in map(MARKER_CLAUSE.fullmatch, _and_clauses(_hcl_text(cond, "filter")) or []) if m}
         if len(mine) != 1:
             return None
         found |= mine
@@ -758,20 +784,76 @@ def _marker_text(markers):
     return text
 
 
-def _banding_problems(levels):
-    """(owner level, message) for each way the levels (lowest priority first) can be open together; empty when only the top one can."""
-    markers = [_marker(level) for level in levels]
-    bands = [None if marker else _band(level) for level, marker in zip(levels, markers)]
-    unbanded = [level.resource for level, marker, band in zip(levels, markers, bands) if not (marker or band)]
-    if unbanded:
-        return [(levels[0], "no recognized banding (a structured marker field equality, or floor and ceiling conditions with combiner AND_WITH_MATCHING_RESOURCE) on %s" % ", ".join(unbanded))]
-    if any(markers) and any(bands):
-        return [(levels[0], "levels mix banding mechanisms, a family uses one")]
-    if all(markers):
-        return _pairs(levels, _marker_text(markers))
+def _unless(record):
+    """(lower query, higher query or None) when the level is one PromQL condition `lower [unless higher]`, else None.
+
+    shortcut: the higher query is compared as text (white space collapsed, `unless` any case) with the next level's
+    own query, and the queries are assumed to nest (a higher level's series are inside the lower one's); upgrade by
+    evaluating the expressions when a project needs more than the chained-threshold form.
+    """
+    if len(record.conditions) != 1 or record.conditions[0].kind != "condition_prometheus_query_language":
+        return None
+    tokens = _plain_tokens(_hcl_text(record.conditions[0], "query"))
+    # A `#` comment can swallow the rest of a multi-line query, so it is not ours to read.
+    if not tokens or any(token[0] != '"' and "#" in token for token in tokens):
+        return None
+    sides, current = [], []
+    for token in tokens:
+        if token[0] != '"' and token.lower() == "unless":
+            sides.append(current)
+            current = []
+        else:
+            current.append(" " if token[0] in ASCII_SPACE else token)
+    queries = ["".join(side).strip() for side in sides + [current]]
+    return (queries[0], queries[1] if len(queries) == 2 else None) if len(queries) <= 2 and all(queries) else None
+
+
+def _unless_problems(levels, queries):
+    """(owner level, message) for a level whose unless is not the next level's query, and a top level that has one."""
+    problems = []
+    for index, (level, (lower, higher)) in enumerate(zip(levels, queries)):
+        if index == len(levels) - 1:
+            if higher:
+                problems.append((level, "%s is the top level and has an unless, so nothing fires above it" % level.resource))
+        elif higher != queries[index + 1][0] or lower == queries[index + 1][0]:
+            problems.append((level, "%s must be its own query, then unless the different query of the next level %s" % (level.resource, levels[index + 1].resource)))
+    return problems
+
+
+def _same_metric_band_problems(levels, bands):
     if len({band.metric for band in bands}) > 1:
         return [(levels[0], "levels read different metrics, so their bands cannot exclude each other")]
     return _band_problems(levels, bands)
+
+
+# Banding mechanisms, tried in order (design 17): name -> reader of one level, then name -> judge of the whole family.
+LEVEL_READERS = (("marker", _marker), ("band", _band), ("unless", _unless))
+FAMILY_JUDGES = {
+    "marker": lambda levels, markers: _pairs(levels, _marker_text(markers)),
+    "band": _same_metric_band_problems,
+    "unless": _unless_problems,
+}
+
+
+def _read_level(level):
+    """(mechanism, what it read) for the first mechanism that recognizes the level, else None."""
+    for name, read in LEVEL_READERS:
+        found = read(level)
+        if found:
+            return name, found
+    return None
+
+
+def _banding_problems(levels):
+    """(owner level, message) for each way the levels (lowest priority first) can be open together; empty when only the top one can."""
+    readings = [_read_level(level) for level in levels]
+    unbanded = [level.resource for level, reading in zip(levels, readings) if reading is None]
+    if unbanded:
+        return [(levels[0], "no recognized banding (a structured marker field equality, floor and ceiling conditions with combiner AND_WITH_MATCHING_RESOURCE, or a PromQL query `lower unless higher`) on %s" % ", ".join(unbanded))]
+    mechanisms = {name for name, _ in readings}
+    if len(mechanisms) > 1:
+        return [(levels[0], "levels mix banding mechanisms, a family uses one")]
+    return FAMILY_JUDGES[mechanisms.pop()](levels, [found for _, found in readings])
 
 
 def _family_shape(levels):
@@ -785,9 +867,21 @@ def _family_shape(levels):
         return "has a level without a priority label p1, p2 or p3"
 
 
-@check("AS-5d")
+def _budget_split(record, ctx):
+    """One budget holds every level as a threshold rule (design 17, mechanism 4): a family spread over budgets is not banded.
+
+    shortcut: a budget has no family label, so its family is its display name without the [P<N>] prefix, per environment.
+    """
+    budgets = ctx.budgets_of(record)
+    if len(budgets) > 1 and budgets[0] is record:
+        return "budget family %s is spread over %d budgets (%s): one budget holds every level as a threshold rule" % (
+            BUDGET_PRIORITY_PREFIX.sub("", record.subject), len(budgets), ", ".join(budget.resource for budget in budgets))
+
+
+@check("AS-5d", ("alert", "budget"))
 def _family_levels(record, ctx):
-    # shortcut: marker and floor-ceiling bands only; the `unless` and budget mechanisms land in T-023.
+    if record.kind == "budget":
+        return _budget_split(record, ctx)
     levels = ctx.family_of(record)
     shape = _family_shape(levels)
     if shape:
@@ -939,8 +1033,8 @@ def builtin_failures(root, config):
     context = Context(config, records)
     failures = []
     for record in records:
-        for check_id, (kind, resource, function) in CHECK_FUNCS.items():
-            if kind != record.kind or resource not in (None, record.block.labels[0]):
+        for check_id, (kinds, resource, function) in CHECK_FUNCS.items():
+            if record.kind not in kinds or resource not in (None, record.block.labels[0]):
                 continue
             message = function(record, context)
             if message:
