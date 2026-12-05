@@ -1426,6 +1426,17 @@ class RoleInputTests(DeliveryTestCase):
     def test_no_default_branch_gives_no_inputs(self):
         self.assertEqual(self.scan_module.role_inputs(str(self.f.base), NOW - 3600, NOW, roles=self.ROLES), {})
 
+    def test_retro_step_4_names_alert_noise_missing_root_causes_and_the_role_inputs_metric(self):
+        text = (ROOT / "agents" / "retro.md").read_text()
+        step_4 = text.split("4. **Find the top 3 frictions.**")[1].split("\n5. ")[0]
+        lines = [x for x in step_4.splitlines() if "role_inputs.sre-engineer" in x]
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        self.assertTrue(line.lstrip().startswith("- alert noise and missing root causes:"), line)
+        self.assertIn("`role_inputs.sre-engineer.<key>`", line)
+        for negation in ("do not", "don't", "ignore", "skip"):
+            self.assertNotIn(negation, line.lower())
+
     def test_the_validator_is_importable_and_accepts_the_schema(self):
         self.assertEqual(self.scan_module.valid_role_input(self.body()), self.METRICS)
 
