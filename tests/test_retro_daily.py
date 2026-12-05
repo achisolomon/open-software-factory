@@ -20,12 +20,15 @@ EXPECTED_DENIED = [
     "Read(//w/alpha/**/.env*)", "Read(//w/alpha/**/*.pem)", "Read(//w/alpha/**/*.key)", "Read(//w/alpha/**/*.tfstate*)",
     "Read(//w/alpha/**/credentials*.json)", "Read(//w/alpha/**/.npmrc)", "Read(//w/alpha/**/.netrc)",
     "Read(//w/alpha/**/.pypirc)", "Read(//w/alpha/**/id_*)", "Read(//w/alpha/**/*.p12)", "Read(//w/alpha/**/*.jks)", "Read(//w/alpha/.git/config)"]
+METRICS_H = "/h/.software-factory/retros/2026-11-14/alpha/alpha.json"
 EXPECTED_TOOLS = ([
     "Read(//h/.software-factory/retros/2026-11-14/alpha/**)", "Read(//h/.software-factory/overlay/**)",
     "Read(//h/.software-factory/upstream/**)", "Read(//opt/plugin/**)", "Read(//w/alpha/**)",
     "Bash(python3 /opt/plugin/scripts/retro-check apply *)",
-    "Bash(python3 /opt/plugin/scripts/retro-check verdicts --project /w/alpha "
-    "--metrics /h/.software-factory/retros/2026-11-14/alpha/alpha.json)",
+    *[f"Bash(python3 /opt/plugin/scripts/retro-check {sub} --project {p} --metrics {m})"
+      for sub in ("verdicts", "trend")
+      for p, m in (("/w/alpha", METRICS_H), ('"/w/alpha"', METRICS_H), ("/w/alpha", f'"{METRICS_H}"'),
+                   ('"/w/alpha"', f'"{METRICS_H}"'))],
     "Bash(python3 /opt/plugin/scripts/retro-check lessons)",
     "Bash(python3 /opt/plugin/scripts/retro-check scrub *)",
     "Bash(python3 /opt/plugin/scripts/retro-check publish *)",
@@ -102,12 +105,39 @@ class RetroDailyTests(unittest.TestCase):
         self.assertEqual(self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha", "alpha"), EXPECTED_TOOLS)
         self.assertEqual(self.daily.disallowed_tools(Path("/h"), "/w/alpha"), EXPECTED_DENIED)
 
-    def test_verdicts_rule_is_the_exact_argv_of_this_run_with_no_wildcard(self):  # #204
+    def test_verdicts_and_trend_rules_are_the_exact_argv_of_this_run_with_no_wildcard(self):  # #204, RT-001
         rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha", "alpha")
-        verdicts = [r for r in rules if "verdicts" in r]
-        self.assertEqual(verdicts, ["Bash(python3 /opt/plugin/scripts/retro-check verdicts --project /w/alpha "
-                                    "--metrics /h/.software-factory/retros/2026-11-14/alpha/alpha.json)"])
-        self.assertNotIn("*", verdicts[0])
+        for sub in ("verdicts", "trend"):
+            own = [r for r in rules if f"retro-check {sub} " in r]
+            self.assertEqual(len(own), 4)
+            for rule in own:
+                self.assertNotIn("*", rule)
+                self.assertEqual(rule.count("/w/alpha"), 1)
+                self.assertIn(METRICS_H, rule)
+
+    def prompt_of_run_agent(self, project):
+        with mock.patch.object(self.daily.subprocess, "run", return_value=done(0)) as run:
+            self.assertIsNone(self.daily.run_agent(Path("/opt/plugin"), self.state, self.base, {"project": project},
+                                                   "alpha", self.base / "log"))
+        return run.call_args_list[-1].args[0][2]  # claude -p <prompt>
+
+    def test_every_retro_check_line_in_the_prompt_matches_an_allow_rule_exactly(self):  # RT-001
+        for project in ("/w/alpha", "/w/acme web"):
+            prompt = self.prompt_of_run_agent(project)
+            rules = self.daily.allowed_tools(Path("/opt/plugin"), self.state, self.base, project, "alpha")
+            lines = [l for l in prompt.splitlines() if l.startswith("python3 ")]
+            self.assertEqual(len(lines), 2, project)
+            self.assertIn("run these command lines exactly as written", prompt)
+            for line in lines:
+                self.assertEqual(rules.count(f"Bash({line})"), 1, line)
+            self.assertIn(f'--project "{project}" --metrics "{self.base}/alpha.json"', lines[0])
+
+    def test_a_project_path_that_cannot_be_quoted_safely_is_refused_with_bad_project(self):  # RT-001
+        for bad in ('/w/a"b', "/w/a$b", "/w/a`b", "/w/a\nb"):
+            with mock.patch.object(self.daily.subprocess, "run") as run:
+                word = self.daily.run_agent(Path("/opt/plugin"), self.state, self.base, {"project": bad}, "x", self.base / "log")
+            self.assertEqual(word, "bad-project", repr(bad))
+            run.assert_not_called()
 
     def test_no_read_rule_covers_the_home_folder_or_a_secret_folder_and_nothing_is_unscoped(self):  # #197
         rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha", "alpha")
