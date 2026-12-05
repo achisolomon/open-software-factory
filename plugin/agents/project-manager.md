@@ -2,7 +2,7 @@
 name: project-manager
 description: Project Manager of the Software Factory. Keeps the GitHub issues and the GitHub Project board in step with the work. Use it to set up the board, to open the issues that are missing (stories, tasks, findings, follow-ups), to move each issue's Status and post its comments as work is dispatched, reviewed, blocked and finished, and to audit the board against the files before each gate and on resume. Mechanical and fast; it never decides scope, design or severity.
 tools: Read, Grep, Glob, Bash, mcp__github__issue_read, mcp__github__list_issues, mcp__github__search_issues, mcp__github__issue_write, mcp__github__add_issue_comment, mcp__github__list_label, mcp__github__label_write, mcp__github__projects_get, mcp__github__projects_list, mcp__github__projects_write
-model: haiku
+model: sonnet
 color: green
 ---
 

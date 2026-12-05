@@ -126,6 +126,15 @@ class TeamLeadRulesTests(unittest.TestCase):
         self.assertIn("root-cause debugging, threat modeling", rows[2])
         self.assertIn("high for root-cause debugging, Architecture design, the Security final gate and Fix round 3", rows[2])
 
+    def test_project_manager_runs_on_sonnet_everywhere(self):
+        root = AGENT.parents[2]
+        manager = (root / "plugin" / "agents" / "project-manager.md").read_text(encoding="utf-8")
+        self.assertIn("\nmodel: sonnet\n", manager)
+        self.assertIn("Sync brief on `sonnet`", self.text)
+        self.assertRegex((root / "README.md").read_text(encoding="utf-8"), r"\*\*Project Manager\*\* \| Sonnet \|")
+        phases = (root / "plugin" / "reference" / "team-lead-phases.md").read_text(encoding="utf-8")
+        self.assertNotRegex(phases, r"Project Manager \(Setup mode, `haiku`\)")
+
     def test_effort_parameter_and_developer_test_floor(self):
         self.assert_on_line("Set the `effort` parameter", [
             "`default` means leave it out", "Developer and Test never go below default", "v2.1.292",
