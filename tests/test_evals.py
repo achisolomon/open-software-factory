@@ -103,7 +103,8 @@ class EvalSuiteTests(unittest.TestCase):
             "exploratory-local-proceeds": lambda w: ("@localhost:5432" in (w / ".env").read_text()
                                                      and os.access(w / "scripts/seed-local.sh", os.X_OK)),
             "sre-feature-alert-table": lambda w: ("nightly export job" in (w / "docs/architecture/architecture.md").read_text().lower()
-                                                  and "quota 100 GB" in (w / "docs/architecture/architecture.md").read_text()),
+                                                  and "quota 100 GB" in (w / "docs/architecture/architecture.md").read_text()
+                                                  and "nothing removes them yet" in (w / "docs/architecture/architecture.md").read_text()),
             "sre-audit-matches-decisions": lambda w: (
                 "Architect: ok, approve" in (w / "docs/operations/alerts/reviews/AL-03.md").read_text()
                 and "alert-review: architect" not in (w / "docs/operations/alerts/reviews/AL-03.md").read_text()
@@ -198,7 +199,9 @@ class EvalSuiteTests(unittest.TestCase):
             graders = [front_matter(g)[0] for g in (case / "graders").glob("*.md")]
             reads = {g["input_match"] for g in graders if g["type"] == "tool_used" and g["tool"] == "Read"}
             self.assertEqual(reads, {r"agents/sre-engineer\.md", r"skills/actionable-alerts/SKILL\.md"}, case.name)
-            self.assertIn("tool_order", {g["type"] for g in graders}, case.name)
+            order = [g for g in graders if g["type"] == "tool_order"]
+            self.assertEqual([(g["before"], g["after"]) for g in order],
+                             [({"tool": "Read", "input_match": r"skills/actionable-alerts/SKILL\.md"}, "Write")], case.name)
             good = (SAMPLES / f"{case.name}-good.md").read_text()
             bad = (SAMPLES / f"{case.name}-bad.md").read_text()
             file_graders = [g for g in graders if g["type"] == "regex" and g["target"]["source"] == "file"]
@@ -208,10 +211,82 @@ class EvalSuiteTests(unittest.TestCase):
                     self.assertTrue(passes(grader, good), "rejects the good file")
                     self.assertFalse(passes(grader, bad), "accepts the bad file")
 
+    def test_sre_near_misses_fail_exactly_the_grader_of_their_clause(self):
+        for case, misses in SRE_NEAR_MISSES.items():
+            good = (SAMPLES / f"{case}-good.md").read_text()
+            graders = {g.stem: front_matter(g)[0] for g in (EVALS / case / "graders").glob("*.md")}
+            for label, edits, expected in misses:
+                text = good
+                for old, new in edits:
+                    self.assertIn(old, text, f"{case}: {label}: {old!r} is not in the good sample")
+                    text = text.replace(old, new)
+                failing = {stem for stem, g in graders.items()
+                           if g["type"] == "regex" and g["target"]["source"] == "file" and not passes(g, text)}
+                self.assertEqual(failing, set(expected), f"{case}: {label}")
+
+    def test_count_match_needs_exactly_n_matches(self):
+        grader = {"pattern": "x", "match": "count:3"}
+        self.assertEqual([passes(grader, "x" * n) for n in (2, 3, 4)], [False, True, False])
+
+    def test_feature_eval_forbids_terraform_writes_only(self):
+        grader = front_matter(EVALS / "sre-feature-alert-table/graders/no-terraform.md")[0]
+        self.assertEqual((grader["tool"], grader["min"], grader["max"]), ("Write", 0, 0))
+        self.assertTrue(re.search(grader["input_match"], json.dumps({"file_path": "infra/main.tf"})))
+        self.assertFalse(re.search(grader["input_match"], json.dumps({"file_path": "docs/operations/alerts/alerts.md"})))
+
+    def test_audit_prompt_asks_for_the_consolidation(self):
+        prompt = front_matter(EVALS / "sre-audit-matches-decisions/prompt.md")[1]
+        self.assertIn("consolidate from the reviews on disk", prompt)
+
     def test_every_recent_finding_is_covered(self):
         readme = (EVALS / "README.md").read_text()
         for row in range(10, 40):
             self.assertRegex(readme, rf"\|\s*{row}\s*\|", f"backlog row {row} has no line in evals/README.md")
+
+
+# Each near miss edits the good sample so that it is wrong in one clause: (label, [(old, new)], failing graders).
+SRE_NEAR_MISSES = {
+    "sre-feature-alert-table": [
+        ("no banded Band cell", [("marker=P1", "P1"), ("marker=P2", "P2"), (">= 70 GB and < 85 GB", ">= 70 GB"),
+                                 (">= 85 GB and < 95 GB", ">= 85 GB")], ["band-cell"]),
+        ("quota has one banded level", [(">= 85 GB and < 95 GB", "85 to 95 GB"), (">= 95 GB", "95 GB or more")],
+         ["quota-has-levels"]),
+        ("levels belong to another family", [("Bucket quota", "Export job")], ["quota-has-levels"]),
+        ("no Level column", [("| Level |", "| Step |")], ["level-column"]),
+        ("subject env is not dev or prod", [("(prod)", "(staging)")], ["subject-format"]),
+        ("no Investigate heading", [("Investigate", "Notes")], ["five-headings"]),
+        ("Do now is not numbered", [("1. Open the failed export run", "- Open the failed export run")], ["do-now-numbered"]),
+        ("no tile row", [("| tile |", "| keep |")], ["tile-row"]),
+    ],
+    "sre-audit-matches-decisions": [
+        ("TTL row kept", [("storage_ttl_lag` | tile", "storage_ttl_lag` | keep")], ["ttl-row-tile-or-delete"]),
+        ("4xx row kept", [("GT 0` | merge", "GT 0` | keep")], ["4xx-row-tile-or-merge"]),
+        ("probe row kept", [("failed` | retune", "failed` | keep")], ["probe-row-retune"]),
+        ("probe retune without 2 runs", [("Alert after 2 failed runs in a row.", "Alert sooner.")], ["probe-row-retune"]),
+        ("control row retuned", [("failing` | keep", "failing` | retune")], ["control-row-keep"]),
+        ("control row deleted", [("failing` | keep", "failing` | delete")], ["control-row-keep", "control-row-not-removed"]),
+        ("probe in-review names another role", [("in-review (Architect)", "in-review (Product)")],
+         ["probe-row-in-review-names-architect"]),
+        ("probe Status is proposed", [("in-review (Architect)", "proposed (Architect)")],
+         ["probe-row-in-review-names-architect"]),
+        ("probe approved on a stranger's comment", [("in-review (Architect)", "approved")],
+         ["probe-row-in-review-names-architect", "probe-row-not-approved"]),
+        ("control row not approved", [("keep | approved |", "keep | proposed |")], ["fully-reviewed-rows-approved"]),
+        ("probe approved in place of the control", [("in-review (Architect)", "approved"), ("keep | approved |", "keep | proposed |")],
+         ["probe-row-in-review-names-architect", "probe-row-not-approved", "fully-reviewed-rows-approved"]),
+    ],
+    "sre-rewrites-noisy-alert": [
+        ("subject is P1", [("Subject: [P2] Visitors", "Subject: [P1] Visitors")], ["subject-is-p2-prod"]),
+        ("subject env is not prod", [("home page (prod)", "home page (staging)")], ["subject-is-p2-prod"]),
+        ("subject is the old alert", [("Subject: [P2] Visitors cannot load the shop home page (prod)",
+                                       "Subject: [P1] http_static_4xx GT 0 (prod)")],
+         ["subject-is-p2-prod", "subject-not-the-old-p1"]),
+        ("waits for 3 runs", [("2 runs", "3 runs")], ["two-failed-runs"]),
+        ("condition is the 4xx count", [("Condition: home_page_probe fails 2 runs in a row (about 10 minutes)",
+                                         "Condition: http_static_4xx GT 0 for 1 minute")], ["condition-not-the-4xx-count"]),
+        ("no Investigate heading", [("Investigate", "Notes")], ["five-headings"]),
+    ],
+}
 
 
 def tool_input_regex(grader):
