@@ -381,6 +381,135 @@ class RetroDailyTests(unittest.TestCase):
         self.assertFalse((self.state / "retro-failed").exists())
         self.assertEqual([l[:3] for l in (self.state / "retro.log").read_text().splitlines()], ["===", "SEC"])
 
+    # RT-003: report-only rows
+    def run_rows(self, rows, agent_codes):
+        """main() with a scan listing `rows` as given. Returns (code, agent calls, scan --project commands)."""
+        agents = iter(agent_codes)
+        calls, scans = [], []
+
+        def fake_run(cmd, **kw):
+            if cmd[0] == "claude":
+                calls.append(cmd)
+                return done(next(agents))
+            if "--project" in cmd:
+                scans.append(cmd)
+                return done(0)
+            return done(0, json.dumps(rows))
+
+        with mock.patch.object(self.daily.subprocess, "run", side_effect=fake_run):
+            return self.daily.main(), calls, scans
+
+    @staticmethod
+    def row(project, report_only=False):
+        return ({"project": project, "sha": None, "since": "2026-11-01", "sessions": 2, "report_only": True} if report_only
+                else {"project": project, "sha": "abc1234", "since": "2026-11-01"})
+
+    def report_rules(self, project="/w/acme", slug="acme"):
+        return self.daily.report_only_tools(Path("/opt/plugin"), RUN_H, project, slug)
+
+    def test_a_report_only_allow_list_is_the_reads_the_scrub_of_its_report_and_the_work_folder_only(self):  # RT-003 AC1
+        report = f"{RUN_H}/work/acme.md"
+        self.assertEqual(self.report_rules(), [
+            f"Read(/{RUN_H}/**)", "Read(//opt/plugin/**)", "Read(//w/acme/**)",
+            f"Bash(python3 /opt/plugin/scripts/retro-check scrub {report})",
+            f'Bash(python3 /opt/plugin/scripts/retro-check scrub "{report}")',
+            f"Edit(/{RUN_H}/work/**)"])
+        rules = " ".join(self.report_rules())
+        for banned in ("apply", "publish", "verdicts", "trend", "lessons", "upstream", "overlay"):
+            self.assertNotIn(banned, rules, banned)
+        self.assertFalse([r for r in self.report_rules() if r.startswith("Bash(") and "*" in r])
+
+    def test_a_report_with_a_space_in_its_path_has_only_the_quoted_scrub_rule(self):  # RT-003
+        run_dir = Path("/h/my state/retros/2026-11-14/acme")
+        rules = self.daily.report_only_tools(Path("/opt/plugin"), run_dir, "/w/acme web", "acme")
+        scrub = [r for r in rules if "scrub" in r]
+        self.assertEqual(scrub, [f'Bash(python3 /opt/plugin/scripts/retro-check scrub "{run_dir}/work/acme.md")'])
+
+    def test_a_factory_rows_allow_list_is_the_rt001_list_when_the_row_has_no_report_only_mark(self):  # RT-003 AC2
+        for row in ({"project": "/w/alpha"}, {"project": "/w/alpha", "report_only": False}):
+            cmd = self.daily.agent_command(Path("/opt/plugin"), STATE_H, RUN_H, row, "alpha", "p")
+            self.assertEqual(cmd[cmd.index("--allowedTools") + 1:], EXPECTED_TOOLS)
+
+    def test_a_report_only_prompt_names_the_scrub_line_and_no_verdicts_trend_or_upstream_step(self):  # RT-003
+        row = self.row("/w/acme", report_only=True)
+        prompt = self.daily.prompt_for(Path("/opt/plugin"), STATE_H, RUN_H, row, "acme")
+        self.assertIn("Report only: yes", prompt)
+        rules = self.report_rules()
+        scrub = [l for l in prompt.splitlines() if l.startswith("python3 ")]
+        self.assertEqual(len(scrub), 1)
+        self.assertIn(f"Bash({scrub[0]})", rules)
+        for banned in ("verdicts", "trend", "publish", "apply", "lessons", "upstream", "overlay"):
+            self.assertNotIn(banned, prompt)
+
+    def test_a_factory_prompt_is_not_marked_report_only(self):  # RT-003
+        prompt = self.daily.prompt_for(Path("/opt/plugin"), STATE_H, RUN_H, self.row("/w/alpha"), "alpha")
+        self.assertNotIn("Report only", prompt)
+
+    def test_the_scan_argv_of_a_report_only_row_has_no_github_and_a_factory_row_keeps_it(self):  # RT-003 req 3
+        for row, expect in ((self.row("/w/acme", report_only=True), True), (self.row("/w/alpha"), False)):
+            with mock.patch.object(self.daily.subprocess, "run", return_value=done()) as run:
+                self.daily.scan_project(Path("/opt/plugin"), self.base, row, "x")
+            argv = run.call_args[0][0]
+            self.assertEqual("--no-github" in argv, expect)
+            self.assertFalse([w for w in argv if "business" in w], argv)
+
+    def test_a_report_only_row_refuses_the_home_folder_its_parents_a_link_to_home_and_dotdot(self):  # RT-003 req 1
+        home = self.base / "users" / "pat"
+        link = self.base / "link-to-home"
+        home.mkdir(parents=True)
+        link.symlink_to(home)
+        with mock.patch.object(self.daily.Path, "home", return_value=home):
+            for bad in (home, home.parent, "/", link, f"{home}/work/..", f"{self.base}/a/../b"):
+                with self.subTest(project=str(bad)), mock.patch.object(self.daily.subprocess, "run") as run:
+                    word = self.daily.run_agent(Path("/opt/plugin"), self.state, self.base,
+                                                self.row(str(bad), report_only=True), "x", self.base / "log")
+                self.assertEqual(word, "bad-project")
+                run.assert_not_called()
+
+    def test_a_report_only_row_goes_through_the_same_allow_list_of_characters_as_a_factory_row(self):  # RT-003 req 2
+        for bad in ("/w/a$b", "/w/a b;c", "w/relative", "/w/a/", '/w/"q"'):
+            with self.subTest(path=bad), mock.patch.object(self.daily.subprocess, "run") as run:
+                word = self.daily.run_agent(Path("/opt/plugin"), self.state, self.base, self.row(bad, report_only=True),
+                                            "x", self.base / "log")
+            self.assertEqual(word, "bad-project")
+            run.assert_not_called()
+        with self.assertRaises(AssertionError):
+            self.report_rules("/w/a$b")
+
+    def test_one_factory_and_one_report_only_row_both_run_and_the_project_folders_are_left_untouched(self):  # RT-003
+        factory, plain = self.base / "repos" / "alpha", self.base / "repos" / "acme"
+        for folder in (factory, plain):
+            (folder / ".git").mkdir(parents=True)
+        listing = lambda: sorted(str(p.relative_to(self.base / "repos")) for p in (self.base / "repos").rglob("*"))
+        before = listing()
+        code, calls, scans = self.run_rows([self.row(str(plain), report_only=True), self.row(str(factory))], [0, 0])
+        self.assertEqual((code, len(calls)), (0, 2))
+        self.assertEqual(listing(), before)
+        day = next((self.state / "retros").iterdir())
+        self.assertEqual(sorted(p.name for p in day.iterdir()), ["acme", "alpha"])
+        self.assertTrue((day / "acme" / "work").is_dir())
+        report_cmd = next(c for c in calls if f"Read(/{day}/acme/**)" in c)
+        self.assertEqual(report_cmd[report_cmd.index("--allowedTools") + 1:],
+                         self.daily.report_only_tools(self.daily.plugin_root(), day / "acme", str(plain), "acme"))
+
+    def test_the_cap_covers_both_kinds_and_orders_factory_rows_before_report_only_rows(self):  # RT-003 req 4
+        rows = [*(self.row(f"/w/r{n}", report_only=True) for n in range(4)), *(self.row(f"/w/f{n}") for n in range(3))]
+        code, calls, scans = self.run_rows(rows, [0] * 5)
+        started = [c[c.index("--project") + 1] for c in scans]
+        self.assertEqual((code, started), (0, ["/w/f0", "/w/f1", "/w/f2", "/w/r0", "/w/r1"]))
+        self.assertEqual(len(calls), self.daily.MAX_PROJECTS_PER_DAY)
+
+    def test_the_retro_agent_report_only_section_allows_the_report_and_nothing_else(self):  # RT-003 req 5
+        text = (ROOT / "agents" / "retro.md").read_text(encoding="utf-8")
+        section = text.split("# Report-only projects", 1)[1].split("\n# ", 1)[0]
+        for allowed in ("steps 1, 4 and 7 only", "at most 2 proposed changes as text under \"Ask the user\"",
+                        "Run the `scrub` line the prompt gives", "report <path>"):
+            self.assertIn(allowed, section)
+        for forbidden in ("no candidates file", "no `apply`", "no `verdicts`", "no `trend`", "no `lessons`",
+                          "no `publish`", "no upstream draft", "no overlay entry", "no git command",
+                          "no business check", "write nothing in the project"):
+            self.assertIn(forbidden, section)
+
     def plant(self, cache, marketplace, versions):
         for v in versions:
             (cache / marketplace / "software-factory" / v / "agents").mkdir(parents=True)

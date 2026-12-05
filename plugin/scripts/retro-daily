@@ -9,7 +9,9 @@ Finds the newest installed plugin copy (the cache path changes with every update
 project path to <state>/retros/<today>/<slug>/due.json (retro-check publish reads it), runs retro-scan itself into
 that folder, and starts one headless Retro run per project, so one failing project does not stop the others. Each
 project has its own folder, so a run reads and publishes for its own project only (#200). At most MAX_PROJECTS_PER_DAY
-run a day; the rest stay due for the next day. The agent may write only <folder>/work/ and <state>/upstream/; the
+run a day, factory rows first; the rest stay due for the next day. A row marked "report_only" (a repo that is not a
+factory project, see retro-scan) gets a scan without github and a report in <folder>/work/ only: its allow list has no
+overlay, upstream, apply, verdicts, trend, lessons or publish rule. The agent may write only <folder>/work/ and <state>/upstream/; the
 launcher's files are out of its reach (#192). A failure leaves <state>/retro-failed, which
 holds only fixed status words, an exit code and a project slug, never child output (the full output is in
 <state>/retro.log). Stdlib only, Python 3.9+.
@@ -17,6 +19,8 @@ holds only fixed status words, an exit code and a project slug, never child outp
 
 import datetime
 import hashlib
+import importlib.util
+from importlib.machinery import SourceFileLoader
 import json
 import os
 from pathlib import Path
@@ -81,13 +85,31 @@ def read_rule(folder):
     return f"Read(/{folder}/**)"  # absolute paths in permission rules take a leading '//'; others are cwd-relative
 
 
+def spellings(path):
+    """Every way the agent may write a path in a command: plain and double-quoted. A path with a space has no plain
+    spelling, because the shell would split it into more arguments than the rule names. The quoted one is last."""
+    return [f'"{path}"'] if " " in path else [path, f'"{path}"']
+
+
+def scrub_commands(root, report):
+    """Every accepted spelling of the report-only scrub line; the quoted one (last) is the line the prompt gives."""
+    return [f"python3 {root}/scripts/retro-check scrub {p}" for p in spellings(str(report))]
+
+
+def report_only_tools(root, run_dir, project, slug):
+    """The whole allow list of a report-only run (D-2): reads of this run, the plugin and the project, the scrub of its
+    own report, and writes to <run>/work/. No overlay or upstream folder, no apply, verdicts, trend, lessons or publish."""
+    assert safe_project(project), "project path must pass safe_project() before it goes into a rule"
+    work = run_dir / WORK_DIR
+    return [*(read_rule(folder) for folder in (run_dir, root, project)),
+            *(f"Bash({line})" for line in scrub_commands(root, work / f"{slug}.md")),
+            f"Edit(/{work}/**)"]
+
+
 def check_commands(root, run_dir, project, slug):
     """{sub: every accepted spelling of that retro-check command line}. The double-quoted one is last: it is the line
-    the prompt gives the agent, and the one allow rule per sub that always exists. A path with a space has no unquoted
-    spelling, because the shell would split it into more arguments than the rule names. The one source for the prompt
+    the prompt gives the agent, and the one allow rule per sub that always exists. The one source for the prompt
     lines and the allow rules, so they cannot drift (D-1)."""
-    def spellings(path):
-        return [f'"{path}"'] if " " in path else [path, f'"{path}"']
     metrics = f"{run_dir}/{slug}.json"
     return {sub: [f"python3 {root}/scripts/retro-check {sub} --project {p} --metrics {m}"
                   for m in spellings(metrics) for p in spellings(project)] for sub in CHECK_SUBS}
@@ -204,7 +226,9 @@ def scan_due(root, log=None, under=None):
 def scan_project(root, run_dir, project, slug):
     """Failure word, or None when the launcher wrote <run>/<slug>.json. The agent cannot write that file (#192)."""
     since = ["--since", project["since"]] if project.get("since") else []
-    cmd = [sys.executable, str(root / "scripts" / "retro-scan"), "--project", project["project"], *since,
+    # a report-only repo never opted in: no gh or git call there, so its own git config is never read (D-2)
+    no_remote = ["--no-github"] if is_report_only(project) else []
+    cmd = [sys.executable, str(root / "scripts" / "retro-scan"), "--project", project["project"], *since, *no_remote,
            "--out", str(run_dir / f"{slug}.json")]
     try:
         run = subprocess.run(cmd, capture_output=True, text=True, timeout=SCAN_TIMEOUT)
@@ -213,13 +237,20 @@ def scan_project(root, run_dir, project, slug):
     return f"scan-failed {run.returncode}" if run.returncode else None
 
 
-def agent_command(root, state, run_dir, project, slug, prompt):
+def is_report_only(row):
+    return row.get("report_only") is True
+
+
+def agent_command(root, state, run_dir, row, slug, prompt):
     """Headless call, locked down (#193): no user or local settings, no MCP, no network, no sub-agents, no prompts.
     Each rule is its own argv item; the prompt comes first so the variadic tool flags cannot swallow it."""
+    project = row["project"]
+    allowed = (report_only_tools(root, run_dir, project, slug) if is_report_only(row)
+               else allowed_tools(root, state, run_dir, project, slug))
     return ["claude", "-p", prompt, "--plugin-dir", str(root), "--agent", "software-factory:retro",
             "--permission-mode", "dontAsk", "--setting-sources", "project", "--strict-mcp-config",
             "--disallowedTools", *disallowed_tools(Path.home(), project),
-            "--allowedTools", *allowed_tools(root, state, run_dir, project, slug)]
+            "--allowedTools", *allowed]
 
 
 def agent_env():
@@ -236,9 +267,36 @@ def safe_project(project):
     return bool(SAFE_PROJECT.fullmatch(project)) and Path(project).is_absolute() and project == str(Path(project).resolve())
 
 
+def retro_scan_module():
+    """The retro-scan script as a module, so the home-folder rule has one copy (RT-003). Found next to this file, else
+    in the newest installed plugin copy (like load_overlay)."""
+    path = Path(__file__).resolve().with_name("retro-scan")
+    if not path.is_file():
+        path = newest_plugin() / "scripts" / "retro-scan"
+    spec = importlib.util.spec_from_loader("retro_scan", SourceFileLoader("retro_scan", str(path)))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def too_broad(project):
-    """True for the home folder, any folder above it (such as /Users or /), or a path that resolves to one."""
-    return Path.home().resolve().is_relative_to(Path(project).resolve())  # a project inside home is fine
+    """True for the home folder, any folder above it (such as /Users or /), or a path that is the same folder by file
+    identity (a symlink, a case variant, `..`). A project inside home is fine."""
+    return retro_scan_module().is_home_or_above(Path(project), Path.home().resolve())
+
+
+def prompt_for(root, state, run_dir, row, slug):
+    """The headless prompt. A report-only row gets the report and its scrub line only, no verdicts or trend line."""
+    head = (f"Scheduled retro. Plugin root: {root}. State: {state}. Run folder: {run_dir}/. "
+            f"Scan file (already made, read it): {run_dir}/{slug}.json. Use {slug} as the slug. "
+            f"Write only in {run_dir}/{WORK_DIR}/. Projects (JSON): {json.dumps([row])}\n")
+    if is_report_only(row):
+        return (f"Report only: yes. {head}Do the report-only steps: write the report to {run_dir}/{WORK_DIR}/{slug}.md, "
+                f"then run this command line exactly as written, nothing added or re-quoted:\n"
+                f"{scrub_commands(root, run_dir / WORK_DIR / f'{slug}.md')[-1]}")
+    lines = "\n".join(check_lines(root, run_dir, row["project"], slug))
+    return (f"{head}For verdicts and trend, run these command lines exactly as written, nothing added or "
+            f"re-quoted:\n{lines}")
 
 
 def run_agent(root, state, run_dir, project, slug, log):
@@ -249,14 +307,10 @@ def run_agent(root, state, run_dir, project, slug, log):
     if problem:
         return problem
     (run_dir / WORK_DIR).mkdir(exist_ok=True)
-    lines = "\n".join(check_lines(root, run_dir, project["project"], slug))
-    prompt = (f"Scheduled retro. Plugin root: {root}. State: {state}. Run folder: {run_dir}/. "
-              f"Scan file (already made, read it): {run_dir}/{slug}.json. Use {slug} as the slug. "
-              f"Write only in {run_dir}/{WORK_DIR}/. Projects (JSON): {json.dumps([project])}\n"
-              f"For verdicts and trend, run these command lines exactly as written, nothing added or re-quoted:\n{lines}")
+    prompt = prompt_for(root, state, run_dir, project, slug)
     try:
         with open(log, "a", encoding="utf-8") as out:
-            run = subprocess.run(agent_command(root, state, run_dir, project["project"], slug, prompt),
+            run = subprocess.run(agent_command(root, state, run_dir, project, slug, prompt),
                                  stdout=out, stderr=subprocess.STDOUT, cwd=str(run_dir), timeout=AGENT_TIMEOUT,
                                  env=agent_env())
     except subprocess.TimeoutExpired:
@@ -313,6 +367,7 @@ def main():
         (state / "retro-failed").unlink(missing_ok=True)
         return 0
     today = datetime.date.today().isoformat()
+    due = sorted(due, key=is_report_only)  # factory first (stable), so the cap never drops one for a report-only row
     due = [d for d in due[:MAX_PROJECTS_PER_DAY] if claim(state, today, d["project"])]
     if not due:  # another run today has these projects; its result stays in retro-failed
         return 0
