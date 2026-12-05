@@ -149,6 +149,38 @@ class PreviewAndHtmlTests(DigestTestCase):
         self.put_scan("a", scan("/p/a", 10.0))
         self.assertIn("Attention 10 min (first digest)", self.page())
 
+    def test_the_trend_has_one_value_per_day_for_30_days_and_a_day_with_no_data_is_a_gap_not_a_zero(self):
+        attention = self.digest.trend_series(DAY)[0]
+        self.assertEqual(len(attention["values"]), 30)
+        self.assertEqual((attention["dates"][0], attention["dates"][-1]), ("2026-11-05", DAY))
+        self.assertEqual((attention["values"][-1], attention["values"][-1 - 7]), (15.0, 20.0))
+        self.assertEqual(attention["values"].count(None), 28)
+        self.assertNotIn(0, attention["values"])
+
+    def test_the_html_trend_shows_grey_gaps_dated_labels_better_direction_and_the_change_over_7_days(self):
+        trend = self.page().split("<h2>Trend")[1]
+        self.assertIn("Owner attention (minutes): down is better", trend)
+        for date in ("2026-11-05", "2026-11-20", DAY):
+            self.assertIn(f">{date}</td>", trend)
+        self.assertIn("Today 15 min, 7 days ago 20: down 5", trend)
+        self.assertEqual(trend.count("background:#ccc"), 3 * 28)  # attention, cost and speed charts; quality has no data
+
+    def test_the_plain_text_trend_is_a_sparkline_row_with_gaps_dates_and_the_change(self):
+        _snap, _page, plain = self.digest.render(self.state, DAY)
+        self.assertIn(f"Owner attention (minutes), down is better: 2026-11-05 {'·' * 22}█{'·' * 6}▆ {DAY}", plain)
+        self.assertIn("  Today 15 min, 7 days ago 20: down 5", plain)
+        self.assertEqual(plain.splitlines()[0], f"Retro digest {DAY}")
+
+    def test_a_zero_is_drawn_as_a_value_and_a_missing_day_as_a_gap(self):
+        self.assertEqual(self.digest.sparkline([0, None, 5]), "▁·█")
+        self.assertIn("background:#3b7ddd", self.digest.bars([0]))
+        self.assertIn("background:#ccc", self.digest.bars([None]))
+
+    def test_the_change_says_not_measured_when_there_is_no_value_7_days_ago_or_today(self):
+        self.assertEqual(self.digest.change_text({"unit": "min", "values": [None] * 29 + [6.0]}),
+                         "Today 6 min, 7 days ago n/m")
+        self.assertEqual(self.digest.change_text({"unit": "min", "values": [4.0] + [None] * 29}), "Today n/m")
+
     def test_the_trend_skips_a_kpi_whose_values_are_all_not_measured(self):
         trend = self.page().split("<h2>Trend")[1]
         self.assertIn("Owner attention (minutes)", trend)

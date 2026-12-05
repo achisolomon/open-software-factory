@@ -55,6 +55,11 @@ SEND_PROMPT = ("Call the tool mcp__claude_ai_Gmail__send_message exactly once, w
                "others. Every value must stay unchanged, character for character. Call no other tool and write no "
                "other text. The arguments, as one JSON object:\n")
 CHART_POINTS = 14
+TREND_DAYS = 30  # one point per calendar day in the trend charts
+COMPARE_DAYS = 7  # the trend line compares today with this many days ago
+BETTER = "down"  # for all four headline KPIs a lower number is better
+SPARK = "▁▂▃▄▅▆▇█"
+SPARK_GAP = "·"
 CHART_HEIGHT_PX = 40
 MAX_RECIPIENTS = 3
 REPORT_CAP = 1 << 20  # bytes of one report put in the mail
@@ -171,10 +176,71 @@ def bars(values):
     top = max((v for v in values if v), default=0)
     cells = []
     for v in values:
-        px = 0 if v is None else max(1, round(CHART_HEIGHT_PX * v / top)) if top and v > 0 else 0
-        cells.append(f'<td valign="bottom" style="padding:0 1px"><div style="height:{px}px;width:10px;'
-                     f'background:#3b7ddd"></div></td>')
+        px = 1 if v is None else max(1, round(CHART_HEIGHT_PX * v / top)) if top and v > 0 else 1
+        colour = "#ccc" if v is None else "#3b7ddd"  # a day with no data is a grey dash, a zero is a thin blue one
+        cells.append(f'<td valign="bottom" style="padding:0 1px"><div style="height:{px}px;width:7px;'
+                     f'background:{colour}"></div></td>')
     return f'<table cellspacing="0" cellpadding="0"><tr style="height:{CHART_HEIGHT_PX}px">{"".join(cells)}</tr></table>'
+
+
+def trend_series(day):
+    """[{title, label, unit, dates, values}] for the four headline KPIs: one value per calendar day, the TREND_DAYS days
+    up to `day`, from the KPI store. A day with no record is None (a gap, never a zero)."""
+    records = list(kpi_store.read())
+    end = datetime.date.fromisoformat(day)
+    dates = [(end - datetime.timedelta(days=n)).isoformat() for n in range(TREND_DAYS - 1, -1, -1)]
+    snaps = {d: snapshot(d, rows) for d in dates if (rows := day_rows(records, d))}
+    titles = {group: title for group, title, _kpis in retro_kpi.KPI_GROUPS}
+    labels = {key: label for _g, _t, kpis in retro_kpi.KPI_GROUPS for key, label, _how in kpis}
+    return [{"title": titles[group], "label": labels[key], "unit": unit, "dates": dates,
+             "values": [snaps[d]["groups"][group][key] if d in snaps else None for d in dates]}
+            for group, key, unit in HEADLINES]
+
+
+def change_text(series):
+    """Today's value and its change against COMPARE_DAYS days ago, as one sentence."""
+    now, before = series["values"][-1], series["values"][-1 - COMPARE_DAYS]
+    if now is None:
+        return f"Today {NOT_MEASURED}"
+    text = f"Today {number(now)} {series['unit']}"
+    if before is None:
+        return f"{text}, {COMPARE_DAYS} days ago {NOT_MEASURED}"
+    moved = "same" if now == before else f"{arrow(now, before)} {number(abs(now - before))}"
+    return f"{text}, {COMPARE_DAYS} days ago {number(before)}: {moved}"
+
+
+def sparkline(values):
+    top = max((v for v in values if v), default=0)
+    return "".join(SPARK_GAP if v is None else SPARK[round((len(SPARK) - 1) * v / top) if top and v > 0 else 0]
+                   for v in values)
+
+
+def trend_html(trend):
+    """One block per headline KPI: a bar chart of the days, dated labels at start, middle and end, today's change."""
+    parts = []
+    for series in trend:
+        parts.append(f"<h3>{series['title']}</h3>")
+        if all(v is None for v in series["values"]):
+            parts.append(f"<p>{NOT_MEASURED}</p>")
+            continue
+        dates = series["dates"]
+        axis = "".join(f'<td align="{side}">{dates[i]}</td>' for side, i in (("left", 0), ("center", len(dates) // 2),
+                                                                           ("right", -1)))
+        parts.append(f"<p>{html.escape(series['label'])}: {BETTER} is better</p>{bars(series['values'])}"
+                     f'<table cellspacing="0" width="{TREND_DAYS * 9}" style="font-size:11px;color:#666"><tr>{axis}</tr></table>'
+                     f"<p><b>{html.escape(change_text(series))}</b> (grey dash: no data that day)</p>")
+    return parts
+
+
+def trend_text(trend):
+    lines = [f"Trend, last {TREND_DAYS} days ({SPARK_GAP} = no data that day)"]
+    for series in trend:
+        if all(v is None for v in series["values"]):
+            lines.append(f"{series['title']}: {NOT_MEASURED}")
+            continue
+        lines += [f"{series['label']}, {BETTER} is better: {series['dates'][0]} {sparkline(series['values'])} {series['dates'][-1]}",
+                  f"  {change_text(series)}"]
+    return "\n".join(lines)
 
 
 def read_meeting_folder(folder):
@@ -257,7 +323,7 @@ def meeting_text(main, other):
     return "\n".join(lines)
 
 
-def html_body(snaps, texts, meeting):
+def html_body(snaps, texts, meeting, trend):
     """The digest HTML: scorecard, the meeting block, one chart block per group, the full report."""
     snap, last = snaps[-1], (snaps[-2] if len(snaps) > 1 else None)
     cell = 'style="padding:3px 10px;border-bottom:1px solid #ddd"'
@@ -273,24 +339,20 @@ def html_body(snaps, texts, meeting):
                          f"<td {cell}>{change}</td></tr>")
         parts.append("</table>")
     parts.append(meeting_html(*meeting))
-    parts.append(f"<h2>Trend, last {CHART_POINTS} digests</h2>")
-    for group, title, kpis in retro_kpi.KPI_GROUPS:
-        series = {key: [s["groups"][group][key] for s in snaps] for key, _label, _how in kpis}
-        rows = [f"<tr><td {cell}>{html.escape(label)}</td><td {cell}>{bars(series[key])}</td></tr>"
-                for key, label, _how in kpis if any(v is not None for v in series[key])]  # an all n/m row has nothing to draw
-        parts.append(f"<h3>{title}</h3>" + (f'<table cellspacing="0">{"".join(rows)}</table>' if rows else f"<p>{NOT_MEASURED}</p>"))
+    parts.append(f"<h2>Trend, last {TREND_DAYS} days</h2>")
+    parts += trend_html(trend)
     parts.append("<h2>Full report</h2>")
     parts += [f'<pre style="white-space:pre-wrap">{html.escape(t)}</pre>' for t in texts] or ["<p>No report for this day.</p>"]
     return "".join(parts) + "</body></html>"
 
 
-def text_body(snaps, texts, meeting):
+def text_body(snaps, texts, meeting, trend):
     snap, last = snaps[-1], (snaps[-2] if len(snaps) > 1 else None)
     lines = [f"Retro digest {snap['day']}", headline(snap, last), ""]
     for title, rows in kpi_rows(snap, last):
         lines.append(title)
         lines += [f"  {label}: {now} | {before} | {change}" + (f" ({why})" if why else "") for label, now, before, change, why in rows]
-    return "\n".join(lines + ["", meeting_text(*meeting), "", *texts])
+    return "\n".join(lines + ["", trend_text(trend), "", meeting_text(*meeting), "", *texts])
 
 
 def render(state, day):
@@ -298,7 +360,9 @@ def render(state, day):
     meeting = read_meeting(state, day)
     earlier, snap = load_periods(state, day)
     texts = report_texts(state, day)
-    return snap, html_body(earlier + [snap], texts, meeting), text_body(earlier + [snap], texts, meeting)
+    trend = trend_series(day)
+    return (snap, html_body(earlier + [snap], texts, meeting, trend),
+            text_body(earlier + [snap], texts, meeting, trend))
 
 
 def cmd_build(state, day):
