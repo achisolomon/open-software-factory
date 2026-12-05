@@ -2,7 +2,7 @@
 
 Platform pitfalls of Google Cloud Monitoring, Billing and the Terraform `google` provider (tested on 8.7). Each one cost an apply or a CI round. Every item has what you see (`Symptom:`, with the exact error text where the platform gave one) and what to do (`Rule:`). A project adds its own in `docs/operations/alerts/pitfalls.md`; it never removes one here.
 
-Where an item gives no error text, the platform gave none: do not expect one.
+Where an item gives no error text, the source recorded none: do not invent one.
 
 ## Pitfalls
 
@@ -32,7 +32,7 @@ Rule: CLOSED is allowed only on a P1 that is not a log-match policy (GCP-1, AS-7
 
 ### 7. A billing budget with threshold rules, a Pub/Sub topic only and `disable_default_iam_recipients = true`
 Symptom: a bare `400 Request contains an invalid argument.` with no field detail, even with `TF_LOG=DEBUG`.
-Rule: The Budgets API needs an email option: keep the default recipients, or add a monitoring email channel (GCP-5). The owner accepted the billing-admin email for P3 budgets.
+Rule: The Budgets API needs an email option: keep the default recipients, or add a monitoring email channel (GCP-5). One project chose the billing-admin email as that option for its P3 budgets. The trade-off: a budget alert then mails a person, although a P3 alert has no alert email. Whether that is acceptable is your owner's decision: ask, and record it in `decisions.md`.
 
 ### 8. Budget display name
 Symptom: `exceeds length limit 60`
@@ -56,15 +56,15 @@ Rule: Accept the overlap, or use the code-computed level marker (`standard.md`, 
 
 ### 13. Mobile push channel
 Symptom: no API or Terraform resource creates it, and the Console has no "Add new" button. `gcloud beta monitoring channels list` never shows it, and `describe` returns NOT_FOUND with `type cloud_console_mobile is not allowed for this caller`.
-Rule: The Google Cloud phone app creates the channel when the user selects the project in the app, a few minutes later per Google's docs. Terraform reads the channel name from a variable. Until the channel exists, P1 falls back to email. The channel type is `cloud_console_mobile`, user-scoped, and the API hides it. Find it in the Console under Monitoring, Alerting, Edit notification channels, Mobile Devices, and copy its name with the link icon. A policy still accepts it. Prove it with one test P1 (a synthetic ERROR log line on a log-match P1) and check that the push arrives within minutes.
+Rule: The Google Cloud phone app creates the channel when the user selects the project in the app, a few minutes later per Google's docs. One way to cope is to read the channel name from a Terraform variable and let P1 fall back to email until the channel exists. The channel type is `cloud_console_mobile`, user-scoped, and the API hides it. Find it in the Console under Monitoring, Alerting, Edit notification channels, Mobile Devices, and copy its name with the link icon. A policy still accepts it. To prove it, one test P1 (a synthetic ERROR log line on a log-match P1) sends a real push. Do that only under the fire test rules in `fire-test.md`: the quoted approval naming the environment, the operations and the date, and `needs-input` before the real notification. Then check that the push arrives within minutes.
 
 ### 14. An untargeted prod plan shows Cloud Run `template.revision -> null`
-Symptom: state noise. Applying it is forbidden here.
+Symptom: state noise. Do not apply it.
 Rule: Build the target list without that module (Terraform 1.16 has no `-exclude`).
 
 ### 15. A saved plan with defaults when the live tfvars are missing
 Symptom: drift risk.
-Rule: The plan is the drift check: read every edit before applying. Keep the live tfvars somewhere durable, not in a session scratch folder.
+Rule: The plan is the drift check: read every edit before applying. Keep the live tfvars somewhere durable outside the repo, not in a session scratch folder. Any secret value goes in the secret store, never in the repo or a scratch folder.
 
 ### 16. A partial apply
 Symptom: some updates land and some creates fail.
@@ -78,4 +78,4 @@ Rule: Match the level by field equality on a structured field the code sets (for
 
 - Links: at most three per alert policy (AS-4a): <https://docs.cloud.google.com/monitoring/alerts/doc-variables>
 - Budget display name: at most 60 characters (GCP-6): <https://docs.cloud.google.com/billing/docs/reference/budget/rest/v1/billingAccounts.budgets>
-- CLOSED prompts and auto close on log-match policies (GCP-1, pitfalls 6 and 12): <https://docs.cloud.google.com/monitoring/alerts/log-based-incidents>
+- Auto close on log-match policies (pitfall 12); the OPENED-only rule (GCP-1) rests on the error in pitfall 6, not on this page: <https://docs.cloud.google.com/monitoring/alerts/log-based-incidents>

@@ -182,7 +182,7 @@ class RootCauseRecordTests(unittest.TestCase):
 
     def test_file_name_comes_from_a_validated_family_value(self):
         self.assertIn("Split the value at its one `/`.", self.text)
-        self.assertIn("and hold no `..`. `\\z` is the end of the value, so a trailing newline fails.", self.text)
+        self.assertIn("and hold no `..`. `\\z` is the end of the value, so a trailing newline fails (in Python before 3.14 use `\\Z`; never `$`).", self.text)
         self.assertIn("If the value has more or fewer than one `/`, or the label or the scope fails its check, stop and return `needs-input`.", self.text)
         self.assertIn("Write only inside `docs/operations/alerts/root-causes/`, and never from a file name taken from incident or issue text.", self.text)
 
@@ -209,6 +209,10 @@ class RootCauseRecordTests(unittest.TestCase):
     def test_a_symlink_at_the_record_path_also_stops_the_write(self):
         self.assertIn("Check with `lstat`, so a link is not followed: a symlink at that path (a dangling one too), "
                       "or a `root-causes/` folder that is a symlink, also stops with `needs-input`.", self.text)
+
+    def test_a_symlinked_parent_folder_stops_the_write_and_a_same_cause_url_is_checked(self):
+        self.assertIn("The resolved folder (`os.path.realpath`) must equal `<repo>/docs/operations/alerts/root-causes`, so a symlinked parent folder stops too.", self.text)
+        self.assertIn("The URL comes from the normalized incident and passes the console-host rule in the Rendering rules of `p3-routing.md`.", self.text)
 
     def test_close_comment_follows_the_rendering_rules_of_the_p3_routing_file(self):
         self.assertIn("following the rendering rules of `p3-routing.md`.", self.text)
