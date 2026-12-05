@@ -82,7 +82,9 @@ elif verb == ("issue", "comment"):
     issues = load_issues()
     for issue in issues:
         if str(issue["number"]) == ARGV[2]:
-            issue.setdefault("comments", []).append({"author": {"login": os.environ["FAKE_LOGIN"]}, "body": body})
+            # Real gh writes a comment author as the plain login, an issue author that is a bot as app/<login>.
+            login = os.environ["FAKE_LOGIN"].removeprefix("app/")
+            issue.setdefault("comments", []).append({"author": {"login": login}, "body": body})
     save_issues(issues)
 elif verb == ("issue", "view"):
     issue = next(i for i in load_issues() if str(i["number"]) == ARGV[2])

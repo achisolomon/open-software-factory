@@ -25,6 +25,7 @@ FIXTURES = ROOT / "tests" / "fixtures" / "p3-issue-filer"
 FAKE_GH = FIXTURES / "bin" / "gh"
 
 LOGIN = "app/github-actions"
+COMMENT_LOGIN = "github-actions"  # gh writes a comment author without the app/ prefix
 LABEL = "p3-alert"
 P3_POLICY = "Disk usage high on shop.example"
 FAMILY_MARKER = "<!-- alert-family: prod/disk -->"
@@ -270,11 +271,36 @@ class BudgetRoutingTests(FilerHarness):
         self.assertEqual(self.acks(), ["ack-0"])
 
     def test_a_lower_threshold_than_the_posted_one_is_acked_without_a_comment(self):
-        posted = [{"author": {"login": LOGIN}, "body": "<!-- budget-threshold: a100 -->\ntext"}]
+        posted = [{"author": {"login": COMMENT_LOGIN}, "body": "<!-- budget-threshold: a100 -->\ntext"}]
         self.run_filer([payload("budget-80.json")], issues=[self.month_issue("a80", posted)])
 
         self.assertEqual(self.comments(), [])
         self.assertEqual(self.acks(), ["ack-0"])
+
+    def test_the_filers_own_comment_marker_suppresses_a_repeat_of_that_threshold(self):
+        self.run_filer([payload("budget-100.json")], issues=[self.month_issue("a80")])
+        self.run_filer([payload("budget-100.json")])
+
+        self.assertEqual(len(self.comments()), 1)
+
+    def test_actual_and_forecast_thresholds_are_tracked_separately(self):
+        self.run_filer([self.budget(forecast=0.8)], issues=[self.month_issue("a100")])
+        self.assertEqual(self.comments()[0]["body"].splitlines()[0], "<!-- budget-threshold: f80 -->")
+
+        self.run_filer([self.budget(actual=0.8)], issues=[self.month_issue("f100")])
+        self.assertEqual(self.comments()[1]["body"].splitlines()[0], "<!-- budget-threshold: a80 -->")
+
+    def test_a_forecast_of_zero_percent_beats_no_posted_forecast(self):
+        self.run_filer([self.budget(forecast=0.0)], issues=[self.month_issue("a80")])
+
+        self.assertEqual(self.comments()[0]["body"].splitlines()[0], "<!-- budget-threshold: f0 -->")
+
+    def test_a_failed_issue_view_leaves_the_budget_message_unacked_and_fails_the_run(self):
+        result = self.run_filer([payload("budget-100.json")], issues=[self.month_issue("a80")],
+                                env={"FAKE_GH_FAIL": "issue view"})
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.acks(), [])
 
     def test_a_threshold_marker_in_someone_elses_comment_does_not_count(self):
         forged = [{"author": {"login": "someone-else"}, "body": "<!-- budget-threshold: a100 -->"}]
@@ -354,6 +380,7 @@ class CapAndGarbageTests(FilerHarness):
         self.assertEqual(len(daily), 1)
         self.assertIn("3 message(s)", daily[0]["body"])
         self.assertNotIn("GARBAGE", daily[0]["body"])
+        self.assertEqual(daily[0]["body"].splitlines()[1], "<!-- alert-family: prod/_filer -->")
         self.assertEqual(sorted(self.acks()), ["ack-0", "ack-1", "ack-2", "ack-3"])
 
     def test_garbage_on_the_same_day_comments_and_the_next_day_files_again(self):

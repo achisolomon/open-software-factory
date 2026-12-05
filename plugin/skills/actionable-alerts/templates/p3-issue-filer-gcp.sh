@@ -216,10 +216,11 @@ handle_incident() {
 threshold_marker() { printf '<!-- budget-threshold: %s -->\n' "$1"; }
 
 # Highest threshold of one kind (a actual, f forecast) already posted on the month issue, or -1.
-# Only the filer's own markers count: the issue body, and comments by the filer's login.
+# Only the filer's own markers count: the issue body, and comments by the filer's login. gh writes an
+# issue author that is a bot as app/<login> but a comment author as plain <login>, so strip app/.
 posted_threshold() { # $1 = a or f; reads $work/view.json
   jq -r --arg login "$P3_FILER_LOGIN" --arg kind "$1" '
-    [(.body // ""), (.comments[]? | select(.author.login == $login) | .body // "")]
+    [(.body // ""), (.comments[]? | select(.author.login == ($login | ltrimstr("app/"))) | .body // "")]
     | map(split("\n")[] | rtrimstr("\r") | capture("^<!-- budget-threshold: " + $kind + "(?<n>[0-9]{1,4}) -->$")? | .n | tonumber)
     | max // -1' "$work/view.json"
 }
@@ -228,11 +229,11 @@ posted_threshold() { # $1 = a or f; reads $work/view.json
 # only when its threshold is higher than the highest one already posted. A month with no issue yet
 # gets one, whatever the threshold (the signal must not be lost).
 handle_budget() {
-  local key num letter number top note
+  local key num letter percent top note
   [[ $level != none ]] || return 0
   letter=${level:0:1}
-  number=${level:1}
-  if [[ $letter == f ]]; then note="The forecast reached $number percent of the budget."; else note="The budget reached $number percent."; fi
+  percent=${level:1}
+  if [[ $letter == f ]]; then note="The forecast reached $percent percent of the budget."; else note="The budget reached $percent percent."; fi
   key=$(printf 'budget:%s' "$month" | hash16)
   num=$(find_issue 0 "$(key_marker "$key")") || return 1
   if [[ -z $num ]]; then
@@ -242,7 +243,7 @@ handle_budget() {
   fi
   gh issue view "$num" --repo "$P3_REPO" --json body,comments > "$work/view.json" || return 1
   top=$(posted_threshold "$letter") || return 1
-  (( number > top )) || return 0
+  (( percent > top )) || return 0
   render_tail "$note"
   { threshold_marker "$level"; cat "$work/tail.md"; } > "$work/comment.md"
   add_comment "$num" "$work/comment.md"
