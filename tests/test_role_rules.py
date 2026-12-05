@@ -91,11 +91,19 @@ class DevOpsRulesTests(RuleLineTestCase):
         self.assertRuleLine(DEVOPS, "**No secrets in the session.**", [
             "safe only when the Claude session holds no secrets at all",
             "no API key, token, password, service-account file or prod credential",
-            "that use the owner's own sign-in (for example `gh auth` or a GitHub or Gmail connector) are fine",
+            "A cloud CLI sign-in (`gcloud`, `aws`, `az`, `firebase`, a `kubectl` context) whose account has prod rights "
+            "counts as a prod credential and must not be reachable from a Claude session",
+            "Connected apps on the owner's own sign-in without prod rights (for example `gh auth` or a GitHub or Gmail "
+            "connector) are fine",
             "Prod applies and promotions run only in CI behind a protected environment",
             "Never ask for a secret, never place one in a session"])
         for doc in ("README.md", "docs/TRUST.md"):
             self.assertIn("holds no secrets at all", (ROOT.parent / doc).read_text(), doc)
+
+    def test_a_cloud_cli_sign_in_with_prod_rights_is_a_prod_credential_in_the_contract(self):  # Security minor 5
+        text = (ROOT / "reference" / "handoff-contract.md").read_text()
+        self.assertIn("whose account has prod rights counts as a prod credential and must not be reachable from a Claude "
+                      "session", text)
 
     def test_failed_smoke_rolls_back_and_blocks_promote(self):
         self.assertRuleLine(DEVOPS, "**CD pipeline**", ["A failed smoke rolls back and blocks promote"])

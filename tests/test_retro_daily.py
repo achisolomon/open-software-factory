@@ -996,6 +996,39 @@ class MeetingLauncherTests(unittest.TestCase):
                 write()
         self.assertEqual(target.read_text(), "OUTSIDE")
 
+    def test_a_linked_retro_log_stops_the_launcher_but_writes_retro_failed_with_log_link(self):  # Security minor 3
+        target = self.outside_file()
+        self.plant(self.log, target)
+        with mock.patch.object(self.daily, "plugin_root", return_value=ROOT), mock.patch.object(sys, "argv", ["retro-daily"]):
+            self.assertEqual(self.daily.main(), 1)
+        self.assertEqual((self.state / "retro-failed").read_text(), "log-link\n")
+        self.assertEqual(target.read_text(), "OUTSIDE")
+
+    def test_a_linked_retro_failed_is_still_replaced_when_the_log_is_linked(self):  # Security minor 3
+        self.plant(self.log, self.outside_file())
+        self.plant(self.state / "retro-failed", self.base / "victim.txt")
+        with mock.patch.object(self.daily, "plugin_root", return_value=ROOT), mock.patch.object(sys, "argv", ["retro-daily"]):
+            self.daily.main()
+        self.assertFalse((self.base / "victim.txt").exists())
+        self.assertEqual((self.state / "retro-failed").read_text(), "log-link\n")
+
+    def test_a_linked_role_input_is_not_read_into_the_role_prompt(self):  # Security minor 4
+        self.plant(self.meeting() / "inputs" / "software-developer.json", self.outside_file("OUTSIDE-SECRET"))
+        with self.assertRaises(OSError):
+            self.daily.role_prompt(self.meeting(), "software-developer")
+
+    def test_a_linked_scan_file_is_not_a_factory_scan(self):  # Security minor 4
+        target = self.outside_file(json.dumps({"project": str(self.factory)}))
+        self.assertTrue(self.daily.is_factory_scan(target))
+        scan = self.state / "retros" / MEETING_DAY / "alpha" / "alpha.json"
+        self.plant(scan, target)
+        self.assertFalse(self.daily.is_factory_scan(scan))
+
+    def test_a_linked_due_json_is_not_read_by_free_slug(self):  # Security minor 4
+        day_dir = self.state / "retros" / MEETING_DAY
+        self.plant(day_dir / "alpha" / "due.json", self.outside_file('["/some/other/project"]'))
+        self.assertEqual(self.daily.free_slug(day_dir, str(self.factory), "alpha"), "alpha")
+
     def test_a_linked_retro_failed_is_replaced_not_followed(self):  # 464
         target = self.outside_file()
         self.plant(self.state / "retro-failed", target)
