@@ -788,7 +788,7 @@ class CheckCliTests(unittest.TestCase):
         roles = load_check().REVIEWER_ROLES
         agents = {p.stem for p in (ROOT / "agents").glob("*.md")}
         wanted = {"security-engineer", "test-automation-engineer", "software-architect", "finops-engineer",
-                  "devops-engineer", "exploratory-qa-engineer", "performance-engineer", "ux-ui-designer"}
+                  "devops-engineer", "exploratory-qa-engineer", "performance-engineer", "ux-ui-designer", "sre-engineer"}
         self.assertEqual(roles, wanted)
         self.assertLessEqual(roles, agents)
 
