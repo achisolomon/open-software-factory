@@ -372,13 +372,13 @@ def day_patterns(day):
 def private_words(own_project=None, allowed=()):
     projects = {r.get("project") for r in overlay.read_jsonl(overlay.history_file()) if r.get("project")}
     projects.update(discovered_projects())
-    words = {Path(p).name.lower() for p in projects}
+    words = {Path(p).name.lower() for p in projects} - set(allowed)  # `allowed` frees project names only (Security #456)
     try:
         words.update(w.strip().lower() for w in (overlay.state_dir() / "private-words.txt").read_text().splitlines())
     except OSError:
         pass
     own = Path(own_project).name.lower() if own_project else None
-    return sorted(w for w in words if len(w) >= 4 and w not in PUBLIC_NAMES and w != own and w not in allowed)
+    return sorted(w for w in words if len(w) >= 4 and w not in PUBLIC_NAMES and w != own)
 
 
 def report_patterns(strict, own_project=None):
