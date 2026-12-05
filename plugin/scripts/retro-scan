@@ -76,6 +76,7 @@ GH_WRITE = re.compile(
 QUOTED = re.compile(r'"[^"]*"|\'[^\']*\'')
 LIST_LIMIT = 50
 REMOTE_TIMEOUT = 20
+MERGED_SUBJECT = re.compile(r"\(#\d+\)$|^Merge pull request #\d+")
 SKIPPED = set()  # transcript files that could not be read this run, reported so a bad file is visible
 BLOCKED = set()  # folders macOS privacy hid this run (EPERM), reported so the daily launcher can say why
 CORRECTION = re.compile(r"\b(no|don't|dont|do not|stop|why did|why are|wrong|instead|again|not what|you forgot|"
@@ -740,7 +741,7 @@ def scorecard(mains, project):
 
 def merged_prs_why(gh_result):
     """Why a per-PR metric has no value, or None when it has merged PRs to divide by."""
-    if "error" in gh_result:
+    if "error" in gh_result and "merged_prs" not in gh_result:  # a git count survives a gh failure
         return "github skipped" if gh_result["error"] == "skipped" else "github unavailable"
     return None if gh_result.get("merged_prs") else "no merged PRs"
 
@@ -1056,6 +1057,29 @@ def github(project, since):
             "ci_p90_min": round(p90(durations), 1) if durations else None}
 
 
+def merged_prs_from_git(project, since, until):
+    """Merged PRs of the window counted from first-parent subjects on the default branch (no network), or None when
+    the ref or git is missing. Squash merges end in `(#N)`, merge commits start `Merge pull request #N`."""
+    ref = default_ref(project)
+    if not ref:
+        return None
+    day = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat()  # noqa: E731
+    out = git_out(project, "log", ref, "--first-parent", f"--since={day(since)}", f"--until={day(until)}", "--format=%s")
+    if out is None:
+        return None
+    return sum(bool(MERGED_SUBJECT.search(line)) for line in out.splitlines())
+
+
+def with_git_count(gh_result, project, since, until):
+    """D-16: the PR count comes from local git when gh failed, or when gh disagrees and git has a count."""
+    if gh_result.get("error") == "skipped":
+        return gh_result
+    count = merged_prs_from_git(project, since, until)
+    if count is None or (count == 0 and "error" not in gh_result) or count == gh_result.get("merged_prs"):
+        return gh_result
+    return {**gh_result, "merged_prs": count, "prs_truncated": False, "merged_prs_source": "git"}
+
+
 def measure(project, since, until=None, branch=None, with_github=True, run_checks=False):
     until = until or time.time()
     globs = load_ask_globs()
@@ -1099,6 +1123,7 @@ def measure(project, since, until=None, branch=None, with_github=True, run_check
     errors = sum(total["errors"].values())
     top = lambda c: dict(c.most_common(TOP))  # noqa: E731
     gh_result = github(project, since) if with_github else {"error": "skipped"}
+    gh_result = with_git_count(gh_result, project, since, until)
     return {
         "project": project, "window": {"since": iso(since), "until": iso(until), "branch": branch},
         "sessions": sessions, "tool_calls": tool_calls, "skipped_files": len(SKIPPED),

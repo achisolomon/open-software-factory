@@ -444,6 +444,48 @@ class MeasureTests(unittest.TestCase):
         m = self.f.run("--project", r, "--since", iso(NOW - 3600), PATH=f"{bin_dir}:{os.environ['PATH']}")
         self.assertIn("not logged in", m["github"]["error"])
 
+    def commit_history(self, *subjects):
+        """Make self.repo a git repo whose origin/main holds one commit per subject."""
+        repo = self.repo
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.test",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.test")
+        for args in (["init", "-q", "-b", "main"],
+                     *(["commit", "-q", "--allow-empty", "-m", s] for s in subjects),
+                     ["update-ref", "refs/remotes/origin/main", "HEAD"],
+                     ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]):
+            subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, env=env)
+
+    def failing_gh_path(self):
+        bin_dir = self.f.base / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text("#!/bin/sh\necho 'x509: certificate signed by unknown authority' >&2\nexit 1\n")
+        (bin_dir / "gh").chmod(0o755)
+        return f"{bin_dir}:{os.environ['PATH']}"
+
+    def test_merged_prs_come_from_git_when_gh_fails_tls(self):
+        self.commit_history("feat (#1)", "Merge pull request #2 from a/b", "fix (#3)", "chore: no pr number")
+        r = self.repo
+        self.f.session(r, [user("go", NOW - 100, r)])
+        m = self.f.run("--project", r, "--since", iso(NOW - 3600), PATH=self.failing_gh_path())
+        self.assertIn("certificate", m["github"]["error"])
+        self.assertEqual((m["github"]["merged_prs"], m["github"]["merged_prs_source"]), (3, "git"))
+        self.assertFalse(m["github"]["prs_truncated"])
+        self.assertNotIn("github unavailable", json.dumps(m["scorecard"]["tokens_per_pr"]))
+
+    def test_git_count_is_zero_without_pr_subjects(self):
+        self.commit_history("feat: a", "fix: b")
+        r = self.repo
+        self.f.session(r, [user("go", NOW - 100, r)])
+        m = self.f.run("--project", r, "--since", iso(NOW - 3600), PATH=self.failing_gh_path())
+        self.assertEqual(m["github"]["merged_prs"], 0)
+        self.assertIn("no merged PRs", json.dumps(m["scorecard"]["tokens_per_pr"]))
+
+    def test_gh_count_stands_when_the_repo_has_no_origin_ref(self):
+        r = self.repo
+        scan = load_module()
+        gh_result = {"merged_prs": 3, "prs_truncated": False}
+        self.assertEqual(scan.with_git_count(gh_result, r, NOW - 3600, NOW), gh_result)
+
 
 def load_module():
     loader = importlib.machinery.SourceFileLoader("retro_scan_under_test", str(SCRIPT))
