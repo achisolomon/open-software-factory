@@ -213,19 +213,41 @@ def all_projects():
     return overlay.settings().get("projects") == "all"
 
 
+def is_home_or_above(folder, home):
+    return folder == home or folder in home.parents
+
+
+def verified_main_checkout(folder, home):
+    """main_checkout(), but only for a real linked worktree: the main checkout has a .git folder, its worktrees entry
+    exists and points back at this folder, and it is not the home folder, above it or /. A planted .git file fails."""
+    main = main_checkout(folder)
+    if not main:
+        return None
+    name = re.match(r"gitdir:\s*(.+)", (folder / ".git").read_text(errors="ignore")).group(1).strip()
+    entry = Path(os.path.normpath(folder / name))
+    try:
+        back = Path(os.path.normpath(entry / (entry / "gitdir").read_text(errors="ignore").strip()))
+    except OSError:
+        return None
+    real_main = Path(os.path.realpath(main))
+    linked = os.path.isdir(real_main / ".git") and os.path.realpath(back) == os.path.realpath(folder / ".git")
+    return real_main if linked and not is_home_or_above(real_main, home) else None
+
+
 @functools.lru_cache(maxsize=None)
 def repo_root(cwd):
-    """The git repo a session's cwd belongs to, or None. A worktree suffix is stripped, then the first folder up with a
-    .git wins: a .git folder is the repo, a .git file a linked worktree mapped to its main checkout. The walk stops
-    before the home folder, so the home folder or anything above it is never a project. The folder name under
-    CLAUDE_PROJECTS_DIR is never decoded: cwd comes from the transcript."""
-    if not cwd:
+    """The git repo a session's cwd belongs to, or None. A worktree suffix is stripped, the path resolved, then the
+    first folder up with a .git wins: a .git folder is the repo, a .git file a linked worktree mapped to its main
+    checkout. The walk stops before the home folder, so the home folder or anything above it is never a project, and
+    a relative cwd maps to nothing. The folder name under CLAUDE_PROJECTS_DIR is never decoded: cwd comes from the
+    transcript."""
+    if not cwd or not os.path.isabs(cwd):
         return None
-    start, home = Path(WORKTREE.split(cwd, 1)[0]), Path.home()
+    start, home = Path(os.path.realpath(WORKTREE.split(cwd, 1)[0])), Path(os.path.realpath(Path.home()))
     for folder in (start, *start.parents):
-        if folder == home or folder in home.parents:
+        if is_home_or_above(folder, home):
             return None
-        main = main_checkout(folder)
+        main = verified_main_checkout(folder, home)
         if main:
             return str(main)
         if os.path.isdir(folder / ".git"):

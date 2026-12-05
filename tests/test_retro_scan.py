@@ -720,10 +720,91 @@ class PlainRepoTests(unittest.TestCase):
         self.setting("all")
         linked = self.f.base / "elsewhere"
         linked.mkdir()
-        (linked / ".git").write_text(f"gitdir: {self.web}/.git/worktrees/elsewhere\n")
+        self.link_worktree(linked, self.web)
         self.session(self.web)
         self.session(linked)
         self.assertEqual([(r["project"], r["sessions"]) for r in self.due()], [(str(self.web), 2)])
+
+    def link_worktree(self, linked, main):
+        """What git writes for a linked worktree: a .git file, and an entry in the main checkout that points back."""
+        entry = main / ".git" / "worktrees" / linked.name
+        entry.mkdir(parents=True)
+        (entry / "gitdir").write_text(f"{linked}/.git\n")
+        (linked / ".git").write_text(f"gitdir: {entry}\n")
+
+    def planted(self, target):
+        """Two sessions in a folder whose .git file names target as the main checkout; the rows --due gives."""
+        folder = self.f.base / "unpacked"
+        folder.mkdir(exist_ok=True)
+        (folder / ".git").write_text(f"gitdir: {target}/.git/worktrees/x\n")
+        self.session(folder)
+        self.session(folder)
+        return self.due()
+
+    def test_a_planted_git_file_never_maps_to_the_home_folder_or_above(self):
+        self.setting("all")
+        (self.home / ".git" / "worktrees" / "x").mkdir(parents=True)  # even with a real-looking target
+        (self.home / ".git" / "worktrees" / "x" / "gitdir").write_text(f"{self.f.base}/unpacked/.git\n")
+        self.assertEqual(self.planted(self.home), [])
+
+    def test_a_planted_git_file_never_maps_to_root_or_a_missing_repo(self):
+        self.setting("all")
+        self.assertEqual(self.planted(""), [])  # gitdir: //.git/worktrees/x
+        self.assertEqual(self.planted(self.f.base / "missing"), [])
+
+    def test_a_worktree_entry_that_points_elsewhere_is_not_a_linked_worktree(self):
+        self.setting("all")
+        linked = self.f.base / "elsewhere"
+        linked.mkdir()
+        self.link_worktree(linked, self.web)
+        (self.web / ".git" / "worktrees" / "elsewhere" / "gitdir").write_text(f"{self.f.base}/other/.git\n")
+        self.session(self.web)
+        self.session(linked)
+        self.assertEqual(self.due(), [])
+
+    def test_a_cwd_that_reaches_the_home_folder_by_dotdot_or_link_maps_to_nothing(self):
+        self.setting("all")
+        (self.home / ".git").mkdir()  # a dotfiles repo
+        (self.home / "x").mkdir()
+        (self.f.base / "link").symlink_to(self.home)
+        for cwd in (f"{self.home}/x/..", self.f.base / "link"):
+            self.session(cwd)
+        self.assertEqual(self.due(), [])
+
+    def test_a_submodule_session_counts_for_the_repo_around_it(self):
+        self.setting("all")
+        sub = self.web / "lib"
+        sub.mkdir()
+        (sub / ".git").write_text("gitdir: ../.git/modules/lib\n")  # a .git file that is no worktree pointer
+        self.session(sub)
+        self.session(sub)
+        self.assertEqual([(r["project"], r["sessions"]) for r in self.due()], [(str(self.web), 2)])
+
+    def test_a_repo_under_a_hidden_folder_is_a_project_like_any_other(self):
+        self.setting("all")
+        clone = self.f.base / "work" / ".cache" / "clone"
+        (clone / ".git").mkdir(parents=True)
+        self.session(clone)
+        self.session(clone)
+        self.assertEqual([r["project"] for r in self.due()], [str(clone)])  # the 5 a day cap bounds the cost
+
+    def test_a_relative_cwd_maps_to_nothing(self):
+        self.setting("all")
+        for _ in range(2):
+            self.session(".")
+        r = subprocess.run([sys.executable, str(SCRIPT), "--due"], capture_output=True, text=True, cwd=self.web,
+                           env=self.f.env(HOME=str(self.home)))  # launched inside a repo, which must not decide
+        self.assertEqual(json.loads(r.stdout), [])
+
+    def test_a_dotfiles_repo_in_or_above_the_home_folder_is_never_a_project(self):
+        self.setting("all")
+        (self.home / ".git").mkdir()
+        (self.f.base / ".git").mkdir()
+        (self.home / "proj").mkdir()
+        for cwd in (self.home / "proj", self.home):
+            self.session(cwd)
+            self.session(cwd)
+        self.assertEqual(self.due(), [])
 
     def test_a_factory_project_inside_a_plain_repo_keeps_its_sessions(self):
         self.setting("all")
