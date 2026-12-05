@@ -17,11 +17,11 @@ resource "google_monitoring_alert_policy" "shop_pages_down" {
   }
 
   conditions {
-    display_name = "Shop probe fails"
+    display_name = "Shop probe is very slow"
     condition_threshold {
-      filter          = "metric.type=monitoring.googleapis.com/uptime_check/check_passed"
-      comparison      = "COMPARISON_LT"
-      threshold_value = 1
+      filter          = "metric.type=monitoring.googleapis.com/uptime_check/request_latency"
+      comparison      = "COMPARISON_GE"
+      threshold_value = 5000
       duration        = "300s"
     }
   }
@@ -56,7 +56,7 @@ resource "google_monitoring_alert_policy" "shop_pages_down" {
 
 resource "google_monitoring_alert_policy" "shop_pages_slow" {
   display_name = "[P3] Shop pages load slowly (prod)"
-  combiner     = "OR"
+  combiner     = "AND"
   severity     = "WARNING"
 
   user_labels = {
@@ -74,8 +74,18 @@ resource "google_monitoring_alert_policy" "shop_pages_slow" {
     display_name = "Shop probe is slow"
     condition_threshold {
       filter          = "metric.type=monitoring.googleapis.com/uptime_check/request_latency"
-      comparison      = "COMPARISON_GT"
+      comparison      = "COMPARISON_GE"
       threshold_value = 2000
+      duration        = "600s"
+    }
+  }
+
+  conditions {
+    display_name = "Shop probe is not very slow"
+    condition_threshold {
+      filter          = "metric.type=monitoring.googleapis.com/uptime_check/request_latency"
+      comparison      = "COMPARISON_LT"
+      threshold_value = 5000
       duration        = "600s"
     }
   }

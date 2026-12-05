@@ -126,6 +126,14 @@ DEFAULT_CONFIG = {
 }
 
 SEVERITY_BY_PRIORITY = {"p1": "CRITICAL", "p2": "ERROR", "p3": "WARNING"}
+PRIORITY_RANK = {"p3": 0, "p2": 1, "p1": 2}  # the lowest level of a family first
+# AS-5d marker: one clause `<structured field> = "<value>"`, never a substring match on message text (Sec R-5).
+MARKER_CLAUSE = re.compile(r'((?:jsonPayload|metric\.labels)\.alert_level)\s*=\s*"([^"\\]+)"')
+# A quoted string, an AND separator, a word, white space, or a stray quote: strings stay whole, so AND inside one never splits.
+FILTER_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\s+AND\s+|[^"\s]+|\s+|"')
+NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
+FLOOR_COMPARISONS = {"COMPARISON_GT": False, "COMPARISON_GE": True}  # value: is the bound itself inside the band
+CEILING_COMPARISONS = {"COMPARISON_LT": False, "COMPARISON_LE": True}
 TIERS = ("early", "act-now")
 SIGNALS = ("event", "state")
 HEADINGS = ("Customer impact", "What happens if not handled", "Priority", "Do now", "Investigate")
@@ -394,6 +402,7 @@ class Record:
         self.prompts = fields.get("prompts")
         self.conditions = fields.get("conditions", [])
         self.thresholds = fields.get("thresholds", [])
+        self.combiner = fields.get("combiner")
 
 
 def _labels(block):
@@ -421,6 +430,7 @@ def gcp_alert(file, block):
         signal=labels.get("signal"),
         channels=channels[0] if channels else "",
         prompts=prompts,
+        combiner=block.lit("combiner"),
         conditions=[inner for cond in block.kids("conditions") for inner in cond.children],
     )
 
@@ -610,17 +620,125 @@ def _single_act_now_signal(record, ctx):
             return "the only act-now alert of a family needs a signal label (%s)" % ", ".join(SIGNALS)
 
 
+def _and_clauses(text):
+    """The top-level AND clauses of a Cloud Logging filter, split outside quoted strings."""
+    clauses, current = [], ""
+    for token in FILTER_TOKEN.findall(text):
+        if re.fullmatch(r"\s+AND\s+", token):
+            clauses.append(current.strip())
+            current = ""
+        else:
+            current += token
+    return clauses + [current.strip()]
+
+
+def _marker(record):
+    """(field, value) when the level matches one structured level field by equality, else None."""
+    found = set()
+    for cond in record.conditions:
+        text = re.sub(r'\\(["\\])', r"\1", cond.lit("filter") or "")  # the filter as written, not as escaped in HCL
+        found.update(m.groups() for m in map(MARKER_CLAUSE.fullmatch, _and_clauses(text)) if m)
+    return found.pop() if len(found) == 1 else None
+
+
+class Band:
+    """The metric a level reads and its floor and ceiling, each (value, inclusive) or None for the open top."""
+
+    def __init__(self, metric, floor, ceiling):
+        self.metric, self.floor, self.ceiling = metric, floor, ceiling
+
+
+def _bound(cond, comparisons):
+    comparison = cond.lit("comparison")
+    value = cond.attrs.get("threshold_value", ("",))[0].strip()
+    # A variable or expression is not a literal number: it cannot be compared, so the level is not banded (fail closed).
+    return (float(value), comparisons[comparison]) if comparison in comparisons and NUMBER.fullmatch(value) else None
+
+
+def _band(record):
+    """The Band of a level written as floor and ceiling conditions joined by AND, else None."""
+    conds = _thresholds(record)
+    if not 1 <= len(conds) <= 2 or len(conds) != len(record.conditions) or (len(conds) == 2 and record.combiner != "AND"):
+        return None
+    metrics = {cond.lit("filter") for cond in conds}
+    floors = [b for b in (_bound(cond, FLOOR_COMPARISONS) for cond in conds) if b]
+    ceilings = [b for b in (_bound(cond, CEILING_COMPARISONS) for cond in conds) if b]
+    if len(metrics) != 1 or None in metrics or len(floors) != 1 or len(floors) + len(ceilings) != len(conds):
+        return None
+    return Band(metrics.pop(), floors[0], ceilings[0] if ceilings else None)
+
+
+def _overlaps(lower, higher):
+    """True when the lower level's band reaches into the higher one: no ceiling, a ceiling above the floor, or both open at the edge."""
+    if lower.ceiling is None:
+        return True
+    (ceiling, ceiling_open), (floor, floor_open) = lower.ceiling, higher.floor
+    return ceiling > floor or (ceiling == floor and ceiling_open and floor_open)
+
+
+def _pairs(levels, judge):
+    """(lower level, message) for every pair of levels, not only neighbours, that judge(low, high, neighbours) faults."""
+    found = []
+    for low in range(len(levels)):
+        for high in range(low + 1, len(levels)):
+            text = judge(low, high, high == low + 1)
+            if text:
+                found.append((levels[low], "%s and %s %s" % (levels[low].resource, levels[high].resource, text)))
+    return found
+
+
+def _band_text(bands):
+    def text(low, high, neighbours):
+        if _overlaps(bands[low], bands[high]):
+            return "overlap: the ceiling of the lower level must be the floor of the next"
+        if neighbours and bands[low].ceiling[0] < bands[high].floor[0]:
+            return "leave a gap: the ceiling is below the next floor"
+    return text
+
+
+def _marker_text(markers):
+    def text(low, high, neighbours):
+        if markers[low] == markers[high]:
+            return "share the marker value %s" % markers[low][1]
+        if markers[low][0] != markers[high][0]:
+            return "use different marker fields"
+    return text
+
+
+def _banding_problems(levels):
+    """(owner level, message) for each way the levels (lowest priority first) can be open together; empty when only the top one can."""
+    markers = [_marker(level) for level in levels]
+    bands = [None if marker else _band(level) for level, marker in zip(levels, markers)]
+    unbanded = [level.resource for level, marker, band in zip(levels, markers, bands) if not (marker or band)]
+    if unbanded:
+        return [(levels[0], "no recognized banding (a structured marker field equality, or floor and ceiling conditions joined by AND) on %s" % ", ".join(unbanded))]
+    if any(markers) and any(bands):
+        return [(levels[0], "levels mix banding mechanisms, a family uses one")]
+    if all(markers):
+        return _pairs(levels, _marker_text(markers))
+    if len({band.metric for band in bands}) > 1:
+        return [(levels[0], "levels read different metrics, so their bands cannot exclude each other")]
+    return _pairs(levels, _band_text(bands))
+
+
 @check("AS-5d")
 def _family_levels(record, ctx):
-    # shortcut: only count and distinct priorities; banding of every level pair lands in T-020 and T-023.
+    # shortcut: marker and floor-ceiling bands only; the `unless` and budget mechanisms land in T-023.
     levels = ctx.family_of(record)
-    if not levels or levels[0] is not record:
-        return None
-    priorities = [level.priority for level in levels]
     if len(levels) > 3:
-        return "family %s has %d levels, the limit is 3" % (record.family, len(levels))
+        return "family %s has %d levels, the limit is 3" % (record.family, len(levels)) if levels[0] is record else None
+    priorities = [level.priority for level in levels]
     if len(set(priorities)) != len(priorities):
-        return "family %s repeats a priority across its levels" % record.family
+        return "family %s repeats a priority across its levels" % record.family if levels[0] is record else None
+    if len(levels) < 2:
+        return None
+    if not set(priorities) <= set(PRIORITY_RANK):
+        return "family %s has a level without a priority label p1, p2 or p3" % record.family if levels[0] is record else None
+    # The row sits on the lower level of the failing pair, so a family that is fine at the bottom does not name its P3 policy.
+    ordered = sorted(levels, key=lambda level: PRIORITY_RANK[level.priority])
+    own = [text for owner, text in _banding_problems(ordered) if owner is record]
+    if own:
+        return "family %s: %s" % (record.family, "; ".join(own))
 
 
 @check("AS-6a")
@@ -787,14 +905,20 @@ def _kill_group(process):
         os.killpg(process.pid, SIGKILL)
     except (ProcessLookupError, PermissionError):
         # The group already ended (macOS raises PermissionError for an exited, unreaped group); make sure the child is gone.
-        process.kill()
+        try:
+            process.kill()
+        except OSError:
+            pass  # a leader that runs under another user id cannot be signalled: the caller still reports the timeout
     try:
         process.communicate(timeout=REAP_TIMEOUT)
     except subprocess.TimeoutExpired:
         # A descendant that started its own session still holds the pipes: stop waiting for them.
         process.stdout.close()
         process.stderr.close()
-        process.wait()
+        try:
+            process.wait(timeout=REAP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            pass  # the leader survived the kill attempt: do not hang on it
 
 
 def _run_check(program, label, directory, real_root):
@@ -990,9 +1114,17 @@ def grown_entries(head, base_keys, is_known):
     return [(key, number) for key, number in head if key not in allowed and (is_known(key[2]) or key[:2] in indebted)]
 
 
+def _head_adds_lint(base):
+    """True when the checked-out tree holds the vendored lint: the pull request that adds it may skip the shrink check."""
+    top = _git(base.root, "rev-parse", "--show-toplevel")
+    return top is not None and os.path.isfile(os.path.join(top.decode("utf-8", "replace").strip(), VENDORED_LINT))
+
+
 def _shrink_rows(base, settings, entries):
     source = base.blob(VENDORED_LINT, full_tree=True)
     if source is None:
+        if not _head_adds_lint(base):
+            raise LintError("the base ref has no %s and the head does not add it: nothing to check the allowlist against" % VENDORED_LINT)
         print("note: first vendoring, shrink check skipped", file=sys.stderr)
         return []
     texts = [(base.blob(path) or b"").decode("utf-8", "replace") for path in settings["extra_checks"]]

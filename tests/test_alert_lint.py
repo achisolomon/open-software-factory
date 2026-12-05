@@ -257,12 +257,8 @@ class CheckSemanticsTest(unittest.TestCase):
         self.assertIn("AS-5a", failing_ids(result.stdout))
 
     def test_an_early_alert_is_accepted_beside_an_act_now_sibling(self):
-        early = (
-            good_text().replace("shop_pages_down", "shop_pages_slow").replace('"act-now"', '"early"')
-            .replace('priority = "p2"', 'priority = "p3"').replace('"ERROR"', '"WARNING"')
-            .replace("[P2]", "[P3]").replace("p2_channels", "p3_channels")
-        )
-        result = self.lint_tree({"a.tf": good_text(), "b.tf": early})
+        banded = fixture_text("good--AS-5d--three-levels")  # its P3 policy is early, its P2 policy act-now
+        result = self.lint_tree({"main.tf": banded[:banded.index('resource "google_monitoring_alert_policy" "disk_p1"')]})
         self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
 
     def test_a_dev_and_a_prod_copy_of_one_family_do_not_collide(self):
@@ -338,6 +334,84 @@ class CheckSemanticsTest(unittest.TestCase):
             lines = module.lint(tmp, module.load_config(os.path.join(tmp, "absent.json")))
         self.assertEqual([line for line in lines if " TF-1 " in line and line.startswith("other/")], [])
         self.assertEqual(len([line for line in lines if " TF-1 " in line and line.startswith("gcp/")]), 1)
+
+
+def fixture_text(name):
+    with open(os.path.join(FIXTURES, name, "main.tf"), encoding="utf-8") as handle:
+        return handle.read()
+
+
+class BandingTest(unittest.TestCase):
+    """AS-5d: only the highest level of a family can be open (T-020)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_module()
+
+    def lint_text(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            return run_lint("--root", write_tree(tmp, {"main.tf": text}))
+
+    def test_in_the_overlap_fixture_the_failure_names_the_p2_and_p1_policies_not_the_p3_one(self):
+        result = self.lint_text(fixture_text("bad-AS-5d--three-levels-overlap"))
+        self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
+        self.assertIn("disk_p2", result.stdout)
+        self.assertIn("disk_p1", result.stdout)
+        self.assertNotIn("disk_p3", result.stdout)
+
+    def test_a_marker_value_shared_by_two_levels_that_are_not_neighbours_names_both(self):
+        result = self.lint_text(fixture_text("bad-AS-5d--marker-nonneighbour"))
+        self.assertIn("disk_p3 and google_monitoring_alert_policy.disk_p1 share the marker value P3", result.stdout)
+
+    def test_a_threshold_that_is_a_variable_is_not_banded_and_fails_closed(self):
+        text = fixture_text("good--AS-5d--three-levels").replace("threshold_value = 95\n", "threshold_value = var.p1_floor\n")
+        result = self.lint_text(text)
+        self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
+        self.assertIn("no recognized banding", result.stdout)
+
+    def test_a_ceiling_and_a_floor_that_are_both_inclusive_overlap_at_the_edge(self):
+        text = fixture_text("good--AS-5d--three-levels").replace("COMPARISON_LT", "COMPARISON_LE")
+        self.assertEqual(failing_ids(self.lint_text(text).stdout), {"AS-5d"})
+
+    def test_a_level_that_reads_another_metric_is_not_banded_with_the_rest(self):
+        text = fixture_text("good--AS-5d--three-levels").replace("percent_used", "percent_free", 2)
+        result = self.lint_text(text)
+        self.assertIn("different metrics", result.stdout)
+
+    def test_a_level_with_two_floors_is_not_banded(self):
+        text = fixture_text("good--AS-5d--three-levels").replace("COMPARISON_LT", "COMPARISON_GE", 1)
+        result = self.lint_text(text)
+        self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
+        self.assertIn("disk_p3", result.stdout)
+
+    def test_two_conditions_joined_by_or_are_not_a_band(self):
+        text = fixture_text("good--AS-5d--three-levels").replace('combiner     = "AND"', 'combiner     = "OR"', 1)
+        self.assertEqual(failing_ids(self.lint_text(text).stdout), {"AS-5d"})
+
+    def level(self, filter_text):
+        block = self.module.parse_hcl(
+            'resource "google_monitoring_alert_policy" "p" {\n  conditions {\n    condition_matched_log {\n'
+            '      filter = %s\n    }\n  }\n}\n' % filter_text
+        ).kids("resource")[0]
+        return self.module.gcp_alert("a.tf", block)
+
+    def test_a_marker_is_one_structured_field_equality(self):
+        record = self.level(r'"resource.type=\"gce_instance\" AND jsonPayload.alert_level = \"P2\""')
+        self.assertEqual(self.module._marker(record), ("jsonPayload.alert_level", "P2"))
+
+    def test_a_marker_text_inside_a_quoted_string_is_not_a_marker(self):
+        hostile = r'"textPayload:\"x AND jsonPayload.alert_level = \\\"P2\\\"\""'
+        self.assertIsNone(self.module._marker(self.level(hostile)))
+
+    def test_a_substring_a_regex_or_an_or_clause_is_not_a_marker(self):
+        for text in (
+            r'"jsonPayload.alert_level : \"P2\""',
+            r'"jsonPayload.alert_level =~ \"P2\""',
+            r'"jsonPayload.alert_level = \"P2\" OR jsonPayload.alert_level = \"P1\""',
+            r'"textPayload = \"P2\""',
+        ):
+            with self.subTest(filter=text):
+                self.assertIsNone(self.module._marker(self.level(text)))
 
 
 class VersionTest(unittest.TestCase):
@@ -773,6 +847,58 @@ class ExtraCheckTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(module.main(["--root", self.root]), EXIT_ERROR)
 
+    def test_a_kill_refused_for_a_leader_under_another_user_id_still_exits_2_without_a_traceback(self):
+        # Security T-019 r3 Nit 2: killpg and kill both raise PermissionError while the leader lives on.
+        self.tree({"check.sh": "#!/bin/sh\nexec sleep 30\n"})
+        module = load_module()
+        started = []
+
+        class Unkillable(subprocess.Popen):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                started.append(self.pid)
+
+            def kill(self):
+                raise PermissionError
+
+        def refuse(*_):
+            raise PermissionError
+
+        real_popen, real_killpg = subprocess.Popen, os.killpg
+
+        def restore_and_reap():
+            subprocess.Popen, os.killpg = real_popen, real_killpg
+            for pid in started:
+                real_killpg(pid, 9)
+                os.waitpid(pid, 0)
+
+        self.addCleanup(restore_and_reap)
+        subprocess.Popen, os.killpg = Unkillable, refuse
+        module.EXTRA_CHECK_TIMEOUT = module.REAP_TIMEOUT = 0.3
+        stderr = io.StringIO()
+        started_at = time.monotonic()
+        with contextlib.redirect_stderr(stderr):
+            code = module.main(["--root", self.root])
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("timed out", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertLess(time.monotonic() - started_at, 5)
+
+    def test_a_check_that_ignores_sigterm_is_killed_with_sigkill(self):
+        # #617: the group kill must be SIGKILL; a SIGTERM leaves this leader running.
+        self.tree({"check.sh": '#!/bin/sh\necho $$ > "$2/check.pid"\ntrap "" TERM\nwhile :; do sleep 1; done\n'})
+        module = load_module()
+        module.EXTRA_CHECK_TIMEOUT = 1.5  # long enough for the shell to write its pid
+        module.REAP_TIMEOUT = 0.3
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = module.main(["--root", self.root])
+        with open(os.path.join(self.root, "check.pid"), encoding="utf-8") as handle:
+            pid = int(handle.read())
+        self.addCleanup(lambda: subprocess.run(["kill", "-9", str(pid)], capture_output=True))
+        self.assertEqual(code, EXIT_ERROR)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
     def test_a_timeout_stops_the_whole_process_group(self):
         module = load_module()
         module.EXTRA_CHECK_TIMEOUT = 0.3
@@ -940,13 +1066,23 @@ class ShrinkRuleTest(unittest.TestCase):
         self.assertEqual(result.returncode, EXIT_FAILURES)
         self.assertIn("only shrinks", result.stdout)
 
-    def test_no_lint_at_the_base_skips_the_check_with_a_note(self):
+    def test_no_lint_at_the_base_and_one_added_at_head_skips_the_check_with_a_note(self):
+        repo = Repo(self)
+        repo.commit({"main.tf": good_text()})
+        repo.commit({"main.tf": severity_bad(), ALLOWLIST: entry("AS-1b") + "\n", LINT_COPY: script_text()})
+        result = repo.lint("--base-ref", "HEAD~1")
+        self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
+        self.assertIn("note: first vendoring, shrink check skipped", result.stderr)
+
+    def test_no_lint_at_the_base_and_none_added_at_head_exits_2(self):
+        # Security T-019 r2 Nit 5: the skip is for the pull request that vendors the lint, not for any ref without it.
         repo = Repo(self)
         repo.commit({"main.tf": good_text()})
         repo.commit({"main.tf": severity_bad(), ALLOWLIST: entry("AS-1b") + "\n"})
         result = repo.lint("--base-ref", "HEAD~1")
-        self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
-        self.assertIn("note: first vendoring, shrink check skipped", result.stderr)
+        self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""))
+        self.assertIn("the head does not add it", result.stderr)
+        self.assertEqual(len(result.stderr.strip().splitlines()), 1)
 
     def test_a_lint_run_from_a_copy_outside_the_repo_still_enforces_the_shrink_rule(self):
         # CI writes the base script to a temp dir and runs it from there; it must still find the base lint in the repo.
