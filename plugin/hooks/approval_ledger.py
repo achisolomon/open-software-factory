@@ -645,15 +645,25 @@ def git_dir_is_plain(words, cwd):
         return False
     start = Path(os.path.realpath(os.path.join(cwd, *folders)))
     entry = None
-    for folder in (start, *start.parents):
+    for folder in (start, *start.parents):  # all the way up: git skips an invalid .git and keeps walking (#466)
         if could_be_git_dir(folder):
             return False
-        if os.path.lexists(folder / ".git"):
+        if entry is None and os.path.lexists(folder / ".git"):
             entry = folder / ".git"
-            break
     if entry is None:
         return True  # no repo: git fails, it loads no repo config
-    return entry.is_dir() and not entry.is_symlink() and not os.path.lexists(entry / "commondir")
+    return is_valid_git_folder(entry)
+
+
+def is_valid_git_folder(entry):
+    """True for a real `.git` folder (no link) holding a plain HEAD file, objects/ and refs/ folders, no commondir."""
+    def kind(name, check):
+        try:
+            return check(os.lstat(entry / name).st_mode)
+        except OSError:
+            return False
+    return (kind("", stat.S_ISDIR) and kind("HEAD", stat.S_ISREG) and kind("objects", stat.S_ISDIR)
+            and kind("refs", stat.S_ISDIR) and not os.path.lexists(entry / "commondir"))
 
 
 def names_config_file(name, words, cwd):

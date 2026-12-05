@@ -1004,6 +1004,42 @@ class ConfigFileTests(FixRoundCase):  # issue 446
                 shutil.rmtree(folder)
         self.assertIsNotNone(self.off("git log --oneline", self.web))
 
+    def make_bare_shape(self, folder):
+        (folder / "objects").mkdir(parents=True, exist_ok=True)
+        (folder / "refs").mkdir(exist_ok=True)
+        (folder / "HEAD").write_text("ref: refs/heads/main\n")
+
+    def test_an_empty_git_folder_under_a_bare_looking_parent_has_no_shape_outside_the_sandbox(self):  # issue 466
+        parent = self.base / "bare-parent"
+        self.make_bare_shape(parent)
+        (parent / "pkg" / ".git").mkdir(parents=True)
+        self.assertIsNone(self.off("git log --oneline", parent / "pkg"))
+        self.assertIsNone(self.off(f"git -C {parent / 'pkg'} log --oneline"))
+
+    def test_an_invalid_git_folder_has_no_shape_outside_the_sandbox(self):  # issue 466
+        for label, parts in (("empty", ()), ("no HEAD", ("objects", "refs")), ("no objects", ("HEAD", "refs")),
+                             ("no refs", ("HEAD", "objects")), ("HEAD as a folder", ("HEADDIR", "objects", "refs"))):
+            with self.subTest(label):
+                folder = self.base / "odd"
+                git = folder / ".git"
+                git.mkdir(parents=True)
+                for part in parts:
+                    if part == "HEAD":
+                        (git / part).write_text("ref: refs/heads/main\n")
+                    else:
+                        (git / part.replace("HEADDIR", "HEAD")).mkdir()
+                self.assertIsNone(self.off("git log --oneline", folder))
+                shutil.rmtree(folder)
+
+    def test_a_bare_looking_grandparent_above_a_valid_repo_has_no_shape_outside_the_sandbox(self):  # issue 466
+        grandparent = self.base / "bare-grand"
+        self.make_bare_shape(grandparent)
+        repo = grandparent / "mid" / "repo"
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        self.assertIsNone(self.off("git log --oneline", repo))
+        self.assertIsNone(self.off(f"git -C {repo} log --oneline"))
+
     def test_a_plain_refs_folder_alone_keeps_a_sandbox_off_shape(self):
         (self.web / "sub" / "refs").mkdir(parents=True)
         self.assertIsNotNone(self.off("git log --oneline", self.web / "sub"))
