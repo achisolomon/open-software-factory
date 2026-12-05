@@ -2,6 +2,19 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.11.2 (2026-12-05)
+
+- **The retro covers all your projects, with lessons and action items.** It looks at the sessions of the last week in every project, not just factory ones. A project that does not use the factory gets a report only, and nothing is changed in it. Lessons and action items are listed and applied. The headless retro runs exact, quoted command lines, so its allow list holds.
+- **Approval memory (off until you turn it on, needs one `denyWrite` line).** Agents ask the Team Lead for approval, never you. The Team Lead first checks whether you already approved the same kind of request and reuses that answer; only a real doubt reaches you, with full context. Once you say yes, the same request is allowed with no expiry, and one command revokes it. It stays inert until your user settings deny sandbox writes to the approvals folder. Pushes, settings, credentials, anything on the never list and anything your own ask rules cover always ask. `approvals-ledger` lists, revokes and logs approvals.
+- **Prod-only approvals are the default.** Merging to main and applying to a non-prod target need no yes. Promoting to prod still asks. A project that sets no `Approvals` line asks, so set `Approvals: prod-only` explicitly. A prod change goes only through Terraform in CI. Claude holds no secrets, and a cloud CLI sign-in with prod rights counts as a prod credential. The README and TRUST.md state this as a precondition. A non-prod apply is allowed only for a folder tree with no symlink, and anything the hook cannot prove non-prod asks.
+- **Daily KPI email through your Gmail connector, no password.** The daily retro sends its digest through the connector, with no app password or secret kept. The KPI line comes first: your attention, quality, cost and speed. The digest has 30-day charts, shows a preview before the first send, and blocks on paths, secrets and private words. At most 3 recipients, set in a file the sandbox cannot write.
+- **A daily retro meeting with all agents.** Before the email, the retro agent holds a meeting with every active agent, reads the KPIs and asks how to improve. The digest shows what was discussed, the issues found, and how each agent will improve for the next iteration.
+- **A KPI history store.** KPI numbers are saved as files on disk through one module, so the backend can change later. The digest reads the current and the last period from it. KPI groups: Attention, Quality, Cost (tokens per merged PR) and Speed (time to done, from brainstorm to merged and in production). Merged PRs are counted from local git when GitHub fails.
+- **A KPI goal for every agent.** The contract and every agent file now say the goal: excel on attention, quality, cost and speed, and improve week over week.
+- **`mistakes.md` and `flow.md` in every project.** Init creates them, and a one-off `factory-backfill` adds them to existing projects.
+- **Project Manager runs on Sonnet.** It uses the GitHub tools first and falls back to single `gh -R` calls. `GitHub access` defaults to `auto`.
+- **Briefs and hooks.** Every brief carries the shell-form line and a budget of about 60 tool calls with a checkpoint. A third checkpoint counts as stalled, and the Architect splits the rest. A new hook prints the corrected command when a subagent chains `cd` or builds a command a rule cannot match.
+
 ## 0.11.1 (2026-11-29)
 
 - **The owner-rules check reads Python tests properly.** For Python test files, `owner-rules` now parses the file with `ast`. A test name that only appears in a comment, a string or a call no longer counts as a test, and a `File::Class::test` ref must match the real nesting. Other languages keep the word search. (#247, #328)

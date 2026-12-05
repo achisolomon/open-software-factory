@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""One-off for existing factory projects: create the missing docs/factory/mistakes.md and docs/factory/flow.md.
+
+Usage: factory-backfill <project folder>...
+
+The text comes from the "Mistakes template" and "Flow template" in reference/team-lead-phases.md, so there is one
+source. A file that exists is never touched. Nothing is committed: the new files ride the project's next commit. A
+folder without docs/factory/status.md is not a factory project and is refused. Prints one line per file, `created` or
+`kept`. Stdlib only, Python 3.9+.
+"""
+
+import os
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+import overlay  # noqa: E402
+
+PHASES = Path(__file__).resolve().parent.parent / "reference" / "team-lead-phases.md"
+TEMPLATES = {"mistakes.md": "Mistakes template", "flow.md": "Flow template"}
+SAMPLE_LINE = re.compile(r"^(- |## )")  # the template's example entry and its session heading are not data
+
+
+def template_text(heading):
+    """The first fenced block under `# <heading>` in the phases playbook, without example entries."""
+    text = PHASES.read_text(encoding="utf-8")
+    match = re.search(rf"^# {re.escape(heading)}\n+```markdown\n(.*?)```", text, re.S | re.M)
+    if not match:
+        raise SystemExit(f"factory-backfill: no '{heading}' in {PHASES.name}")
+    lines = [line for line in match.group(1).splitlines() if not SAMPLE_LINE.match(line)]
+    return "\n".join(lines) + "\n"
+
+
+def unsafe_reason(project):
+    """Why this folder must not be written to, or None. Refuses `..`, home, any folder above home, `/`, and a
+    `docs`, `docs/factory` or target file that is a symlink (it could lead outside the project)."""
+    if ".." in Path(project).parts:
+        return "path contains .."
+    real = Path(os.path.realpath(project))
+    if real == Path(real.anchor) or overlay.is_home_or_above(real, Path.home().resolve()):
+        return "home folder, a folder above it, or /"
+    factory = Path(project) / "docs" / "factory"
+    if any(p.is_symlink() for p in (Path(project), factory.parent, factory)):
+        return "the folder, docs or docs/factory is a symlink"
+    return None
+
+
+def backfill(project):
+    """Create each missing file; returns the report lines, or None when the folder is not a factory project."""
+    factory = Path(project) / "docs" / "factory"
+    if not (factory / "status.md").is_file():
+        return None
+    report = []
+    for name, heading in TEMPLATES.items():
+        path = factory / name
+        if os.path.lexists(path):
+            report.append(f"{path}: kept")
+            continue
+        path.write_text(template_text(heading), encoding="utf-8")
+        report.append(f"{path}: created")
+    return report
+
+
+def main(argv):
+    if not argv:
+        print("usage: factory-backfill <project folder>...", file=sys.stderr)
+        return 2
+    status = 0
+    for project in argv:
+        reason = unsafe_reason(project)
+        if reason:
+            print(f"{project}: refused, {reason}", file=sys.stderr)
+            status = 1
+            continue
+        report = backfill(project)
+        if report is None:
+            print(f"{project}: refused, no docs/factory/status.md (not a factory project)", file=sys.stderr)
+            status = 1
+            continue
+        print("\n".join(report))
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

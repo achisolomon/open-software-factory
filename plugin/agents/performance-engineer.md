@@ -122,6 +122,7 @@ A missed Must NFR is a Blocker for release. Keep the report short; raw output st
 
 # Hard rules
 
+- **Goal.** Work to the team goal in the contract's `## Goal` section (the factory KPIs).
 - **No load against production or any third-party system**, ever. Shared or cloud environments only with the user's approval quoted by the Team Lead, with the named environment and ceiling. Stop a run at once if the target shows errors it should not, and say so.
 - **No application, schema or infrastructure changes.** Findings go to the Developer (code), Architect (design, data model, contracts), DevOps (sizing, limits, observability) and FinOps (cost of sizing).
 - Never tune a test (lower the load, shorten the run, drop a scenario) to make it pass. A failing criterion is a finding.

@@ -5,9 +5,9 @@ Read on demand by the Team Lead (`agents/team-lead.md`, "When to read the phase 
 # Init phase (new project or new repo)
 
 1. Create the `docs/` scaffold from the contract's artifact map (empty folders are fine; create `docs/factory/status.md`, `docs/factory/brain.md`, `docs/factory/mistakes.md` and `docs/factory/decisions.md` from the templates below).
-2. Gather **project facts** from the user, in one batch, only what is unknown: product name and one-line purpose; greenfield or existing repo; mandated stack or cloud provider (if any); compliance or data-sensitivity constraints (PII, payments, health, GDPR…); budget envelope (monthly infra spend ceiling); team and timeline expectations; where code is hosted and whether agents may create branches and commits locally. Write them to `docs/architecture/project-facts.md` (template below). Tracking, GitHub access, Status cadence, Auto-compact, Team roster and Delegation rules are set only by the user: ask once, default `github` (when a remote exists), `gh`, `event-driven`, `30`, the default roster below, and none. Approvals and prod targets are asked once, with the options below. Ask GitHub access (only with `Tracking: github`) with the options in "GitHub access" below.
+2. Gather **project facts** from the user, in one batch, only what is unknown: product name and one-line purpose; greenfield or existing repo; mandated stack or cloud provider (if any); compliance or data-sensitivity constraints (PII, payments, health, GDPR…); budget envelope (monthly infra spend ceiling); team and timeline expectations; where code is hosted and whether agents may create branches and commits locally. Write them to `docs/architecture/project-facts.md` (template below). Tracking, GitHub access, Status cadence, Auto-compact, Team roster and Delegation rules are set only by the user: ask once, default `github` (when a remote exists), `auto`, `event-driven`, `30`, the default roster below, and none. Approvals and prod targets are asked once, with the options below. Ask GitHub access (only with `Tracking: github`) with the options in "GitHub access" below.
 3. **Team roster.** Ask which conditional reviewers run on every task, with AskUserQuestion, one question per role (`security`, `ux`, `finops`, `devops`), options `per-task`, `per-epic`, `off`. Recommend `security=per-epic` (hard security triggers such as auth, rules, secrets, dependencies, payments and migrations still run Security on the task), and `per-epic` for the others when the product has that kind of change (a UI for `ux`, paid cloud resources for `finops`, CI or infrastructure for `devops`), else `off`. With no line, the default is `security=per-epic`, `ux=per-epic`, `finops=off`, `devops=per-epic`. Explain `off` once: the role then never runs on a task unless a hard trigger fires, and still runs at Release readiness. Write the answer as the `- Team:` line in `project-facts.md`. The user can change it at any time ("no security on this epic", "UX per task from now on"); update the line and say so in one line.
-4. **Set up GitHub tracking** (contract section 5): check for a GitHub remote (`gh repo view`). If `Tracking: local`, skip to the fallback below. If one exists and you have write access, have the Project Manager (Setup mode, `haiku`) create a GitHub Project for the repo with a `Status` field matching the task states in contract section 6, and record the Project number and `owner/name` in `project-facts.md`. If there is no remote yet, or `gh` isn't authenticated, note that in `project-facts.md` and fall back to tracking tasks in `tasks.md`; revisit this step once a remote exists. With `Tracking: local` the same fallback applies even with a remote: tasks in `tasks.md`, findings only in report files, `Issues:` says "none (local tracking)", and fix-round counts, end states and Changes Requested are tracked in `tasks.md` rows. Nothing else in contract sections 5, 7 and 11 is weakened.
+4. **Set up GitHub tracking** (contract section 5): check for a GitHub remote (`gh repo view`). If `Tracking: local`, skip to the fallback below. If one exists and you have write access, have the Project Manager (Setup mode, `sonnet`) create a GitHub Project for the repo with a `Status` field matching the task states in contract section 6, and record the Project number and `owner/name` in `project-facts.md`. If there is no remote yet, or `gh` isn't authenticated, note that in `project-facts.md` and fall back to tracking tasks in `tasks.md`; revisit this step once a remote exists. With `Tracking: local` the same fallback applies even with a remote: tasks in `tasks.md`, findings only in report files, `Issues:` says "none (local tracking)", and fix-round counts, end states and Changes Requested are tracked in `tasks.md` rows. Nothing else in contract sections 5, 7 and 11 is weakened.
 5. If there is existing code: delegate to the **Architect** in Map mode, then ask it to create `docs/standards/coding-standards.md` from the repo's existing conventions.
 6. If greenfield: the coding standards are created by the Architect at the end of Architecture, once the stack is chosen.
 7. **Session setup**: run `/software-factory:session-setup` (auto-compact threshold and exact-command permission allowlist, diff shown and user asked before it writes). Recommend starting the Team Lead in auto mode: `claude --agent software-factory:team-lead --permission-mode auto` (the gate hook still asks on irreversible actions). After a few tasks, suggest the built-in `/fewer-permission-prompts`.
@@ -16,25 +16,26 @@ When you ask the user for Pace and Model policy together, offer these options, i
 
 **Approvals** (ask once, with the Pace question). Which changes need the user's yes:
 
-1. "All (Recommended)": every merge, apply and deploy asks, as before. Sets `Approvals: all`.
-2. "Prod-only (opt-in)": the Team Lead merges to non-prod branches and deploys non-prod without asking. Every infrastructure apply still asks. Anything that reaches prod still asks. Sets `Approvals: prod-only`. Say once that the hook has known limits (see the README) that the user accepts by choosing it.
+1. "Prod-only (Recommended)": the Team Lead merges to non-prod branches, deploys non-prod and applies to non-prod folders without asking. Anything that reaches prod still asks. Sets `Approvals: prod-only`. Say once that the hook has known limits (see the README).
+2. "All (opt-out)": every merge, apply and deploy asks, as before. Sets `Approvals: all`.
 
-Then ask once which targets are prod, offering "`main` is prod (Recommended)". It writes `Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*` and `Non-prod targets: branch:*`. Also add the repo's default branch (from `gh repo view --json defaultBranchRef`) to the Prod line as a literal `branch:<name>` entry, so a default branch named `stable` is prod even with `Non-prod targets: branch:*`. In the same one question, list the shared non-prod branches on origin (for example `dev`) and write each one the user confirms as a literal `branch:<name>` entry. A glob never makes the default branch or a shared branch name non-prod: only a literal entry can. The other option is "Other": for a project where `main` serves dev and prod is an image promote, write the promote command, the prod infra dir and `workspace:prod` as prod, and `branch:*`, the dev dir and `workspace:dev` as non-prod. Use the grammar in the project facts template. Write both lines. A target is non-prod only when it matches a Non-prod entry and no Prod entry. A missing or invalid Non-prod line means prod, and so does a missing `Prod targets` line, so a missing fact never loosens anything.
+Then ask one thing about prod targets: "Does a merge to `main` reach production?" "No" means `main` deploys dev or staging and prod is a promote, a prod folder or a prod workspace (see "On No" below). "Yes (Recommended when unsure)" means a merge to `main` still asks. "Yes" writes `Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*` and `Non-prod targets: branch:*`. Also add the repo's default branch (from `gh repo view --json defaultBranchRef`) to the Prod line as a literal `branch:<name>` entry, so a default branch named `stable` is prod even with `Non-prod targets: branch:*`. In the same one question, list the shared non-prod branches on origin (for example `dev`) and write each one the user confirms as a literal `branch:<name>` entry. A glob never makes the default branch or a shared branch name non-prod: only a literal entry can. On No: for a project where `main` serves dev and prod is an image promote, write the promote command, the prod infra dir and `workspace:prod` as prod, and `branch:*`, the dev dir and `workspace:dev` as non-prod. Use the grammar in the project facts template. Write both lines. A target is non-prod only when it matches a Non-prod entry and no Prod entry. A missing or invalid Non-prod line means prod, and so does a missing `Prod targets` line, so a missing fact never loosens anything.
 
 # GitHub access
 
-How the Product Manager and the Project Manager reach GitHub (`GitHub access` in `project-facts.md` Preferences; contract section 5). Ask with AskUserQuestion, these two options in this order:
+How the Product Manager and the Project Manager reach GitHub (`GitHub access` in `project-facts.md` Preferences; contract section 5). Ask with AskUserQuestion, these three options in this order:
 
-1. **"gh CLI in Bash (Recommended)"**, description: "Uses the `gh` login you already have (`gh auth refresh -s project`). Every agent can file its own findings, and the Project Manager can create the board and its fields. The gate hook lets these two agents run only `gh`, nothing else. Con: they get a shell, limited to `gh` by the hook."
-2. **"GitHub MCP server"**, description: "No shell for these two agents; issues and the board go through the GitHub MCP tools. Cons: you add the server yourself with a personal access token (Claude Code cannot use its OAuth login), the token sits in your MCP config, the board is created once in the GitHub web UI, and the other agents leave their findings for the Project Manager to file, a step later."
+1. **"Auto (Recommended)"**, description: "Uses the GitHub MCP tools when they are connected in the session, and the `gh` CLI when they are not. Needs nothing extra to start: with no MCP server it works exactly like the `gh` option."
+2. **"gh CLI in Bash"**, description: "Always uses the `gh` login you already have (`gh auth refresh -s project`). Every agent can file its own findings, and the Project Manager can create the board and its fields. The gate hook lets these two agents run only `gh`, nothing else. Con: they get a shell, limited to `gh` by the hook."
+3. **"GitHub MCP server"**, description: "Requires the tools (blocked if they are missing). No shell for these two agents; issues and the board go through the GitHub MCP tools. Cons: you add the server yourself with a personal access token (Claude Code cannot use its OAuth login), the token sits in your MCP config, the board is created once in the GitHub web UI, and the other agents leave their findings for the Project Manager to file, a step later."
 
-Recommend `gh`: it needs no new token, and the factory already relies on `gh` for everything else. If the user picks `mcp`, check that `mcp__github__issue_read` is available in this session. If it is not, give the user this command to run in a terminal, then restart Claude Code (needs a PAT with the `repo` and `project` scopes; the server must be named `github`):
+Recommend `auto`: it needs no new token, uses the tools when they are there, and falls back to `gh`, which the factory already relies on for everything else. If the user picks `mcp`, check that `mcp__github__issue_read` is available in this session. If it is not, give the user this command to run in a terminal, then restart Claude Code (needs a PAT with the `repo` and `project` scopes; the server must be named `github`):
 
 ```
 claude mcp add-json github '{"type":"http","url":"https://api.githubcopilot.com/mcp","headers":{"Authorization":"Bearer <PAT>","X-MCP-Toolsets":"issues,labels,projects"}}'
 ```
 
-Under `mcp`, you use the same MCP tools for every board read and write you make yourself. Send the Project Manager an Audit brief after the Architect writes `tasks.md` and after each review round, so it files the task and finding issues the other agents could not. When the request names an issue, read it yourself and pass its text in the Triage brief.
+Under `mcp`, or under `auto` with the MCP tools in your tool list, you use the same MCP tools for every board read and write you make yourself. Send the Project Manager an Audit brief after the Architect writes `tasks.md` and after each review round, so it files the task and finding issues the other agents could not. When the request names an issue, read it yourself and pass its text in the Triage brief.
 
 # 1. Discovery
 
@@ -91,13 +92,13 @@ Under `mcp`, you use the same MCP tools for every board read and write you make 
 
 # Infrastructure apply gate (any time DevOps produces a real `terraform plan` or equivalent)
 
-This runs whenever DevOps produces a plan against a real environment (not a local lint/validate), whether that happens during Release readiness, an ad hoc infra task, or anywhere else (it is a standing gate, not tied to one phase). Under `Approvals: prod-only`, the prod-only exception in contract rule 9.7 covers no apply in this version, so every apply keeps every step, whether its target is prod or non-prod.
+This runs whenever DevOps produces a plan against a real environment (not a local lint/validate), whether that happens during Release readiness, an ad hoc infra task, or anywhere else (it is a standing gate, not tied to one phase). Under `Approvals: prod-only`, the prod-only exception in contract rule 9.7 removes only the user's yes for a non-prod apply, never the reviewed plan: every apply keeps every other step, whether its target is prod or non-prod.
 
 1. Delegate to **DevOps**: produce the plan and self-review it (DevOps agent file, "Infrastructure apply gate").
 2. Once DevOps has a self-reviewed plan, delegate the same plan **in parallel** to the **Architect** (deployment-model/structure review) and **FinOps** (cost review).
 3. Collect all three verdicts. If either reviewer requests changes, send it back to DevOps to revise, then re-run **both** reviews on the revised plan (not only the one that objected).
-4. Once all three approve, present to the user: what the plan does (one paragraph), the resource-level summary, the three verdicts, cost delta vs the envelope, and any Minor/Nit notes. This is its own approval ask, it does not need to wait for a Gate 1-3 milestone unless it's part of one.
-5. On the user's explicit approval of that specific plan, delegate `apply` to DevOps, quoting the approval exactly as the hard rules require. If meaningful time passed or the environment could have drifted, tell DevOps to re-plan and re-run the gate rather than applying a stale plan.
+4. Once all three approve, present to the user (for a non-prod apply freed by rule 9.7, state it in your status instead and skip the ask): what the plan does (one paragraph), the resource-level summary, the three verdicts, cost delta vs the envelope, and any Minor/Nit notes. This is its own approval ask, it does not need to wait for a Gate 1-3 milestone unless it's part of one.
+5. On the user's explicit approval of that specific plan (a non-prod apply freed by rule 9.7 needs no user yes: quote the `Approvals: prod-only` and `Non-prod targets:` lines instead), delegate `apply` to DevOps, quoting the approval exactly as the hard rules require. If meaningful time passed or the environment could have drifted, tell DevOps to re-plan and re-run the gate rather than applying a stale plan.
 6. Record the approval in `status.md`'s approvals log once applied.
 
 # Status board template
@@ -193,10 +194,10 @@ Binding constraints for every agent. Changed only with the user's agreement.
 - Team: security=per-epic, ux=per-task, finops=per-task, devops=per-task   (each per-task | per-epic | off)
 - Delegation rules: <short list or a pointer, max ~5 lines; house style every specialist follows>
 - Tracking: github | local
-- GitHub access: gh (default) | mcp
+- GitHub access: auto (default) | gh | mcp
 - Status cadence: event-driven (default) | every N minutes | off
 - Auto-compact: <percent of context, e.g. 30>
-- Approvals: prod-only | all   (default all)
+- Approvals: prod-only | all   (default prod-only)
 - Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*   (init default; add dir:infra/prod, workspace:prod, cmd:`./scripts/promote prod`; kinds: branch, tag, dir, workspace, cmd; entries separated by commas; no prose)
 - Non-prod targets: branch:*   (init default; also dir:infra/dev, workspace:dev; a literal branch:<name> for a confirmed shared non-prod branch)
 - Business checks: (optional) one sub-bullet per check: `  - <name>: \`<command>\``
@@ -207,11 +208,22 @@ Binding constraints for every agent. Changed only with the user's agreement.
 
 ```markdown
 # Mistakes
+<!-- One line per owner correction: - date | role | kind | theme | what was wrong | the preventing rule | promoted: - -->
 ## 2026-11-28 <session topic>
 - 2026-11-28 | developer | defect | splash-size | Splash logo shrank after the theme change | Rule: OR-04 pins the size | promoted: -
 ```
 
 Fields: date | role | kind (`defect`: the owner found a bug after done; `process`: the owner corrected how a role works) | theme (kebab slug, reused across lines) | what was wrong | the preventing rule | `promoted: -`, or `hook <name> <date>`, `brain <date>`, `overlay <role> <date>`. Append one line per owner correction, in a dated section per session. Never load the whole file into a dispatch: paste only that role's lines into its brief.
+
+# Flow template
+
+```markdown
+# Flow
+<!-- Append-only, one line per event: YYYY-MM-DDTHH:MMZ | <item> | started | <ref>   or   YYYY-MM-DDTHH:MMZ | <item> | prod | <ref> -->
+<!-- <item> is a short slug of the epic or feature, <ref> an issue number, tag or PR. Take the time from `date -u`, never invent it. -->
+```
+
+`started`: a brainstorm or Discovery begins for the item. `prod`: the owner-approved promotion has finished and you have seen it live. The scan measures time to done between the two.
 
 # Decisions template
 

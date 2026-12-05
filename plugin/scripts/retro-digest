@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""Daily retro digest: one HTML mail with the KPI scorecard by group, the retro meeting minutes (what was discussed, the
+issues found, how the agents will improve; or the fixed words of a failed, partial, not held or off meeting), a trend
+chart per group, and the full report. It refuses to build while the meeting's status.json says `running`.
+
+  retro-digest build [--day D]            write <state>/digest/<D>/digest.html from the KPI store (kpi_store.py) and the
+                                          day's reports
+  retro-digest preview [--day D] [--out F]  write the HTML to <state>/digest/preview.html (or F) and print that path.
+                                          Sends nothing: this is what the owner looks at first
+  retro-digest send [--now]               mail the digest. Does nothing (exit 0) unless "enabled" is true in
+                                          <state>/approvals/email.json. Refuses when the sandbox may write that folder, when
+                                          there are more than 3 recipients, when the strict scrub (with the private words,
+                                          but the day's factory project names allowed, #456) finds anything. One mail per
+                                          day (a sent.json marker made before the send). A failed send leaves the HTML in
+                                          <state>/retros/<day>/digest-unsent.html and releases the marker
+  retro-digest setup                      print the one-time owner setup steps
+
+The mail goes out through the owner's Gmail connector (claude.ai): one headless `claude -p` call that may use
+send_message only, started by this script in the launcher. The PreToolUse hook gmail_send_guard.py denies the call
+unless the recipients, subject and body are the ones prepared here. No password or secret is stored. Recipients are read
+from <state>/approvals/email.json only, a folder the owner's settings keep out of the sandbox's reach (a session could
+otherwise add an address); no address is stored in the repo. Every state-folder write and read refuses a link (#454).
+Stdlib only, Python 3.9+.
+"""
+
+import argparse
+import collections
+import datetime
+import html
+import importlib.util
+from importlib.machinery import SourceFileLoader
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import approval_ledger  # noqa: E402
+import gmail_send_guard  # noqa: E402
+import overlay  # noqa: E402
+import kpi_store  # noqa: E402
+import retro_kpi  # noqa: E402
+from retro_scrub import scrub_text  # noqa: E402
+
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+SEND_TIMEOUT = 240  # seconds for the one headless call
+SEND_MODEL = "haiku"
+SEND_DENIED_TOOLS = ["Bash", "Read", "Write", "Edit", "WebFetch", "WebSearch", "Glob", "Grep", "Agent", "Task", "NotebookEdit"]
+# The call may use the one send tool; --plugin-dir loads the guard hook that checks its arguments.
+SEND_PROMPT = ("Call the tool mcp__claude_ai_Gmail__send_message exactly once, with exactly these arguments and no "
+               "others. Every value must stay unchanged, character for character. Call no other tool and write no "
+               "other text. The arguments, as one JSON object:\n")
+CHART_POINTS = 14
+TREND_DAYS = 30  # one point per calendar day in the trend charts
+COMPARE_DAYS = 7  # the trend line compares today with this many days ago
+BETTER = "down"  # for all four headline KPIs a lower number is better
+SPARK = "▁▂▃▄▅▆▇█"
+SPARK_GAP = "·"
+CHART_HEIGHT_PX = 40
+MAX_RECIPIENTS = 3
+REPORT_CAP = 1 << 20  # bytes of one report put in the mail
+EMAIL_FILE = "email.json"  # in <state>/approvals, a folder the owner's settings deny to the sandbox
+# The number that stands for each group in the first line: (group, KPI key, unit word).
+HEADLINES = (("attention", "attention_min", "min"), ("quality", "corrections", "corrections"),
+             ("cost", "tokens_per_pr", "tokens"), ("speed", "time_to_done_h", "h"))
+NOT_MEASURED = retro_kpi.NOT_MEASURED
+MEETING_DIR, REPORT_ONLY_DIR = "_meeting", "_meeting-report-only"  # keep in step with retro-meeting
+MEETING_STATES = ("running", "done", "partial", "failed", "not-held", "off")
+REASON_WORD = re.compile(r"[a-z-]{1,20}")  # a status reason is a fixed word; anything else is not shown
+SETUP = """Owner setup for the daily digest, once. Each step is yours; no agent runs them.
+1. Run `retro-digest preview`, open the HTML it prints and say yes (or what to change).
+2. Connect the Gmail connector in your claude.ai account (Settings, Connectors). The mail is sent from that account
+   through one headless Claude call. No password and no app password is stored on this machine.
+3. Add `~/.software-factory/approvals` to sandbox.filesystem.denyWrite in ~/.claude/settings.json (the send refuses
+   without it), so no session can add an address. Then write <state>/approvals/email.json yourself, in a Terminal
+   window (a local file, not in any repo; the folder and the file must be yours alone, mode 700 and 600). At most 3
+   recipients. Keep enabled false until step 1 is done:
+   {"enabled": true, "to": ["<recipient 1>", "<recipient 2>"]}
+4. Run `retro-digest send --now` once in a Terminal window. If the send fails, the digest is saved as
+   <state>/retros/<day>/digest-unsent.html and retro.log says why."""
+
+
+class DigestError(Exception):
+    pass
+
+
+def log(state, message):
+    overlay.append_text_safe(state / "retro.log", f"retro-digest: {message}\n")
+
+
+day_of, day_rows, aggregate = retro_kpi.day_of, retro_kpi.day_rows, retro_kpi.aggregate  # shared with retro-meeting
+
+
+def store_days():
+    """Days that have KPI records in the store, oldest first."""
+    return sorted({d for d in map(day_of, kpi_store.read()) if d})
+
+
+def snapshot(day, rows):
+    groups, whys = aggregate(rows)
+    return {"day": day, "projects": len(rows), "groups": groups, "whys": whys}
+
+
+def load_periods(state, day):
+    """(snapshots of earlier days oldest first, this day's snapshot), all read from kpi_store."""
+    records = list(kpi_store.read())
+    days = sorted({d for d in map(day_of, records) if d and d < day})[-(CHART_POINTS - 1):]
+    return [snapshot(d, day_rows(records, d)) for d in days], snapshot(day, day_rows(records, day))
+
+
+def report_texts(state, day):
+    """The cross-project report if the day has one, else each project's own report."""
+    folder = state / overlay.RUNS_DIR / day
+    paths = sorted(folder.glob("cross-project/*.md")) or sorted(
+        p for p in folder.glob("*/work/*.md")
+        if not p.name.endswith("-roles.md") and not p.parent.parent.name.startswith("_"))  # "_" folders are meetings
+    texts = []
+    for path in paths:
+        try:
+            texts.append(overlay.read_text_safe(path, REPORT_CAP))
+        except OSError:  # a link, or gone
+            continue
+    return texts
+
+
+def number(value):
+    return NOT_MEASURED if value is None else f"{value:g}"
+
+
+def arrow(now, before):
+    if now is None or before is None:
+        return NOT_MEASURED
+    return "same" if now == before else ("up" if now > before else "down")
+
+
+def kpi_rows(snap, last):
+    """[(group title, [(label, this, last, arrow, why)])] in the order of KPI_GROUPS."""
+    out = []
+    for group, title, kpis in retro_kpi.KPI_GROUPS:
+        rows = []
+        for key, label, _how in kpis:
+            now = snap["groups"][group][key]
+            before = last["groups"][group][key] if last else None
+            rows.append((label, number(now), number(before) if last else "first digest", arrow(now, before),
+                         snap["whys"].get(key, "") if now is None else ""))
+        out.append((title, rows))
+    return out
+
+
+def headline(snap, last):
+    """The first line of the mail: each group's headline number with its arrow, `|` between groups."""
+    titles = {group: title for group, title, _kpis in retro_kpi.KPI_GROUPS}
+    parts = []
+    for group, key, unit in HEADLINES:
+        now = snap["groups"][group][key]
+        before = last["groups"][group][key] if last else None
+        if now is None:
+            parts.append(f"{titles[group]} {NOT_MEASURED}")
+        elif not last:
+            parts.append(f"{titles[group]} {number(now)} {unit} (first digest)")
+        elif before is None:
+            parts.append(f"{titles[group]} {number(now)} {unit} (last period {NOT_MEASURED})")
+        else:
+            change = arrow(now, before)
+            moved = change if change == "same" else f"{change} from {number(before)}"
+            parts.append(f"{titles[group]} {number(now)} {unit} ({moved})")
+    return " | ".join(parts)
+
+
+def bars(values):
+    """One chart row: a table of vertical bars, scaled to the series maximum. No SVG, no image, no script (D-15)."""
+    top = max((v for v in values if v), default=0)
+    cells = []
+    for v in values:
+        px = 1 if v is None else max(1, round(CHART_HEIGHT_PX * v / top)) if top and v > 0 else 1
+        colour = "#ccc" if v is None else "#3b7ddd"  # a day with no data is a grey dash, a zero is a thin blue one
+        cells.append(f'<td valign="bottom" style="padding:0 1px"><div style="height:{px}px;width:7px;'
+                     f'background:{colour}"></div></td>')
+    return f'<table cellspacing="0" cellpadding="0"><tr style="height:{CHART_HEIGHT_PX}px">{"".join(cells)}</tr></table>'
+
+
+def trend_series(day):
+    """[{title, label, unit, dates, values}] for the four headline KPIs: one value per calendar day, the TREND_DAYS days
+    up to `day`, from the KPI store. A day with no record is None (a gap, never a zero)."""
+    records = list(kpi_store.read())
+    end = datetime.date.fromisoformat(day)
+    dates = [(end - datetime.timedelta(days=n)).isoformat() for n in range(TREND_DAYS - 1, -1, -1)]
+    snaps = {d: snapshot(d, rows) for d in dates if (rows := day_rows(records, d))}
+    titles = {group: title for group, title, _kpis in retro_kpi.KPI_GROUPS}
+    labels = {key: label for _g, _t, kpis in retro_kpi.KPI_GROUPS for key, label, _how in kpis}
+    return [{"title": titles[group], "label": labels[key], "unit": unit, "dates": dates,
+             "values": [snaps[d]["groups"][group][key] if d in snaps else None for d in dates]}
+            for group, key, unit in HEADLINES]
+
+
+def change_text(series):
+    """Today's value and its change against COMPARE_DAYS days ago, as one sentence."""
+    now, before = series["values"][-1], series["values"][-1 - COMPARE_DAYS]
+    if now is None:
+        return f"Today {NOT_MEASURED}"
+    text = f"Today {number(now)} {series['unit']}"
+    if before is None:
+        return f"{text}, {COMPARE_DAYS} days ago {NOT_MEASURED}"
+    moved = "same" if now == before else f"{arrow(now, before)} {number(abs(now - before))}"
+    return f"{text}, {COMPARE_DAYS} days ago {number(before)}: {moved}"
+
+
+def sparkline(values):
+    top = max((v for v in values if v), default=0)
+    return "".join(SPARK_GAP if v is None else SPARK[round((len(SPARK) - 1) * v / top) if top and v > 0 else 0]
+                   for v in values)
+
+
+def trend_html(trend):
+    """One block per headline KPI: a bar chart of the days, dated labels at start, middle and end, today's change."""
+    parts = []
+    for series in trend:
+        parts.append(f"<h3>{series['title']}</h3>")
+        if all(v is None for v in series["values"]):
+            parts.append(f"<p>{NOT_MEASURED}</p>")
+            continue
+        dates = series["dates"]
+        axis = "".join(f'<td align="{side}">{dates[i]}</td>' for side, i in (("left", 0), ("center", len(dates) // 2),
+                                                                           ("right", -1)))
+        parts.append(f"<p>{html.escape(series['label'])}: {BETTER} is better</p>{bars(series['values'])}"
+                     f'<table cellspacing="0" width="{TREND_DAYS * 9}" style="font-size:11px;color:#666"><tr>{axis}</tr></table>'
+                     f"<p><b>{html.escape(change_text(series))}</b> (grey dash: no data that day)</p>")
+    return parts
+
+
+def trend_text(trend):
+    lines = [f"Trend, last {TREND_DAYS} days ({SPARK_GAP} = no data that day)"]
+    for series in trend:
+        if all(v is None for v in series["values"]):
+            lines.append(f"{series['title']}: {NOT_MEASURED}")
+            continue
+        lines += [f"{series['label']}, {BETTER} is better: {series['dates'][0]} {sparkline(series['values'])} {series['dates'][-1]}",
+                  f"  {change_text(series)}"]
+    return "\n".join(lines)
+
+
+def read_meeting_folder(folder):
+    """{state, reason, minutes} of one meeting folder, or None when there is no folder. A damaged or missing status
+    reads as `running`; a `done` or `partial` meeting with no minutes reads as failed (D-23)."""
+    if not folder.is_dir():
+        return None
+    try:
+        status = json.loads(overlay.read_text_safe(folder / "status.json"))
+    except (OSError, ValueError):
+        status = {}
+    status = status if isinstance(status, dict) else {}
+    state = status.get("state") if status.get("state") in MEETING_STATES else "running"
+    reason = status.get("reason") if isinstance(status.get("reason"), str) and REASON_WORD.fullmatch(status["reason"]) else None
+    try:
+        minutes = overlay.read_text_safe(folder / "minutes.md", REPORT_CAP)
+    except OSError:
+        minutes = None
+    if state in ("done", "partial") and minutes is None:
+        state, reason = "failed", "no-minutes"
+    return {"state": state, "reason": reason, "minutes": minutes}
+
+
+def read_meeting(state, day):
+    """(factory meeting, report-only meeting or None) of a day. No meeting folder is "not held". A meeting still
+    `running` has no final minutes, so the digest is not built (D-23)."""
+    folder = state / overlay.RUNS_DIR / day
+    main = read_meeting_folder(folder / MEETING_DIR) or {"state": "not-held", "reason": None, "minutes": None}
+    other = read_meeting_folder(folder / REPORT_ONLY_DIR)
+    if "running" in (main["state"], (other or {}).get("state")):
+        raise DigestError(f"the meeting of {day} is not final yet")
+    return main, other
+
+
+def meeting_notice(meeting):
+    """The fixed words for a meeting with no minutes to show, else None."""
+    reason = f": {meeting['reason']}" if meeting["reason"] else ""
+    return {"failed": f"Meeting failed{reason}", "not-held": f"Meeting not held{reason}", "off": "Meeting off"}.get(meeting["state"])
+
+
+def minutes_html(text):
+    """The minutes as escaped paragraphs, headings and tables: no tag, link or image comes through (D-15)."""
+    cell = 'style="padding:3px 10px;border-bottom:1px solid #ddd"'
+    out, in_table = [], False
+    for line in text.splitlines():
+        if line.startswith("# ") or not line.strip() or set(line) <= set("|-: "):
+            continue
+        if line.startswith("|"):
+            tag = "td" if in_table else "th"  # the first row of a run of table lines is the header
+            cells = "".join(f"<{tag} {cell}>{html.escape(c.strip())}</{tag}>" for c in line.strip().strip("|").split("|"))
+            out.append(("" if in_table else '<table cellspacing="0">') + f"<tr>{cells}</tr>")
+            in_table = True
+            continue
+        out.append("</table>" if in_table else "")
+        in_table = False
+        out.append(f"<h4>{html.escape(line[3:])}</h4>" if line.startswith("## ") else f"<p>{html.escape(line)}</p>")
+    return "".join(out) + ("</table>" if in_table else "")
+
+
+def meeting_html(main, other):
+    """The meeting block, one rendering for every state (D-23)."""
+    parts = ["<h2>Retro meeting</h2>"]
+    for meeting, title in ((main, None), (other, "Other repos (report only)")):
+        if meeting is None:
+            continue
+        parts.append(f"<h3 style=\"font-size:1em\">{title}</h3>" if title else "")
+        notice = meeting_notice(meeting)
+        parts.append(f"<p><b>{html.escape(notice)}</b></p>" if notice else minutes_html(meeting["minutes"]))
+        if meeting["state"] == "partial":
+            parts.append("<p><i>Partial meeting: the roles not heard are listed above.</i></p>")
+    return "".join(parts)
+
+
+def meeting_text(main, other):
+    lines = ["Retro meeting"]
+    for meeting, title in ((main, None), (other, "Other repos (report only)")):
+        if meeting is not None:
+            lines += ([title] if title else []) + [meeting_notice(meeting) or meeting["minutes"].strip()]
+            lines += ["Partial meeting: the roles not heard are listed above."] * (meeting["state"] == "partial")
+    return "\n".join(lines)
+
+
+def html_body(snaps, texts, meeting, trend):
+    """The digest HTML: scorecard, the meeting block, one chart block per group, the full report."""
+    snap, last = snaps[-1], (snaps[-2] if len(snaps) > 1 else None)
+    cell = 'style="padding:3px 10px;border-bottom:1px solid #ddd"'
+    parts = [f"<html><body style=\"font-family:sans-serif\"><h1>Retro digest {html.escape(snap['day'])}</h1>",
+             f"<p><b>{html.escape(headline(snap, last))}</b></p>",
+             f"<p>{snap['projects']} project(s) this period.</p><h2>Scorecard</h2>"]
+    for title, rows in kpi_rows(snap, last):
+        parts.append(f"<h3>{title}</h3><table cellspacing=\"0\"><tr><th {cell}>KPI</th><th {cell}>This period</th>"
+                     f"<th {cell}>Last period</th><th {cell}></th></tr>")
+        for label, now, before, change, why in rows:
+            note = f" ({html.escape(why)})" if why else ""
+            parts.append(f"<tr><td {cell}>{html.escape(label)}</td><td {cell}>{now}{note}</td><td {cell}>{before}</td>"
+                         f"<td {cell}>{change}</td></tr>")
+        parts.append("</table>")
+    parts.append(meeting_html(*meeting))
+    parts.append(f"<h2>Trend, last {TREND_DAYS} days</h2>")
+    parts += trend_html(trend)
+    parts.append("<h2>Full report</h2>")
+    parts += [f'<pre style="white-space:pre-wrap">{html.escape(t)}</pre>' for t in texts] or ["<p>No report for this day.</p>"]
+    return "".join(parts) + "</body></html>"
+
+
+def text_body(snaps, texts, meeting, trend):
+    snap, last = snaps[-1], (snaps[-2] if len(snaps) > 1 else None)
+    lines = [f"Retro digest {snap['day']}", headline(snap, last), ""]
+    for title, rows in kpi_rows(snap, last):
+        lines.append(title)
+        lines += [f"  {label}: {now} | {before} | {change}" + (f" ({why})" if why else "") for label, now, before, change, why in rows]
+    return "\n".join(lines + ["", trend_text(trend), "", meeting_text(*meeting), "", *texts])
+
+
+def render(state, day):
+    """(snapshot, html, plain text) of the day. Writes nothing. Raises DigestError while the meeting is not final."""
+    meeting = read_meeting(state, day)
+    earlier, snap = load_periods(state, day)
+    texts = report_texts(state, day)
+    trend = trend_series(day)
+    return (snap, html_body(earlier + [snap], texts, meeting, trend),
+            text_body(earlier + [snap], texts, meeting, trend))
+
+
+def cmd_build(state, day):
+    snap, page, _plain = render(state, day)
+    target = state / "digest" / day / "digest.html"
+    overlay.write_text_safe(target, page)
+    return target
+
+
+def cmd_preview(state, day, out):
+    _snap, page, _plain = render(state, day)
+    target = Path(out) if out else state / "digest" / "preview.html"
+    overlay.write_text_safe(target, page)
+    return target
+
+
+def load_script(name):
+    """A sibling script as a module (its file name has a dash)."""
+    loader = SourceFileLoader(f"{name.replace('-', '_')}_for_digest", str(Path(__file__).with_name(name)))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def load_check():
+    """retro-check owns the private word list."""
+    return load_script("retro-check")
+
+
+def scrub_hits(day, *bodies):
+    """{pattern kind: count} over the bodies: the strict scrub with the private word list, except the names of the
+    day's factory projects, which the owner allowed in his own mail (#456). Never the matched text."""
+    patterns = load_check().day_patterns(day)
+    hits = collections.Counter()
+    for body in bodies:
+        hits.update(h["pattern"] for h in scrub_text("digest", body, patterns))
+    return hits
+
+
+def read_verdict(path):
+    """The lines the guard hook wrote for the run, [] when it wrote none."""
+    try:
+        return approval_ledger.read_safe(path).splitlines()
+    except (OSError, approval_ledger.Unsafe):
+        return []
+
+
+def deliver(subject, recipients, plain, page):
+    """Send the mail through the Gmail connector with one headless call. Raises DigestError(reason word) unless the
+    guard hook allowed the call and the connector took it. Returns the usage of the call, for the log."""
+    run_id = uuid.uuid4().hex
+    approvals = approval_ledger.approvals_dir()
+    prepared, verdict = approvals / f"digest-send-{run_id}.json", approvals / f"digest-send-{run_id}.verdict"
+    fields = {"subject": subject, "body": plain, "htmlBody": page}
+    fd = os.open(prepared, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump({name: gmail_send_guard.sha256(text) for name, text in fields.items()}, handle)
+    plugin_root = Path(__file__).resolve().parents[1]
+    # The prompt goes in on stdin: --disallowedTools takes every word after it, and a large body would hit the argv limit.
+    # Locked down like the meeting calls (#467): no user settings (the plugin's guard hook still loads with --plugin-dir),
+    # no prompts, the env of retro-daily, and an empty folder as cwd. The MCP flags stay open: the send is a connector.
+    argv = ["claude", "-p", "--model", SEND_MODEL, "--output-format", "json", "--plugin-dir", str(plugin_root),
+            "--permission-mode", "dontAsk", "--setting-sources", "project",
+            "--allowedTools", gmail_send_guard.SEND_TOOL, "--disallowedTools", *SEND_DENIED_TOOLS]
+    prompt = SEND_PROMPT + json.dumps({"to": recipients, **fields}, ensure_ascii=False)
+    env = {**load_script("retro-daily").agent_env(), gmail_send_guard.MARKER_ENV: run_id}
+    try:
+        try:
+            with tempfile.TemporaryDirectory() as empty_cwd:
+                run = subprocess.run(argv, input=prompt, capture_output=True, text=True, timeout=SEND_TIMEOUT,
+                                     env=env, cwd=empty_cwd)
+        except subprocess.TimeoutExpired:
+            raise DigestError("timeout") from None
+        except OSError:
+            raise DigestError("no-claude") from None
+        lines = read_verdict(verdict)
+        if lines[:1] != ["allowed"]:
+            raise DigestError(lines[0] if lines else "no-answer-from-the-guard")
+        if run.returncode != 0 or "sent" not in lines:
+            raise DigestError("not-sent")
+        try:
+            return json.loads(run.stdout).get("usage", {})
+        except ValueError:
+            return {}
+    finally:
+        prepared.unlink(missing_ok=True)
+        verdict.unlink(missing_ok=True)
+
+
+def email_settings():
+    """The email block of <state>/approvals/email.json, or None when there is no file. Raises DigestError when the file
+    or its folder is not the owner's alone (a link, another owner, a loose mode) or is not an object."""
+    try:
+        data = json.loads(approval_ledger.read_safe(approval_ledger.approvals_dir() / EMAIL_FILE))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, approval_ledger.Unsafe):
+        raise DigestError(f"{EMAIL_FILE} is not a plain file of yours, or is not JSON")
+    if not isinstance(data, dict):
+        raise DigestError(f"{EMAIL_FILE} is not a JSON object")
+    return data
+
+
+def claim_day(folder):
+    """Create the sent.json marker of the day, failing when it exists: of two runs, one claims. True when claimed."""
+    overlay.make_dir(folder)
+    try:
+        fd = os.open(folder / "sent.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as marker:
+        marker.write(json.dumps({"day": folder.name}) + "\n")
+    return True
+
+
+def keep_unsent(state, day, page):
+    """The HTML of a digest that did not go out, where the owner can open it. A fault here is logged, never raised."""
+    try:
+        overlay.write_text_safe(state / overlay.RUNS_DIR / day / "digest-unsent.html", page)
+    except Exception as err:
+        log(state, f"digest-unsent.html not written: {type(err).__name__}")
+
+
+def cmd_send(state, now):
+    """Exit code. Sends nothing unless the owner's email.json says enabled, the sandbox cannot write it, the scrub is
+    clean. A failed send releases the day's marker and leaves the HTML in digest-unsent.html."""
+    try:
+        settings = email_settings()
+    except DigestError as err:
+        log(state, f"send refused: {err}")
+        return 1
+    if not settings or settings.get("enabled") is not True:
+        return 0
+    open_folders = approval_ledger.unguarded_folders()
+    if open_folders:
+        log(state, "send refused: add the approvals folder to sandbox.filesystem.denyWrite in ~/.claude/settings.json "
+                   "(retro-digest setup, step 4)")
+        return 1
+    recipients = gmail_send_guard.split_recipients(settings.get("to"))  # addresses, not list entries, are counted
+    if (recipients is None or not 0 < len(recipients) <= MAX_RECIPIENTS
+            or not all(re.fullmatch(r"\S+", address) for address in recipients)):
+        log(state, f"send refused: email.json needs 1 to {MAX_RECIPIENTS} recipients")
+        return 1
+    days = store_days()
+    day = days[-1] if days else None
+    if not day or (not now and day != datetime.date.today().isoformat()):
+        return 0
+    folder = state / "digest" / day
+    if os.path.lexists(folder / "sent.json"):
+        return 0
+    try:
+        snap, page, plain = render(state, day)
+    except DigestError as err:
+        log(state, f"send refused: {err}")
+        return 1
+    hits = scrub_hits(day, page, plain)
+    if hits:
+        log(state, "send blocked by the scrub: " + ", ".join(f"{k} x{n}" for k, n in sorted(hits.items())))
+        return 1
+    if not claim_day(folder):  # another run took this day between the check above and now
+        return 0
+    try:
+        usage = deliver(f"Retro digest {snap['day']}", recipients, plain, page)
+    except Exception as err:  # any fault: the marker goes so a later run can try again, and the digest is kept
+        (folder / "sent.json").unlink(missing_ok=True)
+        reason = str(err) if isinstance(err, DigestError) else type(err).__name__
+        keep_unsent(state, day, page)
+        log(state, f"send-failed {reason}")
+        return 1
+    log(state, f"sent, tokens in {usage.get('input_tokens', 0)} out {usage.get('output_tokens', 0)} "
+               f"cache {usage.get('cache_read_input_tokens', 0) + usage.get('cache_creation_input_tokens', 0)}")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Daily retro digest.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("build", "preview"):
+        p = sub.add_parser(name)
+        p.add_argument("--day")
+    sub.choices["preview"].add_argument("--out")
+    sub.add_parser("send").add_argument("--now", action="store_true")
+    sub.add_parser("setup")
+    a = ap.parse_args(argv)
+    if a.cmd == "setup":
+        print(SETUP)
+        return 0
+    state = overlay.state_dir()
+    if a.cmd == "send":
+        return cmd_send(state, a.now)
+    day = a.day or next(iter(store_days()[::-1]), None)
+    if not day or not DAY.fullmatch(day):
+        print("retro-digest: no retro data to build from", file=sys.stderr)
+        return 1
+    try:
+        print(cmd_build(state, day) if a.cmd == "build" else cmd_preview(state, day, a.out))
+    except (DigestError, OSError) as err:
+        print(f"retro-digest: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

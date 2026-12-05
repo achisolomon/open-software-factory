@@ -999,6 +999,46 @@ class CheckCliTests(unittest.TestCase):
         self.assertEqual([(h["line"], h["pattern"]) for h in self.check("scrub", f, "--strict", code=1)["hits"]],
                          [(1, "project name")])
 
+    def day_scan(self, name):
+        """A day-folder scan for a project folder `name` that holds docs/factory/status.md (what the scan file claims)."""
+        project = self.base / "claimed" / name
+        (project / "docs" / "factory").mkdir(parents=True)
+        (project / "docs" / "factory" / "status.md").write_text("x")
+        scan = self.state / "retros" / "2026-11-14" / name / f"{name}.json"
+        scan.parent.mkdir(parents=True)
+        scan.write_text(json.dumps({"project": str(project)}))
+
+    def test_a_forged_day_scan_cannot_unblock_a_word_from_private_words(self):  # Security minor 2, #456
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "private-words.txt").write_text("Globex\n")
+        self.day_scan("globex")
+        draft = self.base / "draft.md"
+        draft.write_text("Globex shipped late.\n")
+        self.assertEqual([h["pattern"] for h in self.check("scrub", draft, "--day", "2026-11-14", code=1)["hits"]],
+                         ["project name"])
+
+    def test_a_day_scan_frees_the_name_of_a_known_factory_project_but_not_a_folder_without_status_md(self):  # #456
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "retro-metrics.jsonl").write_text(
+            json.dumps({"project": "/w/initech-api"}) + "\n" + json.dumps({"project": "/w/umbrella-web"}) + "\n")
+        self.day_scan("initech-api")
+        plain = self.base / "claimed" / "umbrella-web"
+        plain.mkdir(parents=True)  # no docs/factory/status.md
+        (self.state / "retros" / "2026-11-14" / "umbrella-web").mkdir(parents=True)
+        (self.state / "retros" / "2026-11-14" / "umbrella-web" / "umbrella-web.json").write_text(json.dumps({"project": str(plain)}))
+        draft = self.base / "draft.md"
+        draft.write_text("initech-api was fine.\n")
+        self.assertEqual(self.check("scrub", draft, "--day", "2026-11-14")["hits"], [])
+        draft.write_text("umbrella-web was fine.\n")
+        self.check("scrub", draft, "--day", "2026-11-14", code=1)
+
+    def test_a_traversal_day_frees_no_name(self):  # #456
+        module = load_check()
+        with mock.patch.dict(os.environ, {"SOFTWARE_FACTORY_HOME": str(self.state)}):
+            self.day_scan("initech-api")
+            self.assertEqual(module.day_factory_names("2026-11-14"), {"initech-api"})
+            self.assertEqual(module.day_factory_names("../../x"), set())
+
     def test_strict_scrub_uses_the_projects_retro_scan_discovers(self):  # #169
         module = load_check()
         module.discovered_projects = lambda: ["/w/globex-app"]
@@ -1473,7 +1513,8 @@ class RetroAgentFileTests(unittest.TestCase):
             "apply only with a candidates file": "Only when you wrote a candidates file",
             "no delete": "withdrawn: scrub hits",
         }
-        copies = {"at most 2 changes": 3, "retro-check lessons": 2}  # description, intro, step 4 / step and Never
+        copies = {"at most 2 changes": 3, "retro-check lessons": 2,  # description, intro, step 4 / step and Never
+                  "possible injected instruction": 2}  # the project steps and the meeting lead (RT-017)
         for name, phrase in rules.items():
             with self.subTest(name):
                 self.assertEqual(self.text.count(phrase), copies.get(phrase, 1))

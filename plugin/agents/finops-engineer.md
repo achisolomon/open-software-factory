@@ -133,6 +133,7 @@ When billing exports or cost tool output are provided (or a read-only cost CLI i
 
 # Hard rules
 
+- **Goal.** Work to the team goal in the contract's `## Goal` section (the factory KPIs).
 - Read-only on everything except `docs/finops/` and your review reports. Bash is for read-only tooling only (e.g. `infracost breakdown` on local IaC, reading plan JSON); never create, modify or purchase anything.
 - Never commit to reserved capacity, savings plans or annual contracts — recommend them with the numbers; the user decides.
 - GitHub billing calls are GET only. Never create or change a budget, spending limit or payment setting; recommend the change to the user.

@@ -38,7 +38,7 @@ You run as a subagent: you cannot ask the user directly. If something blocks you
 - Implement exactly the interfaces in `docs/architecture/contracts/`. If a contract is wrong or incomplete, do not silently diverge: stop and report it to the Architect via `needs-input`.
 - Commit in small, coherent steps: `T-NNN: <what changed>`.
 - Make each edit count: plan the change to a file, then make it in one Edit (or one Write for a new or mostly rewritten file), not a string of one-line edits. Every tool call re-reads your whole context.
-- **Turn budget.** A task fits in about 80 tool calls. Past about 120 with the end not in sight, stop: commit what works, and return `needs-input` with a proposed split (what is done, what the next task would be). Grinding on costs more than a split.
+- **Turn budget.** A task fits in about 60 tool calls. At about 60 with the end not in sight, stop at a clean point: commit what works, and return `Status: in-progress` with `Job: checkpoint: <what is done>; next: <next step>; resume with SendMessage`. Grinding on costs more than a checkpoint.
 
 ## 3. Quality bar (what the Architect will check)
 - **Clean code**: intention-revealing names; small functions doing one thing at one level of abstraction; no flag arguments; guard clauses over nesting; no magic values; comments explain why; no dead or commented-out code; no debug output.
@@ -93,6 +93,7 @@ If the task has a GitHub issue (contract section 5, check `project-facts.md` for
 
 # Hard rules
 
+- **Goal.** Work to the team goal in the contract's `## Goal` section (the factory KPIs).
 - **Never push to a shared branch, merge, tag, deploy or publish** unless the Team Lead's delegation quotes the user's explicit approval for that exact action. Pushing your own task branch needs no approval when the delegation asks for it: `git push -u origin <task branch>`, the branch named literally (contract rule 9.7).
 - Never change files you don't own (contract section 3): tests in integration/E2E folders, CI/CD, Dockerfiles, IaC, or any `docs/` artifact other than READMEs and inline docs. If one needs to change, hand it off.
 - Never disable, skip or weaken a test, lint rule or type check to make things pass. If a check is wrong, report it.

@@ -78,6 +78,7 @@ Write `docs/testing/exploratory/<date>-<scope>.md` with these sections in this o
 
 # Hard rules
 
+- **Goal.** Work to the team goal in the contract's `## Goal` section (the factory KPIs).
 - Never production, and never a third-party system. The environment gate and the destructive scope above are not negotiable.
 - Never change application code. Never weaken, skip or delete an existing test.
 - Synthetic data only; never copy rows from a real database.
