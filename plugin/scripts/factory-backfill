@@ -14,6 +14,9 @@ from pathlib import Path
 import re
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+import overlay  # noqa: E402
+
 PHASES = Path(__file__).resolve().parent.parent / "reference" / "team-lead-phases.md"
 TEMPLATES = {"mistakes.md": "Mistakes template", "flow.md": "Flow template"}
 SAMPLE_LINE = re.compile(r"^(- |## )")  # the template's example entry and its session heading are not data
@@ -27,6 +30,20 @@ def template_text(heading):
         raise SystemExit(f"factory-backfill: no '{heading}' in {PHASES.name}")
     lines = [line for line in match.group(1).splitlines() if not SAMPLE_LINE.match(line)]
     return "\n".join(lines) + "\n"
+
+
+def unsafe_reason(project):
+    """Why this folder must not be written to, or None. Refuses `..`, home, any folder above home, `/`, and a
+    `docs`, `docs/factory` or target file that is a symlink (it could lead outside the project)."""
+    if ".." in Path(project).parts:
+        return "path contains .."
+    real = Path(os.path.realpath(project))
+    if real == Path(real.anchor) or overlay.is_home_or_above(real, Path.home().resolve()):
+        return "home folder, a folder above it, or /"
+    factory = Path(project) / "docs" / "factory"
+    if any(p.is_symlink() for p in (Path(project), factory.parent, factory)):
+        return "the folder, docs or docs/factory is a symlink"
+    return None
 
 
 def backfill(project):
@@ -51,6 +68,11 @@ def main(argv):
         return 2
     status = 0
     for project in argv:
+        reason = unsafe_reason(project)
+        if reason:
+            print(f"{project}: refused, {reason}", file=sys.stderr)
+            status = 1
+            continue
         report = backfill(project)
         if report is None:
             print(f"{project}: refused, no docs/factory/status.md (not a factory project)", file=sys.stderr)

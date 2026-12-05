@@ -486,6 +486,21 @@ class MeasureTests(unittest.TestCase):
         gh_result = {"merged_prs": 3, "prs_truncated": False}
         self.assertEqual(scan.with_git_count(gh_result, r, NOW - 3600, NOW), gh_result)
 
+    def test_working_gh_count_wins_over_a_different_git_count(self):
+        self.commit_history("feat (#1)", "fix (#2)")
+        gh_result = {"merged_prs": 3, "prs_truncated": False}
+        self.assertEqual(load_module().with_git_count(gh_result, self.repo, NOW - 3600, NOW + 3600), gh_result)
+
+    def test_working_gh_count_stands_when_git_finds_zero(self):
+        self.commit_history("feat: a", "fix: b")
+        gh_result = {"merged_prs": 3, "prs_truncated": False}
+        self.assertEqual(load_module().with_git_count(gh_result, self.repo, NOW - 3600, NOW + 3600), gh_result)
+
+    def test_no_github_flag_skips_the_git_count(self):
+        self.commit_history("feat (#1)", "fix (#2)")
+        gh_result = {"error": "skipped"}
+        self.assertEqual(load_module().with_git_count(gh_result, self.repo, NOW - 3600, NOW + 3600), gh_result)
+
 
 def load_module():
     loader = importlib.machinery.SourceFileLoader("retro_scan_under_test", str(SCRIPT))

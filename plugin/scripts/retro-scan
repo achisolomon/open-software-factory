@@ -1135,11 +1135,12 @@ def merged_prs_from_git(project, since, until):
 
 
 def with_git_count(gh_result, project, since, until):
-    """D-16: the PR count comes from local git when gh failed, or when gh disagrees and git has a count."""
-    if gh_result.get("error") == "skipped":
+    """D-16: local git fills the PR count only when gh failed. A working gh count always wins (the local ref can be
+    stale, and gh sees PRs merged to other bases). `--no-github` stays skipped."""
+    if "error" not in gh_result or gh_result["error"] == "skipped":
         return gh_result
     count = merged_prs_from_git(project, since, until)
-    if count is None or (count == 0 and "error" not in gh_result) or count == gh_result.get("merged_prs"):
+    if count is None:
         return gh_result
     return {**gh_result, "merged_prs": count, "prs_truncated": False, "merged_prs_source": "git"}
 

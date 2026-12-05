@@ -57,6 +57,38 @@ class BackfillTests(unittest.TestCase):
         self.assertIn("refused", result.stderr)
         self.assertEqual(list(other.iterdir()), [])
 
+    def refused(self, folder, **env):
+        result = subprocess.run([sys.executable, str(SCRIPT), str(folder)], capture_output=True, text=True,
+                                env=dict(os.environ, **env))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("refused", result.stderr)
+
+    def test_refuses_root_home_and_a_folder_above_home(self):
+        home = Path(self.tmp.name) / "home" / "me"
+        (home / "docs" / "factory").mkdir(parents=True)
+        (home / "docs" / "factory" / "status.md").write_text("# Status\n")
+        for folder in (Path("/"), home, home.parent):
+            self.refused(folder, HOME=str(home))
+        self.assertFalse((home / "docs" / "factory" / "mistakes.md").exists())
+
+    def test_refuses_a_path_with_dotdot(self):
+        self.refused(self.project / "docs" / "..")
+        self.assertFalse((self.factory / "mistakes.md").exists())
+
+    def test_refuses_a_symlinked_project_or_factory_folder_and_writes_nothing_outside(self):
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "status.md").write_text("# Status\n")
+        linked = self.project.parent / "linked-factory"
+        (linked / "docs").mkdir(parents=True)
+        (linked / "docs" / "factory").symlink_to(outside)
+        self.refused(linked)
+        link_project = self.project.parent / "link-project"
+        link_project.symlink_to(self.project)
+        self.refused(link_project)
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ["status.md"])
+        self.assertFalse((self.factory / "mistakes.md").exists())
+
     def test_created_mistakes_file_has_no_sample_entry_and_takes_a_scan_line(self):
         run(self.project)
         scan = load(SCAN, "retro_scan_for_backfill")
