@@ -95,7 +95,7 @@ Every improvement you make for your own projects can make the factory better for
 
 Read-only lookups run on Haiku. To change the policy, see [Tips](#tips).
 
-Current version: 0.11.1. What changed in each release, newest first: [release notes](CHANGELOG.md).
+Current version: 0.11.2. What changed in each release, newest first: [release notes](CHANGELOG.md).
 
 ## Tips
 
@@ -111,7 +111,7 @@ Current version: 0.11.1. What changed in each release, newest first: [release no
 - **Speed**: set `Pace: speed` (or say "I want speed") to trade extra checking for speed: fewer optional reviewers and skeptic runs, independent tasks in parallel; gates, approvals and Security stay.
 - **Fewer approval prompts** (off until you turn it on): once you answer yes to a permission prompt, the same kind of request is allowed next time without asking. Pushes, merges, deploys, settings, credentials and anything your own ask rules cover always still ask. A factory agent's new request goes to the Team Lead, not to you. Turn it on with `python3 <plugin folder>/hooks/approval_ledger.py on --scope factory`. It stays inert until your user settings deny sandbox writes to the ledger (`"sandbox": {"filesystem": {"denyWrite": ["~/.software-factory/approvals"]}}`), so a sandboxed agent cannot forge an approval; `on` prints this line and `check` says whether it is there. The overlay folder is not denied, so `retro-check apply` keeps working. A command that runs project code (`make`, `pytest`, `docker compose`, npm scripts, a script and its imports) is replayed only when it ran inside the sandbox, and the sandbox counts as on only when your user or managed settings set `"sandbox": {"enabled": true}` and no settings file says anything else (Claude Code's default is off, so a missing key counts as off; `check` prints what it sees). Outside the sandbox, a command that names a config file (`kubectl --kubeconfig`, `curl -K`, `gcloud --flags-file`), a program run by path (`./git`), or git with a second `-C` or in a folder whose `.git` is a pointer file, a link or has a `commondir` file, or that looks like a bare repo, is never replayed. The ledger trusts the bare `git` and `gh` it finds on PATH, so keep folders an agent can write off PATH. Then use the same file with `list`, `revoke <id>`, `log` and `off`. Delete `~/.software-factory/approvals/settings.json` to switch it off.
 - **Project memory**: specialists keep learnings in `.claude/agent-memory/<agent>/` per project. Commit it to share with your team, or add it to `.gitignore`.
-- **GitHub issue tracking**: give `gh` the `project` scope once: `gh auth refresh -s project`. Without it, tasks are tracked in `docs/architecture/tasks.md`. Init also offers the GitHub MCP server instead of `gh` for the Product Manager and Project Manager (no shell for them, but you add the server with a personal access token); `gh` is the recommended default.
+- **GitHub issue tracking**: give `gh` the `project` scope once: `gh auth refresh -s project`. Without it, tasks are tracked in `docs/architecture/tasks.md`. Init also offers the GitHub MCP server instead of `gh` for the Product Manager and Project Manager (no shell for them, but you add the server with a personal access token); `auto` is the default (GitHub tools first, `gh` as the fallback).
 - **Commit the `docs/` folder** now and then, so the team's state is versioned with the code.
 
 ## How it works

@@ -57,7 +57,7 @@ class TeamLeadRulesTests(unittest.TestCase):
 
     def test_prod_only_is_the_default_with_the_owner_words(self):
         self.assert_on_line("**Approvals: prod-only.**", [
-            "`factory-init` and the migration write `Approvals: prod-only` explicitly, and a missing `Approvals` line asks (the hook fails closed)",
+            "a project should set `Approvals: prod-only` explicitly, and a missing `Approvals` line asks (the hook fails closed)",
             "owner's words of 2026-12-05", "quote them in the next status",
         ])
 

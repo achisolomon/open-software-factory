@@ -190,7 +190,7 @@ class DeployPhaseTests(unittest.TestCase):
         self.assertIn("for a non-prod apply freed by rule 9.7, state it in your status instead and skip the ask", step4)
         self.assertIn("a non-prod apply freed by rule 9.7 needs no user yes", step5)
         contract = line_with(text("reference/handoff-contract.md"), "**Infrastructure apply gate**")
-        self.assertIn("except a non-prod apply freed by rule 9.7, which keeps the reviewed plan but needs no user yes", contract)
+        self.assertIn("except a non-prod apply freed by rule 9.7, which re-plans with `-auto-approve` (the hook refuses saved plan files; a large drift from the reviewed plan goes back through the gate) but needs no user yes", contract)
         devops = text("agents/devops-engineer.md")
         self.assertIn("never `apply`, except a non-prod apply the Team Lead's delegation frees under contract rule 9.7",
                       line_with(devops, "Produce an infrastructure **plan**"))
