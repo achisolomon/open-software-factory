@@ -974,7 +974,8 @@ GCLOUD_ALERT_GROUPS = {"monitoring", "logging", "pubsub"}
 GCLOUD_ALERT_WRITES = {
     "create", "update", "delete", "undelete", "cancel", "enable", "disable", "write", "publish", "ack", "seek",
     "modify-ack-deadline", "add-iam-policy-binding", "remove-iam-policy-binding", "set-iam-policy",
-    "detach-subscription", "modify-push-config", "copy", "commit", "rollback"}
+    "detach-subscription", "modify-push-config", "copy", "commit", "rollback", "ack-up-to",
+    "modify-message-ack-deadline", "delete-revision", "redact"}
 
 
 def gcloud_alert_write(args):
@@ -987,10 +988,10 @@ def gcloud_alert_write(args):
     because it may hold --auto-ack; upgrade by parsing the flags file when asks on reads become a nuisance.
     """
     pos = positionals(args, GCLOUD_VALUE_FLAGS)
-    group = next((i for i, p in enumerate(pos) if p in GCLOUD_ALERT_GROUPS), None)
-    if group is None:
+    group_index = next((i for i, p in enumerate(pos) if p in GCLOUD_ALERT_GROUPS), None)
+    if group_index is None:
         return False
-    return bool(GCLOUD_ALERT_WRITES & set(pos[group + 1:])) or any(
+    return bool(GCLOUD_ALERT_WRITES & set(pos[group_index + 1:])) or any(
         a.startswith(("--auto-ack", "--flags-file")) for a in args)
 
 

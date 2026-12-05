@@ -267,7 +267,9 @@ class GateTests(unittest.TestCase):
         writes += ["pubsub subscriptions pull s --auto-ack", "pubsub topics detach-subscription s",
                    "pubsub subscriptions modify-push-config s", "logging copy b d", "pubsub schemas commit s",
                    "pubsub schemas rollback s", "monitoring policies enable p", "monitoring policies disable p",
-                   "monitoring snoozes create", "--format json pubsub topics create t"]
+                   "monitoring snoozes create", "--format json pubsub topics create t",
+                   "pubsub lite-subscriptions ack-up-to s", "pubsub subscriptions modify-message-ack-deadline s",
+                   "pubsub schemas delete-revision s", "logging redact b"]
         for group in ("monitoring policies", "monitoring channels", "logging sinks", "logging buckets", "pubsub topics",
                       "pubsub subscriptions"):
             writes += [f"{group} {v} x" for v in ("add-iam-policy-binding", "remove-iam-policy-binding",
@@ -292,10 +294,15 @@ class GateTests(unittest.TestCase):
         ], "ask")
 
     def test_gcloud_alert_write_asks_after_an_unlisted_global_value_flag(self):
-        flags = ("--access-token-file f", "--trace-token t", "--flatten x")
+        flags = ("--access-token-file f", "--trace-token t", "--flatten x", "--trace-token=t")
         writes = ("monitoring policies create", "pubsub topics publish t", "logging write my-log hello")
-        self.assert_decision([f"gcloud {flag} {write}" for flag in flags for write in writes], "ask")
-        self.assert_decision([f"gcloud beta {flag} {write}" for flag in flags for write in writes], "ask")
+        self.assert_decision([f"{track} {flag} {write}" for track in self.GCLOUD_TRACKS for flag in flags
+                              for write in writes], "ask")
+
+    def test_gcloud_alert_group_is_the_first_group_word_not_the_last(self):
+        self.assert_decision(self.gcloud_forms(["pubsub topics create logging", "logging sinks delete monitoring"]),
+                             "ask")
+        self.assert_decision(self.gcloud_forms(["logging read pubsub", "monitoring policies list logging"]), None)
 
     def test_gcloud_group_word_as_a_value_in_another_command_is_not_asked(self):
         self.assert_decision([
