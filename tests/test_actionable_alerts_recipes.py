@@ -61,8 +61,26 @@ class FireTestTests(unittest.TestCase):
     def test_higher_level_comments_on_the_p3_issue_which_stays_open(self):
         self.assertIn("the P3 issue gets a comment linking that incident, and the P3 issue stays open", self.text)
 
-    def test_dev_writes_need_quoted_user_approval(self):
-        self.assertIn("quotes the user's approval for dev writes", self.text)
+    def test_dev_writes_need_quoted_in_session_approval_and_only_those_operations(self):
+        self.assertIn("quotes the user's in-session approval for dev writes", self.text)
+        self.assertIn("Run only the approved operations, nothing else.", self.text)
+
+    def test_prod_and_default_project_are_never_used(self):
+        self.assertIn("Never write to prod.", self.text)
+        self.assertIn("Never rely on the CLI default project.", self.text)
+
+    def test_levels_are_driven_lowest_first(self):
+        self.assertIn("Drive the value through every level in turn, lowest first.", self.text)
+
+    def test_dev_identity_is_used_by_impersonation(self):
+        self.assertIn("use service account impersonation with `review.dev_identity`", self.text)
+
+    def test_p3_issue_markers_and_filer_run_are_checked(self):
+        self.assertIn("Its body shows the key marker on line 1 and the `alert-family: <scope>/<family>` marker on line 2.", self.text)
+        self.assertIn("start its workflow with `workflow_dispatch`, only when the user's approval names that operation", self.text)
+
+    def test_console_link_is_https_exact_host_no_userinfo(self):
+        self.assertIn("uses https, an exact parsed console host and no userinfo", self.text)
 
 
 class RootCauseRecordTests(unittest.TestCase):
@@ -99,6 +117,21 @@ class RootCauseRecordTests(unittest.TestCase):
         self.assertIn("Run `retro-check scrub <file>` on the record", self.text)
         self.assertIn("`Fix:` links the PR, never a description of the exploit.", self.text)
 
+    def test_record_is_the_one_whose_incidents_field_holds_the_issue_url(self):
+        self.assertIn("The record is the one whose `Incidents:` field holds this issue's URL.", self.text)
+
+    def test_not_planned_close_does_not_count(self):
+        self.assertIn("A not-planned close does not count.", self.text)
+
+    def test_fix_link_comes_from_the_fixing_role_and_repo_check_is_exact(self):
+        self.assertIn("comes only from the fixing role's handoff", self.text)
+        self.assertIn("compare the owner and repo for exact equality with the task repo; a prefix match does not count", self.text)
+
+    def test_file_name_comes_from_a_validated_family_value(self):
+        self.assertIn("replace every character outside `a-z`, `0-9` and `-` with `-` (so the slash becomes `-`)", self.text)
+        self.assertIn("never from a file name taken from incident or issue text", self.text)
+        self.assertIn("stop and return `needs-input`", self.text)
+
     def test_security_line_is_pinned_and_in_the_template(self):
         self.assertIn("write only `%s`" % SECURITY_LINE, self.text)
         self.assertIn(SECURITY_LINE, fence(self.text, "text template"))
@@ -110,6 +143,20 @@ class WeeklyReviewTests(unittest.TestCase):
 
     def test_reads_use_the_read_identity_with_explicit_project(self):
         self.assertIn("through the read-only identity `review.read_identity` in `docs/operations/alerts/config.json`, with `--project <id>` passed explicitly on every command", self.text)
+
+    def test_read_identity_is_used_by_impersonation(self):
+        self.assertIn("use service account impersonation (for example `--impersonate-service-account=<review.read_identity>`)", self.text)
+
+    def test_history_script_path_is_checked_before_running(self):
+        self.assertIn("Before running the script named by `review.history_script`, check its path", self.text)
+        self.assertIn("no `..`, and its resolved path (`os.path.realpath`) inside the repo root", self.text)
+        self.assertIn("If any check fails, do not run it and ask DevOps.", self.text)
+
+    def test_report_path_is_the_one_the_due_hook_reads(self):
+        self.assertIn("`docs/operations/alerts/weekly/<YYYY-MM-DD>.md`", self.text)
+
+    def test_console_link_is_parsed_https_exact_host_no_userinfo(self):
+        self.assertIn("scheme https, the parsed host equal to the console host (not a prefix or suffix match), no userinfo", self.text)
 
     def test_history_script_contract_and_incident_shape(self):
         self.assertIn("Run the script named by `review.history_script` as one plain command", self.text)
