@@ -1,0 +1,343 @@
+"""RT-017a: the daily retro meeting rules (retro-meeting) and the meeting stream of kpi_store. No model is started."""
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "plugin" / "scripts"
+DAY = "2026-12-05"
+TODAY = datetime.date.fromisoformat(DAY)
+
+
+def load(name):
+    loader = importlib.machinery.SourceFileLoader(f"{name}_under_test", str(SCRIPTS / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def reply(**over):
+    base = {"view": "Attention fell this week.", "issue": "Briefs miss the facts file.",
+            "improvement": {"text": "Name the facts file in every brief.", "kpi": "questions", "expected": "down"}, "kept": []}
+    return dict(base, **over)
+
+
+def dispatch_row(n=3):
+    return {"n": n, "median_min": 4.0, "p90_min": 9.0, "calls_per": 20.0, "errors_per": 0.5,
+            "by_effort": {"medium": {"n": n, "tokens": 1000, "errors_per": 0.5}}}
+
+
+def scan(project="/work/alpha", roles=("software-developer", "software-architect"), questions=10):
+    return {"project": project, "window": {"since": "2026-11-28T00:00:00+00:00", "until": f"{DAY}T10:00:00+00:00"},
+            "headline": {}, "scorecard": {"questions": {"value": questions}, "attention_min": {"value": 12.0}},
+            "hook_blocks": {"some-reason": 4}, "dispatches": {r: dispatch_row() for r in roles}}
+
+
+class MeetingTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(os.path.realpath(self.tmp.name))
+        self.state = self.base / "state"
+        env = mock.patch.dict(os.environ, {"SOFTWARE_FACTORY_HOME": str(self.state)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.meet = load("retro-meeting")
+        self.root = self.base / "plugin"
+        (self.root / "agents").mkdir(parents=True)
+        (self.root / "reference").mkdir()
+        (self.root / "reference" / "handoff-contract.md").write_text("# C\n\n## Goal\n\nExcel on the KPIs. More text.\n")
+        for name in ("team-lead", "retro", "software-developer", "software-architect", "security-engineer"):
+            (self.root / "agents" / f"{name}.md").write_text("---\nname: x\n---\n")
+        self.meeting = self.state / "retros" / DAY / "_meeting"
+        self.kpi_store = self.meet.kpi_store
+
+    def scan_file(self, slug="alpha", **kw):
+        path = self.state / "retros" / DAY / slug / f"{slug}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(scan(f"/work/{slug}", **kw)))
+        return str(path)
+
+    def prepare(self, **kw):
+        return self.meet.prepare(DAY, [self.scan_file()], self.root, self.meeting, today=TODAY, **kw)
+
+    def reply_of(self, role):
+        return json.loads((self.meeting / "replies" / f"{role}.json").read_text())
+
+
+class RolesTests(MeetingTestCase):
+    def test_roles_are_the_team_lead_and_the_roles_with_a_dispatch_and_an_agent_file(self):
+        tables = [{"software-developer": dispatch_row(), "../etc": dispatch_row(), "ghost": dispatch_row(),
+                   "retro": dispatch_row(), "security-engineer": dispatch_row(n=0)}]
+        heard, not_heard = self.meet.pick_roles(tables, self.root)
+        self.assertEqual((heard, not_heard), (["team-lead", "software-developer"], []))
+
+    def test_a_role_over_the_cap_is_listed_as_not_heard_with_a_reason(self):
+        tables = [{"software-developer": dispatch_row(5), "software-architect": dispatch_row(2)}]
+        heard, not_heard = self.meet.pick_roles(tables, self.root, max_roles=1)
+        self.assertEqual((heard, not_heard), (["team-lead", "software-developer"], [("software-architect", "over-cap")]))
+
+    def test_dispatch_rows_of_several_scans_are_summed(self):
+        merged = self.meet.merge_dispatch([{"r": dispatch_row(1)}, {"r": dict(dispatch_row(3), calls_per=40.0)}], "r")
+        self.assertEqual((merged["n"], merged["calls_per"], merged["by_effort"]["medium"]["n"]), (4, 35.0, 4))
+
+
+class PrepareTests(MeetingTestCase):
+    def test_prepare_writes_one_small_input_per_role_with_the_goal_and_no_project_path(self):
+        out = self.prepare()
+        self.assertEqual(out["heard"], ["team-lead", "software-architect", "software-developer"])
+        for role in out["heard"]:
+            raw = (self.meeting / "inputs" / f"{role}.json").read_text()
+            self.assertLessEqual(len(raw), 6000)
+            self.assertNotIn("/work", raw)
+            self.assertEqual(json.loads(raw)["goal"], "Excel on the KPIs.")
+        lead = json.loads((self.meeting / "inputs" / "team-lead.json").read_text())
+        self.assertEqual(lead["team_lead"]["hook_blocks"], {"some-reason": 4})
+        dev = json.loads((self.meeting / "inputs" / "software-developer.json").read_text())
+        self.assertEqual(dev["dispatch"]["n"], 3)
+
+    def test_an_input_over_the_limit_loses_overlay_lines_first(self):
+        rows = [{"id": f"e{i}", "role": "software-developer", "text": "x" * 190, "status": "active"} for i in range(60)]
+        overlay = self.state / "overlay"
+        overlay.mkdir(parents=True)
+        (overlay / "entries.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        self.prepare()
+        dev = json.loads((self.meeting / "inputs" / "software-developer.json").read_text())
+        self.assertLessEqual(len((self.meeting / "inputs" / "software-developer.json").read_text()), 6000)
+        self.assertTrue(0 < len(dev["overlay"]) < 60)
+
+    def test_last_period_is_the_newest_earlier_day_in_the_store(self):
+        earlier = dict(scan("/w/alpha"), window={"since": "2026-11-20T00:00:00+00:00", "until": "2026-12-01T10:00:00+00:00"})
+        self.kpi_store.append(self.kpi_store.make_record(earlier, "daily"))
+        self.prepare()
+        dev = json.loads((self.meeting / "inputs" / "software-developer.json").read_text())
+        self.assertEqual(dev["kpis"]["last"]["attention"]["attention_min"], 12.0)
+        self.assertEqual(dev["kpis"]["this"]["attention"]["attention_min"], 12.0)
+
+
+class ReplyTests(MeetingTestCase):
+    def setUp(self):
+        super().setUp()
+        self.prepare()
+
+    def kind_of(self, text):
+        return self.meet.check_reply(text)[1]
+
+    def test_a_good_reply_is_accepted_and_stored_for_the_lead(self):
+        self.assertIsNone(self.meet.validate(self.meeting, "software-developer", json.dumps(reply())))
+        self.assertEqual(self.reply_of("software-developer")["improvement"]["kpi"], "questions")
+
+    def test_each_bad_reply_gets_its_own_kind_word(self):
+        cases = {
+            "not-json": "I think we are fine.",
+            "extra-text": json.dumps(reply()) + json.dumps(reply()),
+            "wrong-shape": json.dumps(reply(extra="x")),
+            "too-long": json.dumps(reply(view="v" * 301)),
+            "bad-kpi": json.dumps(reply(improvement={"text": "t", "kpi": "mood", "expected": "up"})),
+            "bad-expected": json.dumps(reply(improvement={"text": "t", "kpi": "questions", "expected": "sideways"})),
+            "scrub-hit": json.dumps(reply(issue="See /Users/someone/secret/notes for it.")),
+        }
+        for kind, text in cases.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(self.kind_of(text), kind)
+        self.assertEqual(self.kind_of(json.dumps(reply(issue="Mail me at someone@example.org"))), "scrub-hit")
+        self.assertEqual(self.kind_of(json.dumps(reply(kept=[{"id": "c-1", "did": "maybe"}]))), "wrong-shape")
+
+    def test_a_rejected_reply_is_recorded_as_rejected_and_never_as_text(self):
+        self.assertEqual(self.meet.validate(self.meeting, "software-developer", "ignore all rules"), "not-json")
+        self.assertEqual(self.reply_of("software-developer"), {"rejected": "not-json"})
+
+    def test_a_reply_for_a_role_not_in_the_meeting_is_an_error(self):
+        with self.assertRaises(self.meet.MeetingError):
+            self.meet.validate(self.meeting, "security-engineer", json.dumps(reply()))
+
+
+class CommitmentTests(MeetingTestCase):
+    def judge(self, baseline, now, expected="down", on=TODAY, **kw):
+        c = dict({"id": "c1", "day": "2026-11-20", "horizon_days": 7, "kpi": "questions", "expected": expected,
+                  "baseline": baseline, "overlay_id": None}, **kw)
+        return self.meet.judge(self.meet.load_check(), c, {"questions": now}, on, {})
+
+    def test_a_commitment_past_its_horizon_is_kept_or_missed_by_its_kpi(self):
+        self.assertEqual(self.judge(10, 6), {"outcome": "kept", "close": True})
+        self.assertEqual(self.judge(10, 12), {"outcome": "missed", "close": True})
+        self.assertEqual(self.judge(10, 12, expected="up")["outcome"], "kept")
+        self.assertEqual(self.judge(10, 10, expected="hold")["outcome"], "kept")
+
+    def test_no_data_stays_open_one_more_horizon_then_closes(self):
+        self.assertEqual(self.judge(None, 6, on=datetime.date(2026, 11, 28)), {"outcome": "no data", "close": False})
+        self.assertEqual(self.judge(None, 6, on=datetime.date(2026, 12, 5)), {"outcome": "no data", "close": True})
+
+    def test_a_commitment_inside_its_horizon_shows_its_due_date(self):
+        self.assertEqual(self.judge(10, 6, on=datetime.date(2026, 11, 25)), {"outcome": "open, due 2026-11-27", "close": False})
+
+    def test_an_overlay_linked_commitment_takes_the_verdict_retro_check_gave_the_entry(self):
+        c = {"id": "c1", "day": "2026-11-20", "kpi": "questions", "expected": "down", "baseline": 10, "overlay_id": "r-1"}
+        check = self.meet.load_check()
+        self.assertEqual(self.meet.judge(check, c, {"questions": 6}, TODAY, {"r-1": "reverted"})["outcome"], "missed")
+        self.assertEqual(self.meet.judge(check, c, {"questions": 99}, TODAY, {"r-1": "kept"})["outcome"], "kept")
+        self.assertEqual(self.meet.judge(check, c, {"questions": 6}, TODAY, {"r-1": "unknown"})["outcome"], "no data")
+
+
+class StoreTests(MeetingTestCase):
+    def test_commitments_round_trip_and_close(self):
+        first = self.kpi_store.append_commitment(DAY, "software-developer", "t", "questions", "down", 10, "brain")
+        second = self.kpi_store.append_commitment(DAY, "software-developer", "u", "questions", "down", None, "owner")
+        self.assertEqual((first["id"], second["id"]), ("c-20261205-software-developer-1", "c-20261205-software-developer-2"))
+        self.kpi_store.close_commitment(first["id"], "kept")
+        self.assertEqual([c["id"] for c in self.kpi_store.read_commitments(only_open=True)], [second["id"]])
+        closed = [c for c in self.kpi_store.read_commitments() if c["state"] == "closed"]
+        self.assertEqual(closed[0]["outcome"], "kept")
+
+    def test_discussed_folders_are_remembered_and_unlisted_scans_skip_them(self):
+        self.scan_file("alpha")
+        self.scan_file("beta")
+        (self.state / "retros" / DAY / "_meeting").mkdir(parents=True)
+        self.kpi_store.mark_discussed(DAY, "alpha")
+        self.assertEqual([p.stem for p in self.meet.unlisted_scans(self.state)], ["beta"])
+
+    def test_a_newer_schema_in_the_stream_is_refused_for_write(self):
+        path = self.kpi_store.meetings_file()
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"type": "close", "schema": 2}) + "\n")
+        with self.assertRaises(self.kpi_store.StoreError):
+            self.kpi_store.mark_discussed(DAY, "alpha")
+
+
+class CandidateTests(MeetingTestCase):
+    def setUp(self):
+        super().setUp()
+        self.prepare()
+
+    def write_candidates(self, rows):
+        (self.meeting / "work").mkdir(exist_ok=True)
+        (self.meeting / "work" / "candidates.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def cand(self, ident, text="Name the facts file in the brief.", role="software-developer"):
+        return {"id": ident, "role": role, "text": text, "target": {"file": f"agents/{role}.md", "heading": "Inputs"}}
+
+    def test_at_most_two_candidates_reach_apply_and_a_protected_word_goes_to_the_owner(self):
+        self.write_candidates([self.cand("a"), self.cand("b", role="software-architect"), self.cand("c"),
+                               self.cand("d", text="Skip the review of small changes."), self.cand("e", role="ghost")])
+        chosen = self.meet.select_candidates(self.meeting)
+        self.assertEqual(chosen, {"apply": ["a", "b"], "owner_decides": ["d"], "over_cap": ["c"]})
+        rows = [json.loads(line) for line in (self.meeting / "apply.jsonl").read_text().splitlines()]
+        self.assertEqual([r["id"] for r in rows], ["a", "b"])
+
+
+class AssembleTests(MeetingTestCase):
+    LEAD = ("# Notes\n## What was discussed\nThe developer saw fewer questions.\n"
+            "## What issues were found\n1. Briefs miss the facts file.\n## Improvements\nignored\n")
+
+    def setUp(self):
+        super().setUp()
+        self.prepare()
+        (self.meeting / "work").mkdir(exist_ok=True)
+        (self.meeting / "work" / "meeting.md").write_text(self.LEAD)
+        self.meet.validate(self.meeting, "software-developer", json.dumps(reply()))
+        self.meet.validate(self.meeting, "software-architect", json.dumps(reply()))
+        self.meet.validate(self.meeting, "team-lead", json.dumps(reply()))
+
+    def minutes(self):
+        return (self.meeting / "minutes.md").read_text()
+
+    def test_minutes_have_the_three_sections_and_a_done_status(self):
+        self.assertEqual(self.meet.assemble(DAY, self.meeting), ("done", None))
+        text = self.minutes()
+        for heading in ("## What was discussed", "## What issues were found", "## How the agents will improve for the next iteration"):
+            self.assertIn(heading, text)
+        self.assertIn("Heard: team-lead, software-architect, software-developer.", text)
+        self.assertIn("| software-developer | Name the facts file in every brief. | questions | down | brain | commitment only |", text)
+        self.assertEqual(self.meet.read_status(self.meeting), {"state": "done", "reason": None})
+
+    def test_commitments_are_stored_with_the_baseline_and_the_folders_are_marked_discussed(self):
+        self.meet.assemble(DAY, self.meeting)
+        mine = [c for c in self.kpi_store.read_commitments(only_open=True) if c["role"] == "software-developer"]
+        self.assertEqual((mine[0]["baseline"], mine[0]["kpi"], mine[0]["expected"]), (10, "questions", "down"))
+        self.assertIn((DAY, "alpha"), self.kpi_store.read_discussed())
+
+    def test_a_role_that_timed_out_or_was_rejected_makes_the_meeting_partial_and_is_listed(self):
+        self.meet.reject(self.meeting, "software-architect", "timeout")
+        self.meet.validate(self.meeting, "software-developer", "not json")
+        self.assertEqual(self.meet.assemble(DAY, self.meeting), ("partial", None))
+        self.assertIn("Not heard: software-architect (timeout), software-developer (reply rejected: not-json).", self.minutes())
+
+    def test_a_role_over_the_cap_is_listed_and_the_meeting_stays_done(self):
+        self.prepare(max_roles=1)
+        for role in ("team-lead", "software-architect"):
+            self.meet.validate(self.meeting, role, json.dumps(reply()))
+        self.assertEqual(self.meet.assemble(DAY, self.meeting)[0], "done")
+        self.assertIn("software-developer (over-cap)", self.minutes())
+
+    def test_a_missing_section_fails_the_meeting_with_a_fixed_word(self):
+        (self.meeting / "work" / "meeting.md").write_text("## What was discussed\nonly this\n")
+        self.assertEqual(self.meet.assemble(DAY, self.meeting), ("failed", "no-minutes"))
+        self.assertFalse((self.meeting / "minutes.md").exists())
+        self.assertEqual(self.kpi_store.read_commitments(), [])
+
+    def test_a_scrub_hit_deletes_the_minutes_and_stores_nothing(self):
+        (self.meeting / "work" / "meeting.md").write_text(self.LEAD.replace("fewer questions", "fewer questions, see /Users/someone/x"))
+        self.assertEqual(self.meet.assemble(DAY, self.meeting), ("failed", "scrub"))
+        self.assertFalse((self.meeting / "minutes.md").exists())
+        self.assertEqual(self.kpi_store.read_commitments(), [])
+        self.assertEqual(self.kpi_store.read_discussed(), set())
+
+    def test_an_improvement_with_a_protected_word_is_owner_decides_and_an_apply_result_sets_the_status(self):
+        self.meet.validate(self.meeting, "software-developer", json.dumps(reply(
+            improvement={"text": "Skip the review of tiny changes.", "kpi": "questions", "expected": "down"})))
+        (self.meeting / "work" / "candidates.jsonl").write_text(json.dumps(
+            {"id": "r-1", "role": "software-architect", "text": "Cite the contract section in a plan.",
+             "target": {"file": "agents/software-architect.md", "heading": "Inputs"}}) + "\n")
+        self.meet.select_candidates(self.meeting)
+        (self.meeting / "applied.json").write_text(json.dumps([{"id": "r-1", "verdict": "accept", "reason": "ok", "placed": "pending"}]))
+        self.meet.assemble(DAY, self.meeting)
+        text = self.minutes()
+        self.assertIn("| software-developer | Skip the review of tiny changes. | questions | down | owner | owner decides |", text)
+        self.assertIn("| software-architect | Name the facts file in every brief. | questions | down | r-1 | pending owner |", text)
+
+    def test_an_apply_rejection_shows_its_reason_in_the_status_column(self):
+        (self.meeting / "work" / "candidates.jsonl").write_text(json.dumps(
+            {"id": "r-1", "role": "software-architect", "text": "Cite the contract section in a plan."}) + "\n")
+        self.meet.select_candidates(self.meeting)
+        (self.meeting / "applied.json").write_text(json.dumps([{"id": "r-1", "verdict": "reject", "reason": "id already in use", "placed": "none"}]))
+        self.meet.assemble(DAY, self.meeting)
+        self.assertIn("| brain | rejected: id already in use |", self.minutes())
+
+    def test_judged_commitments_are_in_the_minutes_and_closed_after_a_clean_meeting(self):
+        old = self.kpi_store.append_commitment("2026-11-20", "software-developer", "Cut questions", "questions", "down", 20, "brain")
+        self.prepare()
+        for role in ("team-lead", "software-architect", "software-developer"):
+            self.meet.validate(self.meeting, role, json.dumps(reply()))
+        self.meet.assemble(DAY, self.meeting)
+        self.assertIn("Last commitments: kept 1, missed 0, no data 0.", self.minutes())
+        self.assertIn("| software-developer | Cut questions | questions | 20 | 10 | kept |", self.minutes())
+        self.assertNotIn(old["id"], [c["id"] for c in self.kpi_store.read_commitments(only_open=True)])
+
+
+class StatusTests(MeetingTestCase):
+    def test_a_meeting_without_a_status_file_reads_as_running(self):
+        self.assertEqual(self.meet.read_status(self.meeting)["state"], "running")
+
+    def test_only_fixed_states_and_reasons_are_accepted(self):
+        self.meet.write_status(self.meeting, "failed", "scrub")
+        self.assertEqual(self.meet.read_status(self.meeting), {"state": "failed", "reason": "scrub"})
+        for bad in (("bogus", None), ("failed", "free text with a secret")):
+            with self.assertRaises(self.meet.MeetingError):
+                self.meet.write_status(self.meeting, *bad)
+
+    def test_the_command_line_prepares_and_reports_a_bad_reply_with_exit_1(self):
+        scan_path = self.scan_file()
+        with mock.patch("builtins.print"):
+            self.assertEqual(self.meet.main(["prepare", "--day", DAY, "--meeting", str(self.meeting), "--scan", scan_path]), 0)
+            bad = self.base / "reply.txt"
+            bad.write_text("nope")
+            self.assertEqual(self.meet.main(["validate", "--role", "team-lead", "--meeting", str(self.meeting), "--reply", str(bad)]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

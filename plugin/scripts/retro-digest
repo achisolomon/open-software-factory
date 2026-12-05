@@ -40,7 +40,7 @@ KEYCHAIN_SERVICE = "software-factory-mail"
 SMTP_HOST, SMTP_PORT, SMTP_TIMEOUT = "smtp.gmail.com", 465, 60
 CHART_POINTS = 14
 CHART_HEIGHT_PX = 40
-NOT_MEASURED = "n/m"
+NOT_MEASURED = retro_kpi.NOT_MEASURED
 SETUP = """Owner setup for the daily digest, once. Each step is yours; no agent runs them.
 1. Run `retro-digest preview`, open the HTML it prints and say yes (or what to change).
 2. In the Google account that sends: turn on 2-step verification and create an app password named for the factory.
@@ -58,46 +58,12 @@ def log(state, message):
         out.write(f"retro-digest: {message}\n")
 
 
-def day_of(record):
-    """The day (YYYY-MM-DD) a record's window ended, or None."""
-    day = str(record.get("until"))[:10]
-    return day if DAY.fullmatch(day) else None
+day_of, day_rows, aggregate = retro_kpi.day_of, retro_kpi.day_rows, retro_kpi.aggregate  # shared with retro-meeting
 
 
 def store_days():
     """Days that have KPI records in the store, oldest first."""
     return sorted({d for d in map(day_of, kpi_store.read()) if d})
-
-
-def day_rows(records, day):
-    """(groups, whys) of the day's newest record of each project: the store is the one source (RT-015)."""
-    newest = {}
-    for record in records:
-        slug = record.get("project_slug")
-        if day_of(record) == day and (slug not in newest or str(record.get("at")) >= str(newest[slug].get("at"))):
-            newest[slug] = record
-    return [(r["groups"], r.get("whys") or {}) for r in newest.values()]
-
-
-def combine(values, how):
-    """One number of several projects: counts add up, ratios and medians are averaged (shortcut: a mean of project
-    ratios, not a ratio of summed counts; upgrade when the store keeps counts)."""
-    values = [v for v in values if v is not None]
-    if not values:
-        return None
-    return round(sum(values) if how == "sum" else sum(values) / len(values), 2)
-
-
-def aggregate(rows):
-    """({group: {key: number or None}}, {key: why}) over per-project (groups, whys) pairs."""
-    groups, whys = {}, {}
-    for group, _title, kpis in retro_kpi.KPI_GROUPS:
-        groups[group] = {}
-        for key, _label, how in kpis:
-            groups[group][key] = combine([(g.get(group) or {}).get(key) for g, _w in rows], how)
-            if groups[group][key] is None:
-                whys[key] = next((w[key] for _g, w in rows if key in w), NOT_MEASURED)
-    return groups, whys
 
 
 def snapshot(day, rows):

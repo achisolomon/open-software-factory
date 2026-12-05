@@ -4,6 +4,8 @@ Scorecard keys stay flat and unrenamed; a group only says which keys belong toge
 group value of several projects is combined ("sum" for counts, "mean" for ratios and medians). Stdlib only.
 """
 
+import re
+
 KPI_GROUPS = (
     ("attention", "Attention", (
         ("attention_min", "Owner attention (minutes)", "sum"),
@@ -30,6 +32,48 @@ SUPPORTING = ("touches", "compact_touches", "repeat_ask_rate", "autonomy_ratio",
 SCALARS = {"tokens_per_pr": lambda v: sum(v.values()), "time_to_done_h": lambda v: v["median"],
            "majors_first_review": lambda v: v["per_review"]}
 HEADLINE_FALLBACK = {"approval_prompts": "ask_hits", "corrections": "corrections"}  # rows made before RT-009
+
+
+NOT_MEASURED = "n/m"
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def day_of(record):
+    """The day (YYYY-MM-DD) a store record's window ended, or None."""
+    day = str(record.get("until"))[:10]
+    return day if DAY.fullmatch(day) else None
+
+
+def day_rows(records, day):
+    """(groups, whys) of the day's newest record of each project: the store is the one source (RT-015)."""
+    newest = {}
+    for record in records:
+        slug = record.get("project_slug")
+        if day_of(record) == day and (slug not in newest or str(record.get("at")) >= str(newest[slug].get("at"))):
+            newest[slug] = record
+    return [(r["groups"], r.get("whys") or {}) for r in newest.values()]
+
+
+def combine(values, how):
+    """One number of several projects: counts add up, ratios and medians are averaged (shortcut: a mean of project
+    ratios, not a ratio of summed counts; upgrade when the store keeps counts)."""
+    values = [v for v in values if v is not None]
+    if not values:
+        return None
+    return round(sum(values) if how == "sum" else sum(values) / len(values), 2)
+
+
+def aggregate(rows):
+    """({group: {key: number or None}}, {key: why}) over per-project (groups, whys) pairs. Shared by the digest and the
+    daily meeting, so both sum the same way."""
+    groups, whys = {}, {}
+    for group, _title, kpis in KPI_GROUPS:
+        groups[group] = {}
+        for key, _label, how in kpis:
+            groups[group][key] = combine([(g.get(group) or {}).get(key) for g, _w in rows], how)
+            if groups[group][key] is None:
+                whys[key] = next((w[key] for _g, w in rows if key in w), NOT_MEASURED)
+    return groups, whys
 
 
 def group_keys():

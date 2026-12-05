@@ -7,6 +7,8 @@
 This is the only code that touches the store, so a later backend (a database, a sheet) replaces this one file.
 Record: {schema, at, project_slug, since, until, kind, groups: {attention, quality, cost, speed}, whys}. A KPI that was
 not measured is null, never 0; `whys` says why. No project paths, only the slug. State: <state>/kpi/history.jsonl.
+The daily meeting (RT-017) keeps its commitments and its list of covered scan folders in <state>/kpi/meetings.jsonl,
+an append-only stream of {type: commitment | close | discussed} rows written only by the functions below.
 Stdlib only, Python 3.9+.
 """
 
@@ -90,6 +92,72 @@ def import_history():
             known.add(key)
             added += 1
     return added
+
+
+def meetings_file():
+    return overlay.state_dir() / "kpi" / "meetings.jsonl"
+
+
+def read_meeting_rows():
+    """Valid rows of the meeting stream (RT-017), oldest first. A corrupt line is skipped."""
+    path = meetings_file()
+    if not path.is_file():
+        return []
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and isinstance(row.get("type"), str):
+            rows.append(row)
+    return rows
+
+
+def append_meeting_row(row):
+    """The one writer of meetings.jsonl. Refused when the stream holds a newer schema than this code writes."""
+    if any(isinstance(r.get("schema"), int) and r["schema"] > SCHEMA for r in read_meeting_rows()):
+        raise StoreError(f"the meeting store was written by a newer schema than {SCHEMA}: update the plugin")
+    path = meetings_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as out:
+        out.write(json.dumps(dict(row, schema=SCHEMA), ensure_ascii=False) + "\n")
+
+
+def append_commitment(day, role, text, kpi, expected, baseline, carrier, overlay_id=None, horizon_days=7):
+    """Record one open commitment and return it. The id is stable: c-<day>-<role>-<n>."""
+    taken = sum(1 for r in read_meeting_rows() if r["type"] == "commitment" and r.get("day") == day and r.get("role") == role)
+    record = {"type": "commitment", "id": f"c-{day.replace('-', '')}-{role}-{taken + 1}", "day": day, "role": role,
+              "text": text, "kpi": kpi, "expected": expected, "baseline": baseline, "horizon_days": horizon_days,
+              "carrier": carrier, "overlay_id": overlay_id}
+    append_meeting_row(record)
+    return record
+
+
+def read_commitments(only_open=False):
+    """Every commitment with its state: open, or closed with the outcome word of its close row."""
+    commitments, closed = {}, {}
+    for row in read_meeting_rows():
+        if row["type"] == "commitment" and isinstance(row.get("id"), str):
+            commitments[row["id"]] = row
+        elif row["type"] == "close":
+            closed[row.get("id")] = row.get("outcome")
+    out = [dict(c, state="closed" if c["id"] in closed else "open", outcome=closed.get(c["id"])) for c in commitments.values()]
+    return [c for c in out if c["state"] == "open"] if only_open else out
+
+
+def close_commitment(commitment_id, outcome):
+    append_meeting_row({"type": "close", "id": commitment_id, "outcome": outcome})
+
+
+def mark_discussed(day, slug):
+    """Note that one project's scan folder (day and slug) was covered by a meeting."""
+    append_meeting_row({"type": "discussed", "day": day, "slug": slug})
+
+
+def read_discussed():
+    """{(day, slug)} of the scan folders a meeting already covered."""
+    return {(r.get("day"), r.get("slug")) for r in read_meeting_rows() if r["type"] == "discussed"}
 
 
 def main(argv=None):
