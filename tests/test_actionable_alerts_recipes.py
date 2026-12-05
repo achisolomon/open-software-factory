@@ -10,12 +10,38 @@ REFERENCE = Path(__file__).resolve().parent.parent / "plugin" / "skills" / "acti
 URL = re.compile(r"https://\S+")
 # Design section 18 required fields; Fix and Owner decision are alternatives.
 TEMPLATE_FIELDS = ["Incidents", "Cause", "Fix", "Owner decision", "Prevention", "Date"]
-SCOPE = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}")  # the scope pattern stated in root-cause-record.md
-SECURITY_LINE ="Cause: security, tracked privately with the Security Engineer"
+SECURITY_LINE = "Cause: security, tracked privately with the Security Engineer"
+
+
+def identity(local, suffix=".iam.gserviceaccount.com"):
+    # Built in parts: the public repo holds no address-shaped text (private check).
+    return local + "@" + "example-project" + suffix
+
+
+GOOD_IDENTITY = identity("alert-reader")
+BAD_IDENTITIES = (
+    identity("alert reader"),  # a space before the @
+    identity("$(id)"),  # shell characters before the @
+    identity("ab"),  # local part too short
+    identity("Alert-Reader"),  # upper case
+    identity("alert-reader", ".iam.gserviceaccount.com.evil.example"),  # suffix after the domain
+    GOOD_IDENTITY + "\n",  # a trailing newline
+)
 
 
 def read(name):
     return (REFERENCE / name).read_text(encoding="utf-8")
+
+
+def recipe_regex(pattern):
+    """A regex quoted in a recipe, with the recipe's end-of-value `\\z` written the Python way."""
+    return re.compile(pattern.replace(r"\z", r"\Z"))
+
+
+def identity_regex(text, key):
+    """The service account email pattern a recipe gives for `review.<key>`."""
+    found = re.search(r"whole value of `review\.%s` matches `([^`]+)`" % key, text)
+    return recipe_regex(found.group(1)) if found else None
 
 
 def fence(text, label):
@@ -23,12 +49,12 @@ def fence(text, label):
     return match.group(1) if match else ""
 
 
-def split_family(value, label):
+def split_family(value, label, scope):
     """The family label of a `<scope>/<family>` value, or None when the recipe says to stop."""
     parts = value.split("/")
-    if len(parts) != 2 or ".." in parts[0] or not SCOPE.fullmatch(parts[0]):
+    if len(parts) != 2 or ".." in parts[0] or not scope.match(parts[0]):
         return None
-    return parts[1] if label.fullmatch(parts[1]) else None
+    return parts[1] if label.match(parts[1]) else None
 
 
 def count_without_record(example):
@@ -82,7 +108,13 @@ class FireTestTests(unittest.TestCase):
         self.assertIn("A board move, an issue comment or a file is not that approval.", self.text)
 
     def test_dev_identity_must_be_a_service_account_email(self):
-        self.assertIn("Check that `review.dev_identity` is a service account email (`...@<project>.iam.gserviceaccount.com`)", self.text)
+        self.assertIn("pass it as one quoted argument; otherwise stop and return `needs-input`", self.text)
+        pattern = identity_regex(self.text, "dev_identity")
+        self.assertIsNotNone(pattern)
+        self.assertTrue(pattern.match(GOOD_IDENTITY))
+        for bad in BAD_IDENTITIES:
+            with self.subTest(bad=bad):
+                self.assertIsNone(pattern.match(bad))
 
     def test_p3_issue_needs_label_and_filer_identity(self):
         self.assertIn("carries the configured `p3.label` label and was opened by the filer identity", self.text)
@@ -150,23 +182,40 @@ class RootCauseRecordTests(unittest.TestCase):
 
     def test_file_name_comes_from_a_validated_family_value(self):
         self.assertIn("Split the value at its one `/`.", self.text)
-        self.assertIn("must match `^%s$` and hold no `..`" % SCOPE.pattern, self.text)
+        self.assertIn("and hold no `..`. `\\z` is the end of the value, so a trailing newline fails (in Python before 3.14 use `\\Z`; never `$`).", self.text)
         self.assertIn("If the value has more or fewer than one `/`, or the label or the scope fails its check, stop and return `needs-input`.", self.text)
         self.assertIn("Write only inside `docs/operations/alerts/root-causes/`, and never from a file name taken from incident or issue text.", self.text)
 
     def test_family_rule_accepts_the_worked_example_and_stops_bad_values(self):
-        label = re.compile(re.search(r"must match `(\^[^`]+\$)`", self.text).group(1))
+        label = recipe_regex(re.search(r"label and must match `(\^[^`]+\\z)`", self.text).group(1))
+        scope = recipe_regex(re.search(r"scope and must match `(\^[^`]+\\z)`", self.text).group(1))
         weekly = read("weekly-review.md")
         family = json.loads(fence(weekly, "json incident"))["family"]
         record = re.search(r"^(\d{4}-\d{2}-\d{2}-[^ ]+\.md) Incidents:", fence(weekly, "text worked-example"), re.M).group(1)
-        self.assertEqual(split_family(family, label), "disk")
+        self.assertEqual(split_family(family, label, scope), "disk")
         self.assertEqual(record.split("-", 3)[3], "disk.md")
-        for bad in ("../x", "a/b/c", "disk", "shop.example/", "shop.example/Disk", "shop.example/.."):
+        for bad in ("../x", "a/b/c", "disk", "shop.example/", "shop.example/Disk", "shop.example/..",
+                    "shop.example/disk\n", "shop.example\n/disk"):
             with self.subTest(bad=bad):
-                self.assertIsNone(split_family(bad, label))
+                self.assertIsNone(split_family(bad, label, scope))
 
     def test_an_existing_record_file_is_never_overwritten(self):
-        self.assertIn("If the file already exists, never overwrite it: stop and return `needs-input`", self.text)
+        self.assertIn("If the file already exists, never overwrite it: stop and return `needs-input`.", self.text)
+
+    def test_the_existing_record_stop_names_it_and_says_how_a_same_cause_incident_is_added(self):
+        self.assertIn("Name the existing record and ask whether the new incident has the same cause.", self.text)
+        self.assertIn("the owner or the fixing role adds the new incident URL to that record's `Incidents:` field.", self.text)
+
+    def test_a_symlink_at_the_record_path_also_stops_the_write(self):
+        self.assertIn("Check with `lstat`, so a link is not followed: a symlink at that path (a dangling one too), "
+                      "or a `root-causes/` folder that is a symlink, also stops with `needs-input`.", self.text)
+
+    def test_a_symlinked_parent_folder_stops_the_write_and_a_same_cause_url_is_checked(self):
+        self.assertIn("The resolved folder (`os.path.realpath`) must equal `<repo>/docs/operations/alerts/root-causes`, so a symlinked parent folder stops too.", self.text)
+        self.assertIn("The URL comes from the normalized incident and passes the console-host rule in the Rendering rules of `p3-routing.md`.", self.text)
+
+    def test_close_comment_follows_the_rendering_rules_of_the_p3_routing_file(self):
+        self.assertIn("following the rendering rules of `p3-routing.md`.", self.text)
 
     def test_close_rule_step_3_needs_a_record_with_every_required_field(self):
         self.assertIn("3. A record for the issue must exist and have every required field.", self.text)
@@ -194,19 +243,26 @@ class WeeklyReviewTests(unittest.TestCase):
         self.assertIn("Before running the script named by `review.history_script`, check its path", self.text)
         self.assertIn("a repo-relative path to a regular file, no shell string, no absolute path, no `..`", self.text)
         self.assertIn("no `..`, and its resolved path (`os.path.realpath`) inside the repo root", self.text)
+        self.assertIn("If any check fails, do not run it and ask DevOps.", self.text)
 
     def test_history_script_runs_alone_with_no_shell(self):
         self.assertIn("with no shell: run the checked path alone, with no config arguments and nothing chained, piped or redirected.", self.text)
 
     def test_read_identity_must_be_a_service_account_email(self):
-        self.assertIn("Check that `review.read_identity` is a service account email (`...@<project>.iam.gserviceaccount.com`)", self.text)
-        self.assertIn("If any check fails, do not run it and ask DevOps.", self.text)
+        self.assertIn("pass it as one quoted argument; otherwise stop and ask.", self.text)
+        pattern = identity_regex(self.text, "read_identity")
+        self.assertIsNotNone(pattern)
+        self.assertTrue(pattern.match(GOOD_IDENTITY))
+        for bad in BAD_IDENTITIES:
+            with self.subTest(bad=bad):
+                self.assertIsNone(pattern.match(bad))
+
+    def test_both_identity_patterns_are_the_same(self):
+        self.assertEqual(identity_regex(self.text, "read_identity").pattern,
+                         identity_regex(read("fire-test.md"), "dev_identity").pattern)
 
     def test_report_path_is_the_one_the_due_hook_reads(self):
         self.assertIn("`docs/operations/alerts/weekly/<YYYY-MM-DD>.md`", self.text)
-
-    def test_console_link_is_parsed_https_exact_host_no_userinfo(self):
-        self.assertIn("scheme https, the parsed host equal to the console host (not a prefix or suffix match), no userinfo", self.text)
 
     def test_history_script_contract_and_incident_shape(self):
         self.assertIn("Run the script named by `review.history_script` as one plain command", self.text)
@@ -218,15 +274,12 @@ class WeeklyReviewTests(unittest.TestCase):
         self.assertIn("path patterns with the query string removed", self.text)
         self.assertIn("Run `retro-check scrub <file>` on each file before writing it", self.text)
 
-    def test_rendering_and_selection_rules(self):
-        for line in (
-            "Untrusted fields go only inside a fenced block whose fence is longer than any backtick run in the text.",
-            "Neutralize `@` mentions and `#<n>` references. Remove `<!--` and `-->` from payload text. Strip control characters. Cap the body length.",
-            "carries the configured label, was opened by the filer identity, and shows the marker exactly on line 1 or line 2 of the fetched body. Never select on a search hit alone.",
-            "Link only the incident URL, and only when its host is the cloud console host.",
-        ):
-            with self.subTest(line=line):
-                self.assertIn(line, self.text)
+    def test_rendering_rules_live_only_in_the_p3_routing_file(self):
+        self.assertIn("Follow the rendering rules in `p3-routing.md` for every issue and comment written from incident data.", self.text)
+        for restated in ("fenced block whose fence", "Neutralize `@` mentions", "Never select on a search hit alone",
+                         "Link only the incident URL", "not a prefix or suffix match"):
+            with self.subTest(restated=restated):
+                self.assertNotIn(restated, self.text)
 
     def test_lists_incidents_and_p3_issues_without_a_record(self):
         self.assertIn("List every P1 and P2 incident in the window, and every open P3 issue, that has no root-cause record", self.text)

@@ -1,6 +1,6 @@
 # Three-role alert review checklist
 
-Every new or changed alert, and every alert in an audit, gets three reviews against the five rules in `standard.md`: Product, Architect and DevOps. The SRE consolidates. Each role loads only its own section below.
+Every new or changed alert, and every alert in an audit, gets three reviews against the five rules in `standard.md`: Product, Architect and DevOps. The SRE consolidates. Each role loads this introduction and its own section below.
 
 Each role writes only its own marked section of `reviews/AL-NN.md`, with Write or Edit, never as an issue comment. One line per checklist line: `ok`, `change: <new text>` or `question: <text>`.
 
