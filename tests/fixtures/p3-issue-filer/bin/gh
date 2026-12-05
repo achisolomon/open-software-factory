@@ -9,6 +9,7 @@ State lives in $FAKE_STATE (issues.json is the open issue list).
 """
 import json
 import os
+import re
 import sys
 
 STATE = os.environ["FAKE_STATE"]
@@ -41,14 +42,22 @@ def load_issues():
         return json.load(handle)
 
 
+def save_issues(issues):
+    with open(path("issues.json"), "w", encoding="utf-8") as handle:
+        json.dump(issues, handle)
+
+
 if tuple(ARGV[:2]) not in ALLOWED:
     refuse("verb outside the allowed set")
 if any(arg in ("close", "closed", "PATCH") for arg in ARGV):
     refuse("close, closed or PATCH in argv")
 for position, arg in enumerate(ARGV):
-    if arg.startswith("--state") and not (arg == "--state" and ARGV[:2] == ["issue", "list"]
-                                          and ARGV[position + 1:position + 2] == ["open"]):
-        refuse("--state outside issue list --state open")
+    # -s is the short form of --state; --edit-last and --delete-last change an existing comment.
+    if (arg.startswith("--state") or re.match(r"-s($|[^-])", arg)) and not (
+            arg == "--state" and ARGV[:2] == ["issue", "list"] and ARGV[position + 1:position + 2] == ["open"]):
+        refuse("--state or -s outside issue list --state open")
+    if arg in ("--edit-last", "--delete-last"):
+        refuse(arg + " changes an existing comment")
 
 body = None
 if option("--body-file"):
@@ -66,9 +75,17 @@ elif verb == ("issue", "create"):
     issues = load_issues()
     number = max([issue["number"] for issue in issues] + [100]) + 1
     issues.append({"number": number, "body": body, "author": {"login": os.environ["FAKE_LOGIN"]},
-                   "labels": [{"name": option("--label")}]})
-    with open(path("issues.json"), "w", encoding="utf-8") as handle:
-        json.dump(issues, handle)
+                   "labels": [{"name": option("--label")}], "comments": []})
+    save_issues(issues)
     print("https://github.com/example-org/example-project/issues/%d" % number)
+elif verb == ("issue", "comment"):
+    issues = load_issues()
+    for issue in issues:
+        if str(issue["number"]) == ARGV[2]:
+            issue.setdefault("comments", []).append({"author": {"login": os.environ["FAKE_LOGIN"]}, "body": body})
+    save_issues(issues)
+elif verb == ("issue", "view"):
+    issue = next(i for i in load_issues() if str(i["number"]) == ARGV[2])
+    print(json.dumps({"body": issue["body"], "comments": issue.get("comments", [])}))
 elif verb == ("label", "list"):
     print(json.dumps([{"name": name} for name in os.environ.get("FAKE_LABELS", "").split(",") if name]))

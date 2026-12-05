@@ -25,7 +25,7 @@ FIXTURES = ROOT / "tests" / "fixtures" / "p3-issue-filer"
 FAKE_GH = FIXTURES / "bin" / "gh"
 
 LOGIN = "app/github-actions"
-LABEL = "alert-p3"
+LABEL = "p3-alert"
 P3_POLICY = "Disk usage high on shop.example"
 FAMILY_MARKER = "<!-- alert-family: prod/disk -->"
 NEEDS_TOOLS = unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "jq and bash are required")
@@ -65,9 +65,13 @@ def free_text(data):
 
 class FilerHarness(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.base = Path(self._tmp.name).resolve()
+        self.fresh_state()
+
+    def fresh_state(self):
+        """A new temp dir with an empty issue list, for the setUp and for subTest loops."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
         self.state = self.base / "state"
         self.state.mkdir()
         (self.base / "home").mkdir()
@@ -95,6 +99,7 @@ class FilerHarness(unittest.TestCase):
             "P3_TODAY": "2026-12-05",
         }
         run_env.update(env or {})
+        run_env = {name: value for name, value in run_env.items() if value is not None}
         result = subprocess.run([shutil.which("bash"), str(SCRIPT)], capture_output=True, text=True, env=run_env)
         self.assertFalse((self.state / "violations.txt").exists(), "the strict fake gh refused a call")
         return result
@@ -199,41 +204,131 @@ class IncidentRoutingTests(FilerHarness):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.acks(), [])
 
+    def test_a_failed_comment_on_a_repeat_leaves_the_message_unacked_and_fails_the_run(self):
+        result = self.run_filer([payload("incident-p3-open.json")], issues=[p3_issue(7)],
+                                env={"FAKE_GH_FAIL": "issue comment"})
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.acks(), [])
+
+    def test_a_family_with_a_trailing_newline_is_unreadable_not_filed(self):
+        self.run_filer([incident(policy_user_labels={"family": "disk\n", "priority": "p3"})])
+
+        titles = [call["argv"][call["argv"].index("--title") + 1] for call in self.creates()]
+        self.assertEqual(titles, ["[P3] filer could not read messages (2026-12-05)"])
+
+    def test_the_default_label_is_p3_alert(self):
+        self.run_filer([payload("incident-p3-open.json")], env={"P3_LABEL": None})
+
+        call = self.creates()[0]["argv"]
+        self.assertEqual(call[call.index("--label") + 1], "p3-alert")
+
 
 @NEEDS_TOOLS
 class BudgetRoutingTests(FilerHarness):
     MONTH_KEY = key_marker("budget:2026-12")
+    MONTH_FAMILY = "<!-- alert-family: prod/_budget -->"
 
-    def month_issue(self):
-        return seeded_issue(9, "\n".join([self.MONTH_KEY, "<!-- alert-family: prod/budget -->", "text"]))
+    def month_issue(self, posted="a80", comments=()):
+        body = "\n".join([self.MONTH_KEY, self.MONTH_FAMILY, "<!-- budget-threshold: %s -->" % posted, "text"])
+        return dict(seeded_issue(9, body), comments=list(comments))
+
+    def budget(self, actual=None, forecast=None):
+        message = payload("budget-80.json")
+        message.pop("alertThresholdExceeded")
+        if actual is not None:
+            message["alertThresholdExceeded"] = actual
+        if forecast is not None:
+            message["forecastThresholdExceeded"] = forecast
+        return message
 
     def test_budget_80_percent_files_the_month_issue(self):
         self.run_filer([payload("budget-80.json")])
 
         body_lines = self.only_create_body().splitlines()
-        self.assertEqual(body_lines[:2], [self.MONTH_KEY, "<!-- alert-family: prod/budget -->"])
+        self.assertEqual(body_lines[:3], [self.MONTH_KEY, self.MONTH_FAMILY, "<!-- budget-threshold: a80 -->"])
         self.assertIn("[P3] budget 2026-12 (prod)", self.creates()[0]["argv"])
 
-    def test_budget_100_percent_comments_on_the_month_issue(self):
-        self.run_filer([payload("budget-100.json")], issues=[self.month_issue()])
+    def test_budget_100_percent_comments_when_the_threshold_is_higher_than_posted(self):
+        self.run_filer([payload("budget-100.json")], issues=[self.month_issue("a80")])
 
         self.assertEqual(self.creates(), [])
         self.assertEqual(self.comments()[0]["argv"][2], "9")
+        self.assertEqual(self.comments()[0]["body"].splitlines()[0], "<!-- budget-threshold: a100 -->")
         self.assertIn("100 percent", self.comments()[0]["body"])
 
-    def test_budget_forecast_comments_on_the_month_issue(self):
-        self.run_filer([payload("budget-forecast.json")], issues=[self.month_issue()])
+    def test_budget_forecast_comments_when_no_forecast_was_posted(self):
+        self.run_filer([payload("budget-forecast.json")], issues=[self.month_issue("a80")])
 
         self.assertEqual(self.creates(), [])
-        self.assertIn("forecast", self.comments()[0]["body"])
+        self.assertEqual(self.comments()[0]["body"].splitlines()[0], "<!-- budget-threshold: f100 -->")
 
-    def test_budget_below_80_percent_files_nothing(self):
-        low = payload("budget-80.json")
-        low["alertThresholdExceeded"] = 0.5
-        self.run_filer([low])
+    def test_a_repeat_at_the_same_threshold_is_acked_without_a_comment(self):
+        self.run_filer([payload("budget-80.json")], issues=[self.month_issue("a80")])
 
         self.assertEqual(self.creates() + self.comments(), [])
         self.assertEqual(self.acks(), ["ack-0"])
+
+    def test_a_lower_threshold_than_the_posted_one_is_acked_without_a_comment(self):
+        posted = [{"author": {"login": LOGIN}, "body": "<!-- budget-threshold: a100 -->\ntext"}]
+        self.run_filer([payload("budget-80.json")], issues=[self.month_issue("a80", posted)])
+
+        self.assertEqual(self.comments(), [])
+        self.assertEqual(self.acks(), ["ack-0"])
+
+    def test_a_threshold_marker_in_someone_elses_comment_does_not_count(self):
+        forged = [{"author": {"login": "someone-else"}, "body": "<!-- budget-threshold: a100 -->"}]
+        self.run_filer([payload("budget-100.json")], issues=[self.month_issue("a80", forged)])
+
+        self.assertEqual(len(self.comments()), 1)
+
+    def test_a_batch_of_repeats_files_one_issue_and_no_comment(self):
+        self.run_filer([payload("budget-80.json")] * 3)
+
+        self.assertEqual(len(self.creates()), 1)
+        self.assertEqual(self.comments(), [])
+        self.assertEqual(self.acks(), ["ack-0", "ack-1", "ack-2"])
+
+    def test_a_status_message_without_a_threshold_is_acked_and_is_not_garbage(self):
+        result = self.run_filer([self.budget(), self.budget()])
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.creates() + self.comments(), [])
+        self.assertEqual(self.acks(), ["ack-0", "ack-1"])
+
+    def test_a_crossed_forecast_files_even_when_the_actual_value_is_under_80_percent(self):
+        self.run_filer([self.budget(actual=0.5, forecast=1.0)])
+
+        self.assertIn("<!-- budget-threshold: f100 -->", self.only_create_body())
+
+    def test_budget_100_percent_with_no_month_issue_creates_it(self):
+        self.run_filer([payload("budget-100.json")])
+
+        self.assertIn("<!-- budget-threshold: a100 -->", self.only_create_body())
+
+    def test_budget_forecast_with_no_month_issue_creates_it(self):
+        self.run_filer([payload("budget-forecast.json")])
+
+        self.assertIn("<!-- budget-threshold: f100 -->", self.only_create_body())
+
+    def test_actual_under_80_percent_and_no_forecast_files_nothing(self):
+        self.run_filer([self.budget(actual=0.5)])
+
+        self.assertEqual(self.creates() + self.comments(), [])
+        self.assertEqual(self.acks(), ["ack-0"])
+
+    def test_a_huge_ratio_is_clamped_and_never_reaches_bash_arithmetic(self):
+        result = self.run_filer([self.budget(actual=1e20)])
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("too great", result.stderr)
+        self.assertIn("<!-- budget-threshold: a1000 -->", self.only_create_body())
+
+    def test_a_p2_incident_of_family_budget_never_touches_the_month_issue(self):
+        other = incident("incident-p2-open.json", policy_user_labels={"family": "budget", "priority": "p2"})
+        self.run_filer([other], issues=[self.month_issue("a80")])
+
+        self.assertEqual(self.creates() + self.comments(), [])
 
 
 @NEEDS_TOOLS
@@ -286,7 +381,7 @@ class UntrustedPayloadTests(FilerHarness):
     def test_no_payload_string_reaches_a_command_line(self):
         for name in ["incident-p3-open.json", "incident-p2-open.json", "budget-80.json", *self.HOSTILE]:
             with self.subTest(name):
-                self.setUp()
+                self.fresh_state()
                 data = payload(name)
                 self.run_filer([data], issues=[p3_issue(7)] if name == "incident-p2-open.json" else None)
 
@@ -338,6 +433,27 @@ class UntrustedPayloadTests(FilerHarness):
 
         self.assertLess(len(self.only_create_body()), 3500)
 
+    def test_the_cap_holds_after_escaping(self):
+        self.run_filer([incident(summary="@" * 5000)])
+
+        self.assertLess(len(self.only_create_body()), 3500)
+
+    def test_a_message_of_many_documents_is_unreadable_and_never_rendered(self):
+        one = json.dumps(payload("incident-p3-open.json"))
+        self.run_filer([(one + "\n") * 30])
+
+        titles = [call["argv"][call["argv"].index("--title") + 1] for call in self.creates()]
+        self.assertEqual(titles, ["[P3] filer could not read messages (2026-12-05)"])
+        self.assertEqual(self.acks(), ["ack-0"])
+
+    def test_line_and_paragraph_separators_and_soft_invisibles_are_stripped(self):
+        self.run_filer([incident(summary="a b c﻿d­e؜f")])
+
+        body = self.only_create_body()
+        for char in "  ﻿­؜":
+            self.assertNotIn(char, body)
+        self.assertIn("abcdef", body)
+
     def test_non_console_incident_url_is_not_linked(self):
         self.run_filer([payload("hostile-url.json")])
 
@@ -361,7 +477,7 @@ class UntrustedPayloadTests(FilerHarness):
         }
         for name, issue in cases.items():
             with self.subTest(name):
-                self.setUp()
+                self.fresh_state()
                 self.run_filer([payload("incident-p3-open.json")], issues=[issue])
 
                 self.assertEqual(len(self.creates()), 1)
@@ -400,9 +516,21 @@ class StrictFakeGhTests(unittest.TestCase):
 
     def test_refuses_state_except_issue_list_state_open(self):
         for args in (("issue", "list", "--state", "closed"), ("issue", "list", "--state=open"),
-                     ("issue", "list", "--state", "all"), ("issue", "comment", "1", "--state", "open")):
+                     ("issue", "list", "--state", "all"), ("issue", "comment", "1", "--state", "open"),
+                     ("issue", "list", "-s", "all"), ("issue", "list", "-sall"), ("issue", "list", "-s", "open")):
             with self.subTest(args):
                 self.assertEqual(self.gh(*args).returncode, 99)
+
+    def test_refuses_flags_that_change_an_existing_comment(self):
+        for flag in ("--edit-last", "--delete-last"):
+            with self.subTest(flag):
+                self.assertEqual(self.gh("issue", "comment", "1", flag).returncode, 99)
+
+    def test_allows_issue_view_and_label_calls(self):
+        (self.state / "issues.json").write_text(json.dumps([seeded_issue(1, "text")]), encoding="utf-8")
+
+        self.assertEqual(self.gh("issue", "view", "1", "--json", "body,comments").returncode, 0)
+        self.assertEqual(self.gh("label", "list", "--search", "x").returncode, 0)
 
     def test_allows_issue_list_state_open(self):
         self.assertEqual(self.gh("issue", "list", "--state", "open").returncode, 0)
@@ -417,8 +545,23 @@ class TemplateTextTests(unittest.TestCase):
         self.code = [line for line in self.text.splitlines() if not line.lstrip().startswith("#")]
 
     def test_template_has_no_gh_api_and_no_issue_edit_or_close(self):
-        for forbidden in ("gh api", "issue edit", "issue close", "PATCH", "--method", " -X "):
+        for forbidden in ("gh api", "issue edit", "issue close", "PATCH", "--method", " -X ",
+                          "--edit-last", "--delete-last"):
             self.assertNotIn(forbidden, self.text)
+
+    def test_template_never_uses_the_short_state_flag_on_gh(self):
+        gh_lines = [line for line in self.code if re.search(r"\bgh ", line)]
+
+        self.assertTrue(gh_lines)
+        for line in gh_lines:
+            self.assertNotRegex(line, r"\s-s(\s|$)")
+
+    def test_template_holds_no_raw_invisible_characters(self):
+        for char in ("​", "‌", "‍", "﻿", " ", " "):
+            self.assertNotIn(char, self.text)
+
+    def test_template_default_label_is_p3_alert(self):
+        self.assertIn('P3_LABEL="${P3_LABEL:-p3-alert}"', self.text)
 
     def test_template_calls_only_the_allowed_gh_verbs(self):
         used = {(m.group(1), m.group(2)) for line in self.code for m in re.finditer(r"\bgh (\w+) (\w+)", line)}
@@ -432,11 +575,18 @@ class TemplateTextTests(unittest.TestCase):
         self.assertEqual([s.split()[-1] for s in states], ["open"])
 
     def test_template_header_lists_the_iam_rules(self):
-        header = "\n".join(line for line in self.text.splitlines()[:60] if line.startswith("#"))
+        header_lines = []
+        for line in self.text.splitlines()[1:]:
+            if not line.startswith("#"):
+                break
+            header_lines.append(line)
+        header = "\n".join(header_lines)
 
         for rule in ("Topic publisher", "roles/pubsub.publisher", "allUsers", "allAuthenticatedUsers",
                      "Subscriber", "roles/pubsub.subscriber", "Workload identity federation",
-                     "attribute condition", "never a key file", "issues: write and contents: read"):
+                     "attribute condition", "never a key file", "issues: write and contents: read",
+                     "assertion.repository", "assertion.ref", "600 seconds", "oldest unacked",
+                     "shares the filer's GitHub", "gh issue list --app github-actions"):
             self.assertIn(rule, header)
 
     def test_template_has_no_ids_and_reads_its_settings_from_the_environment(self):
@@ -487,6 +637,20 @@ class WorkflowTests(unittest.TestCase):
 
     def test_has_a_concurrency_group_that_does_not_cancel_a_running_filer(self):
         self.assertEqual(sorted(self.block("concurrency")), ["cancel-in-progress: false", "group: p3-issue-filer"])
+
+    def test_every_action_is_pinned_to_a_full_commit_sha(self):
+        raw = WORKFLOW.read_text(encoding="utf-8")
+        uses = re.findall(r"^\s*- uses: (\S+)(.*)$", raw, re.MULTILINE)
+
+        self.assertGreaterEqual(len(uses), 2)
+        for reference, rest in uses:
+            with self.subTest(reference):
+                self.assertRegex(reference, r"@[0-9a-f]{40}$")
+                self.assertRegex(rest, r"#\s*v\d")
+
+    def test_runner_is_pinned_and_checkout_keeps_no_credentials(self):
+        self.assertIn("runs-on: ubuntu-24.04", self.code)
+        self.assertIn("persist-credentials: false", self.code)
 
     def test_no_key_file_secret_and_no_personal_token(self):
         for forbidden in ("credentials_json", "GOOGLE_APPLICATION_CREDENTIALS", "secrets.", "PAT", "pull_request_target"):

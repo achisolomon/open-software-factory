@@ -3,15 +3,18 @@
 #
 # What it does: pulls a batch of messages from a Pub/Sub subscription and files GitHub issues
 # for P3 alerts. One issue per policy, a comment on every repeat, a comment when the incident
-# closes. Closing is a human step, never the filer's: a root cause record must be linked first.
+# closes. Closing is never the filer's: a root cause record must be linked first, and then the
+# SRE does it (see the handoff contract section 5).
 #
 # Environment (no ids live in this file):
 #   P3_REPO              owner/repo that receives the issues (example: example-org/example-project)
 #   P3_SUBSCRIPTION      Pub/Sub subscription name or full path the filer pulls from
 #   P3_FILER_LOGIN       GitHub login the filer's token opens issues as; only issues opened by
-#                        this login are ever selected (check it with a first run of the issue list)
+#                        this login are ever selected. Check the value on a first run with
+#                        gh issue list --app github-actions --json author (a wrong value fails
+#                        safe, but every repeat then opens a new issue, up to MAX_ISSUES per run)
 #   ALERT_SCOPE_SUFFIX   scope text used in titles and in the family marker (example: prod)
-#   P3_LABEL             label every filer issue carries (default: alert-p3)
+#   P3_LABEL             label every filer issue carries (default: p3-alert, the p3.label default of config.json)
 #   MAX_ISSUES           new issues per run; the rest stay unacked and one summary issue is filed (default: 5)
 #   PULL_LIMIT           messages pulled per run (default: 50)
 #   BODY_MAX             characters of untrusted text kept in one body (default: 3000)
@@ -31,14 +34,23 @@
 #   Subscriber: only the filer service account holds roles/pubsub.subscriber, on the
 #     subscription, not on the project.
 #   Workload identity federation: CI signs in to Google Cloud through a workload identity pool
-#     provider, never a key file. The provider has an attribute condition that pins
-#     assertion.repository to your repo, and only the filer service account trusts it
-#     (roles/iam.workloadIdentityUser).
+#     provider, never a key file. The provider has an attribute condition that pins both
+#     assertion.repository to your repo and assertion.ref to the default branch (a workflow
+#     pushed on another branch must not sign in), and only the filer service account trusts
+#     it (roles/iam.workloadIdentityUser).
 #   Workflow: triggers are schedule and workflow_dispatch only, never pull_request or
 #     pull_request_target; permissions are issues: write and contents: read; a concurrency
 #     group stops two runs racing. See p3-issue-filer.workflow.yml.
-# Residual risk: whoever can publish to the topic can add comments or open issues, up to
-# MAX_ISSUES per run. The filer cannot close an issue, so a forged message cannot hide a real one.
+# Residual risk: whoever can publish to the topic can add comments (up to PULL_LIMIT per run) or
+# open issues (up to MAX_ISSUES per run). The filer cannot close an issue, so a forged message
+# cannot hide a real one.
+# Operations: set the subscription ack deadline to 600 seconds (a run makes several gh calls per
+# message, and a late ack brings the message back as a duplicate comment). Alert on the
+# subscription's oldest unacked message age: a red run only emails the last editor of the
+# schedule, and scheduled workflows of a quiet public repo are disabled after 60 days.
+# Identity: every workflow of the repo that uses the default token shares the filer's GitHub
+# login. No other workflow may open issues from untrusted text with it, or give the filer its
+# own GitHub App identity.
 #
 # Rules this script keeps: payload text goes only through files, never onto a command line;
 # an existing issue is selected only when it has the label, was opened by P3_FILER_LOGIN and
@@ -54,7 +66,7 @@ set -euo pipefail
 : "${P3_SUBSCRIPTION:?set P3_SUBSCRIPTION}"
 : "${P3_FILER_LOGIN:?set P3_FILER_LOGIN}"
 : "${ALERT_SCOPE_SUFFIX:?set ALERT_SCOPE_SUFFIX}"
-P3_LABEL="${P3_LABEL:-alert-p3}"
+P3_LABEL="${P3_LABEL:-p3-alert}"
 MAX_ISSUES="${MAX_ISSUES:-5}"
 PULL_LIMIT="${PULL_LIMIT:-50}"
 BODY_MAX="${BODY_MAX:-3000}"
@@ -80,14 +92,21 @@ trap 'rm -rf "$work"' EXIT
 
 read -r -d '' JQ_LIB <<'JQ' || true
 def keep: . == 10 or (. >= 32 and . != 127 and (. < 128 or . > 159)
-  and ((. >= 8203 and . <= 8207) | not) and ((. >= 8234 and . <= 8238) | not) and ((. >= 8294 and . <= 8297) | not));
+  and ((. >= 8203 and . <= 8207) | not) and ((. >= 8232 and . <= 8238) | not) and ((. >= 8294 and . <= 8297) | not)
+  and (. != 173 and . != 1564 and . != 65279));
 def ctrl: explode | map(select(keep)) | implode;
 def nocomments: if test("<!--|-->") then gsub("<!--|-->"; "") | nocomments else . end;
-def neutral: gsub("@"; "@​") | gsub("#"; "#​");
+# Why an escape and not the character: a copy that loses the invisible character would silently
+# stop neutralizing mentions and issue references.
+def zwsp: [8203] | implode;
+def neutral: gsub("@"; "@" + zwsp) | gsub("#"; "#" + zwsp);
 def field($v): ($v // "" | if type == "string" or type == "number" then tostring else "" end | ctrl | nocomments);
 def fence($t): ([$t | match("`+"; "g") | .length] | max // 0) as $run | ([$run + 1, 3] | max) as $n | ("`" * $n);
-def block($t): ($t | .[0:$max] | neutral) as $n | fence($n) as $f | $f + "\n" + $n + "\n" + $f;
+# The cap applies to the escaped text, so the body stays near $max whatever the text holds.
+def block($t): ($t | neutral | .[0:$max]) as $n | fence($n) as $f | $f + "\n" + $n + "\n" + $f;
 def token($v; $re): ($v | type == "string" and test($re));
+# A ratio as a whole percent, clamped to 0..1000 so a huge value never reaches bash arithmetic.
+def percent($v): if ($v | type) == "number" then ([[$v * 100, 0] | max, 1000] | min | round) else null end;
 JQ
 
 read -r -d '' JQ_META <<'JQ' || true
@@ -97,10 +116,12 @@ if (.incident | type) == "object" then
      and token($l.family; "^[a-z0-9][a-z0-9-]{0,39}\\z") and token($l.priority; "^p[123]\\z")
   then ["incident", $l.priority, $i.state, $l.family, "-", "-"] | @tsv
   else error("shape") end
-elif (.budgetDisplayName | type == "string") and token(.costIntervalStart; "^[0-9]{4}-[0-9]{2}-")
-     and (((.alertThresholdExceeded | type) == "number") or ((.forecastThresholdExceeded | type) == "number"))
-then ["budget", "p3", "open", "budget", .costIntervalStart[0:7],
-      (if (.alertThresholdExceeded | type) == "number" then (.alertThresholdExceeded * 100 | round | tostring) else "forecast" end)] | @tsv
+elif (.budgetDisplayName | type == "string") and token(.costIntervalStart; "^[0-9]{4}-[0-9]{2}-") then
+  # A status message with no threshold key is normal (sent several times a day): level "none".
+  # Otherwise the level is a<percent> (actual spend, from 80) or f<percent> (a crossed forecast).
+  percent(.alertThresholdExceeded) as $a | percent(.forecastThresholdExceeded) as $f
+  | ["budget", "p3", "open", "_budget", .costIntervalStart[0:7],
+     (if $a != null and $a >= 80 then "a\($a)" elif $f != null then "f\($f)" else "none" end)] | @tsv
 else error("shape") end
 JQ
 
@@ -157,26 +178,14 @@ created=0
 overflow=0
 failures=0
 
-# $1 = title, $2 = key hash, $3 = family. The body file is markers on lines 1 and 2, then the tail.
+# $1 = title, $2 = key hash, $3 = family, $4 = optional marker line for line 3.
+# The body file is the markers on lines 1 and 2 (and 3), then the tail.
 create_issue() {
   if (( created >= MAX_ISSUES )); then overflow=$((overflow + 1)); return 2; fi
-  { key_marker "$2"; family_marker "$3"; cat "$work/tail.md"; } > "$work/body.md"
+  { key_marker "$2"; family_marker "$3"; if [[ -n ${4:-} ]]; then printf '%s\n' "$4"; fi; cat "$work/tail.md"; } > "$work/body.md"
   gh issue create --repo "$P3_REPO" --label "$P3_LABEL" --title "$1" --body-file "$work/body.md" >/dev/null || return 1
   created=$((created + 1))
   list_issues || echo "p3-issue-filer: could not refresh the issue list" >&2
-}
-
-# One issue per policy: comment when it exists, else create (unless create is false).
-comment_or_create() { # $1 key hash, $2 family, $3 title, $4 header when new, $5 header when it repeats
-  local num
-  num=$(find_issue 0 "$(key_marker "$1")") || return 1
-  if [[ -n $num ]]; then
-    render_tail "$5"
-    add_comment "$num" "$work/tail.md" || return 1
-  else
-    render_tail "$4"
-    create_issue "$3" "$1" "$2"
-  fi
 }
 
 handle_incident() {
@@ -204,12 +213,39 @@ handle_incident() {
   create_issue "[P3] $family alert ($ALERT_SCOPE_SUFFIX)" "$key" "$family"
 }
 
+threshold_marker() { printf '<!-- budget-threshold: %s -->\n' "$1"; }
+
+# Highest threshold of one kind (a actual, f forecast) already posted on the month issue, or -1.
+# Only the filer's own markers count: the issue body, and comments by the filer's login.
+posted_threshold() { # $1 = a or f; reads $work/view.json
+  jq -r --arg login "$P3_FILER_LOGIN" --arg kind "$1" '
+    [(.body // ""), (.comments[]? | select(.author.login == $login) | .body // "")]
+    | map(split("\n")[] | rtrimstr("\r") | capture("^<!-- budget-threshold: " + $kind + "(?<n>[0-9]{1,4}) -->$")? | .n | tonumber)
+    | max // -1' "$work/view.json"
+}
+
+# A budget status message repeats the highest crossed threshold several times a day, so it comments
+# only when its threshold is higher than the highest one already posted. A month with no issue yet
+# gets one, whatever the threshold (the signal must not be lost).
 handle_budget() {
-  local key
-  [[ $pct == forecast ]] || (( pct >= 80 )) || return 0
+  local key num letter number top note
+  [[ $level != none ]] || return 0
+  letter=${level:0:1}
+  number=${level:1}
+  if [[ $letter == f ]]; then note="The forecast reached $number percent of the budget."; else note="The budget reached $number percent."; fi
   key=$(printf 'budget:%s' "$month" | hash16)
-  if [[ $pct == forecast ]]; then budget_note="The forecast crossed a budget threshold."; else budget_note="The budget reached $pct percent."; fi
-  comment_or_create "$key" budget "[P3] budget $month ($ALERT_SCOPE_SUFFIX)" "$budget_note" "$budget_note"
+  num=$(find_issue 0 "$(key_marker "$key")") || return 1
+  if [[ -z $num ]]; then
+    render_tail "$note"
+    create_issue "[P3] budget $month ($ALERT_SCOPE_SUFFIX)" "$key" _budget "$(threshold_marker "$level")"
+    return
+  fi
+  gh issue view "$num" --repo "$P3_REPO" --json body,comments > "$work/view.json" || return 1
+  top=$(posted_threshold "$letter") || return 1
+  (( number > top )) || return 0
+  render_tail "$note"
+  { threshold_marker "$level"; cat "$work/tail.md"; } > "$work/comment.md"
+  add_comment "$num" "$work/comment.md"
 }
 
 # Returns 0 to ack the message, 1 when the GitHub call failed, 2 to leave it unacked on purpose.
@@ -219,12 +255,15 @@ process_message() {
   ackid=$(jq -r '.ackId | strings' "$work/msg.json" 2>/dev/null) || ackid=""
   if [[ ! $ackid =~ ^[A-Za-z0-9_=+/:.-]{1,255}$ ]]; then echo "p3-issue-filer: message $1 has no usable ack id" >&2; return 2; fi
   jq -r '.message.data | strings | @base64d' "$work/msg.json" > "$work/data.json" 2>/dev/null || : > "$work/data.json"
+  # Exactly one JSON document per message: a message of many documents would be rendered, and capped, once each.
+  jq -s -c 'if length == 1 then .[0] else error("shape") end' "$work/data.json" > "$work/doc.json" 2>/dev/null &&
+    mv "$work/doc.json" "$work/data.json" || : > "$work/data.json"
   meta=$(jq -r "$JQ_LIB $JQ_META" "$work/data.json" 2>/dev/null) || meta=""
   if [[ -z $meta ]]; then
     printf '%s\n' "$ackid" >> "$work/garbage.ids"
     return 2
   fi
-  IFS=$'\t' read -r kind prio state family month pct <<< "$meta"
+  IFS=$'\t' read -r kind prio state family month level <<< "$meta"
   case $kind in
     incident) handle_incident ;;
     budget) handle_budget ;;
@@ -242,7 +281,7 @@ file_notice() { # $1 key source, $2 title, $3 text
   if [[ -n $num ]]; then
     add_comment "$num" "$work/notice.md"
   else
-    { key_marker "$key"; family_marker filer; cat "$work/notice.md"; } > "$work/notice-new.md"
+    { key_marker "$key"; family_marker _filer; cat "$work/notice.md"; } > "$work/notice-new.md"
     gh issue create --repo "$P3_REPO" --label "$P3_LABEL" --title "$2" --body-file "$work/notice-new.md" >/dev/null || return 1
     list_issues || echo "p3-issue-filer: could not refresh the issue list" >&2
   fi
