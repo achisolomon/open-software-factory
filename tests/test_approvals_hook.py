@@ -426,7 +426,8 @@ class TerraformTests(ProjectFixture):
 
     def test_a_nonprod_folder_apply_is_allowed_and_gate_stays_silent(self):
         dev = self.project / "infra" / "dev"
-        for command, cwd in ((APPLY, None), ("tofu -chdir=infra/dev apply -input=false -no-color", None),
+        for command, cwd in ((APPLY, None), (APPLY + " -auto-approve", None),
+                             ("tofu -chdir=infra/dev apply -input=false -no-color", None),
                              ("terraform apply", dev), ("terraform -chdir=./infra/dev/. apply", None)):
             with self.subTest(command=command, cwd=cwd):
                 env, calls = self.logged("tf")
@@ -477,7 +478,7 @@ class TerraformTests(ProjectFixture):
         for command in ("terraform -chdir=infra/dev destroy", "terraform -chdir=infra/dev apply -target=aws_x.y tfplan",
                         "terraform -chdir=infra/dev apply -replace=aws_x.y", "terraform -chdir=infra/dev apply -destroy tfplan",
                         "terraform -chdir=infra/dev apply -var-file=x tfplan", "terraform -chdir=infra/dev apply -var a=b",
-                        "terraform -chdir=infra/dev apply -auto-approve", "terraform -chdir=infra/dev apply -auto-approve missing",
+                        "terraform -chdir=infra/dev apply -auto-approve missing",
                         "terraform -chdir=infra/dev apply ../prod/tfplan", "terraform -chdir=infra/dev apply tfplan missing",
                         "terraform -chdir= apply", "terraform -version apply tfplan", "terraform -chdir=/etc apply",
                         "terraform -chdir=../outside apply"):
@@ -510,7 +511,8 @@ class TerraformTests(ProjectFixture):
         self.assertIsNone(self.approvals_says("terraform -chdir=infra/dev/hop/.. apply"))
 
     def test_any_saved_plan_file_asks_452(self):
-        for command in ("terraform -chdir=infra/dev apply tfplan", "terraform -chdir=infra/dev apply -auto-approve tfplan",
+        for command in ("terraform -chdir=infra/dev apply tfplan", "terraform -chdir=infra/dev apply -auto-approve x.tfplan",
+                        "terraform -chdir=infra/dev apply -auto-approve tfplan",
                         "tofu -chdir=infra/dev apply -input=false tfplan", "terraform -chdir=infra/dev apply ./tfplan",
                         "terraform -chdir=infra/dev apply missing.tfplan"):
             with self.subTest(command=command):

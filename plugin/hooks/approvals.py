@@ -27,7 +27,7 @@ from factory_scope import factory_roots
 DEADLINE_SECONDS = 5  # one wall-clock budget for every git and gh call; the hook timeout is 10
 TF_PROGRAMS = ("terraform", "tofu")
 PROGRAMS = ("gh", *TF_PROGRAMS)
-APPLY_FLAGS = {"-input=false", "-no-color", "-compact-warnings"}
+APPLY_FLAGS = {"-input=false", "-no-color", "-compact-warnings", "-auto-approve"}  # no flag changes the target
 LOCAL_BACKEND_PATHS = ("path", "workspace_dir")  # backend config keys that name a folder or file on disk
 UNTRACKED_TF_FILES = ("*.auto.tfvars", "*.auto.tfvars.json", "*_override.tf", "*_override.tf.json", "override.tf",
                       "override.tf.json")
@@ -446,7 +446,7 @@ def apply_target(words, args, cwd, root, env, deadline):
         raise Prod("the apply folder is, or sits under, a symlink")
     if not real.startswith(top + os.sep) or not os.path.isdir(real):
         raise Prod("the apply folder is not a directory inside the project")
-    for arg in args:
+    for arg in args:  # -auto-approve only skips terraform's own prompt, so it stays; a positional arg is a plan file
         if arg not in APPLY_FLAGS:
             raise Prod(f"`{arg}` is not on the allowed list for an apply (a saved plan file always asks)")
     check_terraform_dir(real)
