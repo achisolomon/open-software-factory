@@ -1,5 +1,6 @@
 """Tests for scripts/review-route (stdin JSON mode and a real git repo)."""
 
+import importlib.machinery
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "plugin" / "scripts" / "review-route"
@@ -251,7 +254,6 @@ class ReviewRouteSreTests(unittest.TestCase):
             "route not an object": {"route": []},
             "invalid json": "{not json",
             "json not an object": "[]",
-            "json nested 100000 deep": "[" * 100000,
             "repeat count over the engine limit": {"route": {"lines": ["a{99999999999}"]}},
         }
         for name, content in configs.items():
@@ -338,6 +340,39 @@ class ReviewRouteSreTests(unittest.TestCase):
     def test_config_regex_sees_only_the_first_2000_characters_of_a_line(self):
         config = self.config({"route": {"lines": ["MARK"]}})
         self.assertEqual(self.sre({"path": "a.py", "added": ["x" * 2000 + "MARK"]}, alerts_config=config), "optional")
+
+    def test_config_regex_sees_only_the_first_2000_characters_of_a_path(self):
+        config = self.config({"route": {"paths": ["MARK$"]}})
+        self.assertEqual(self.sre({"path": "x" * 2000 + "MARK", "added": ["x"]}, alerts_config=config), "optional")
+        self.assertEqual(self.sre({"path": "MARK", "added": ["x"]}, alerts_config=config), "required")
+
+    def test_config_in_the_diff_in_json_mode_runs_built_in_triggers_only(self):
+        config = self.dir / "docs" / "operations" / "alerts" / "config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"route": {"lines": ["WORKTREE_MARK"]}}))
+        changes = [{"path": "docs/operations/alerts/config.json", "added": ["{}"]},
+                   {"path": "src/a.py", "added": ["WORKTREE_MARK = 1"]}]
+        result = subprocess.run([sys.executable, str(SCRIPT), "--changes-json", "--facts", os.devnull],
+                                input=json.dumps({"changes": changes}), cwd=self.dir, capture_output=True,
+                                text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("sre: src/a.py", json.loads(result.stdout)["reasons"])
+
+    def test_deep_json_under_the_size_cap_fails_toward_review_without_a_crash(self):
+        text = "[" * 32000 + "]" * 32000  # 64000 bytes: passes the size guard and reaches json.loads
+        self.assertLess(len(text), 64 * 1024)
+        out = route_json([{"path": "src/a.py", "added": ["x"]}], alerts_config=self.config(text))
+        self.assertEqual(out["reviewers"]["sre"], "required")
+        self.assertTrue(any(r.startswith("sre: alerts config invalid: ") for r in out["reasons"]))
+
+    def test_recursion_error_while_parsing_the_config_fails_toward_review(self):
+        # Newer Pythons parse 64 KB of nesting without RecursionError, so raise it where older ones do.
+        module = types.ModuleType("review_route")
+        loader = importlib.machinery.SourceFileLoader("review_route", str(SCRIPT))
+        loader.exec_module(module)
+        with mock.patch.object(module.json, "loads", side_effect=RecursionError):
+            self.assertEqual(module.parse_alert_routes("[[[["),
+                             ([], [], ["unreadable (RecursionError)"]))
 
     def test_lint_config_allowlist_and_script_are_hard_security_triggers(self):
         facts = self.facts("- Team: security=per-epic")
@@ -430,6 +465,29 @@ class ReviewRouteGitTests(unittest.TestCase):
         self.assertNotIn("sre: src/hostile.py", out["reasons"])  # the PR's own pattern did not
         self.assertNotIn("sre: alerts config regex timed out", out["reasons"])
         self.assertEqual(out["reviewers"]["security"], "required")
+
+    def test_committed_config_edit_is_read_from_the_merge_base_not_head(self):
+        self.commit_config_on_main({"route": {"lines": ["BASE_MARK"]}})
+        config = self.repo / "docs" / "operations" / "alerts" / "config.json"
+        config.write_text(json.dumps({"route": {"lines": ["HEAD_MARK"]}}))
+        (self.repo / "src" / "head.py").write_text("HEAD_MARK = 1\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "pr edits the alerts config")
+        (self.repo / "src" / "m.py").write_text("BASE_MARK = 1\n")
+        config.write_text(json.dumps({"route": {"lines": ["WORKTREE_MARK"]}}))
+        (self.repo / "src" / "worktree.py").write_text("WORKTREE_MARK = 1\n")
+        out = self.route("main")
+        self.assertIn("sre: src/m.py", out["reasons"])
+        self.assertNotIn("sre: src/head.py", out["reasons"])
+        self.assertNotIn("sre: src/worktree.py", out["reasons"])
+
+    def test_oversize_base_config_edited_in_the_diff_is_invalid(self):
+        self.commit_config_on_main({"route": {"lines": []}, "pad": "x" * 70000})
+        config = self.repo / "docs" / "operations" / "alerts" / "config.json"
+        config.write_text("{}")
+        out = self.route()
+        self.assertTrue(any(r.startswith("sre: alerts config invalid: larger than") for r in out["reasons"]))
+        self.assertEqual(out["reviewers"]["sre"], "required")
 
     def test_config_new_in_the_diff_has_no_base_and_adds_only_built_ins(self):
         config = self.repo / "docs" / "operations" / "alerts" / "config.json"

@@ -273,8 +273,12 @@ def config_regex_hits(changes, path_patterns, line_patterns):
         return hits, True
     finally:
         if timed:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous)
+            try:
+                signal.setitimer(signal.ITIMER_REAL, 0)  # first, so the alarm cannot fire later in this block
+            except RegexBudgetExceeded:  # it fired between the loop end and here: the loop was done
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            finally:
+                signal.signal(signal.SIGALRM, previous)
     return hits, False
 
 
