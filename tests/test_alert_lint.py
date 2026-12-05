@@ -484,7 +484,7 @@ class BandingTest(unittest.TestCase):
     def test_a_no_break_space_and_a_comment_marker_hide_nothing(self):
         # Security r2 Nits 2 and 3: only ASCII white space separates words, and `--` starts a comment.
         for name, text in (
-            ("no-break space", '"c=3 AND jsonPayload.alert_level = \\"P2\\""'),
+            ("no-break space", '"c=3\u00a0AND\u00a0jsonPayload.alert_level = \\"P2\\""'),
             ("comment", r'"c=3 AND jsonPayload.alert_level = \"P2\" AND x--"'),
         ):
             with self.subTest(shape=name):
@@ -551,7 +551,7 @@ class BandingTest(unittest.TestCase):
 
     def test_a_no_break_space_inside_the_marker_clause_is_not_a_marker(self):
         # #647: only an ASCII space or tab may sit around the `=`; a regex \s would let U+00A0 through.
-        for gap in (" ", "  ", " "):
+        for gap in ("\u00a0", " \u00a0", "\u2003"):
             with self.subTest(gap=repr(gap)):
                 record = self.level('"c=3 AND jsonPayload.alert_level%s= \\"P2\\""' % gap)
                 self.assertIsNone(self.module._marker(record))
