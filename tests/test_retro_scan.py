@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -654,6 +655,126 @@ class DueTests(unittest.TestCase):
         self.session_aged(NOW - 50)
         due = self.f.run("--due")
         self.assertEqual([(d["project"], d["sessions"]) for d in due], [(self.repo, 2)])
+
+
+class PlainRepoTests(unittest.TestCase):
+    """The "projects": "all" setting: sessions of any git repo are mapped, due rows are report-only."""
+
+    def setUp(self):
+        self.f = Fixture()
+        self.home = self.f.base / "home"
+        self.web = self.f.base / "work" / "acme web"  # a space: the encoded folder name cannot be decoded back
+        (self.web / ".git").mkdir(parents=True)
+        self.home.mkdir()
+        self.f.state.mkdir()
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def setting(self, value):
+        (self.f.state / "retro-settings.json").write_text(json.dumps({"projects": value}))
+
+    def session(self, cwd, t=NOW - 60):
+        """A transcript in a folder named as Claude Code names it (every non-alphanumeric turned into a dash)."""
+        folder = self.f.projects / ("-" + re.sub(r"[^A-Za-z0-9]", "-", str(cwd)))
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"s{len(list(self.f.projects.glob('*/*.jsonl')))}.jsonl"
+        path.write_text(json.dumps(user("go", t, str(cwd))) + "\n")
+        os.utime(path, (t, t))  # the due window compares file times
+
+    def due(self, *args):
+        return self.f.run("--due", *args, HOME=str(self.home))
+
+    def two_web_sessions(self):
+        self.session(self.web)
+        self.session(str(self.web) + "/.claude/worktrees/x")
+
+    def test_the_setting_off_or_factory_leaves_plain_repos_out(self):
+        self.two_web_sessions()
+        self.assertEqual(self.due(), [])
+        self.setting("factory")
+        self.assertEqual(self.due(), [])
+        self.assertEqual(self.f.run("--discover", HOME=str(self.home)), [])
+
+    def test_all_lists_a_plain_repo_with_two_sessions_as_report_only(self):
+        self.setting("all")
+        self.two_web_sessions()
+        rows = self.due()
+        self.assertEqual([(r["project"], r["sha"], r["sessions"], r["report_only"]) for r in rows],
+                         [(str(self.web), None, 2, True)])
+
+    def test_one_session_is_not_due(self):
+        self.setting("all")
+        self.session(self.web)
+        self.assertEqual(self.due(), [])
+
+    def test_the_home_folder_and_a_folder_with_no_repo_map_to_nothing(self):
+        self.setting("all")
+        bare = self.f.base / "work" / "bare"
+        bare.mkdir()
+        for cwd in (self.home, self.home, bare, bare):
+            self.session(cwd)
+        self.assertEqual(self.due(), [])
+
+    def test_a_linked_worktree_elsewhere_maps_to_its_main_checkout(self):
+        self.setting("all")
+        linked = self.f.base / "elsewhere"
+        linked.mkdir()
+        (linked / ".git").write_text(f"gitdir: {self.web}/.git/worktrees/elsewhere\n")
+        self.session(self.web)
+        self.session(linked)
+        self.assertEqual([(r["project"], r["sessions"]) for r in self.due()], [(str(self.web), 2)])
+
+    def test_a_factory_project_inside_a_plain_repo_keeps_its_sessions(self):
+        self.setting("all")
+        inner = self.web / "tools" / "app"
+        (inner / "docs" / "factory").mkdir(parents=True)
+        (inner / "docs" / "factory" / "status.md").write_text("# Status\n")
+        self.session(inner)
+        self.session(inner)
+        self.session(self.web)
+        found = {p["project"]: p["sessions"] for p in self.f.run("--discover", HOME=str(self.home))}
+        self.assertEqual(found, {str(inner): 2, str(self.web): 1})  # the repo's own session never joins the project
+
+    def test_a_folder_above_several_repos_votes_for_the_one_it_worked_in(self):
+        self.setting("all")
+        work, other = self.f.base / "work", self.f.base / "work" / "other"
+        (other / ".git").mkdir(parents=True)
+        calls = [bash(f"b{k}", f'git -C "{self.web}" status', NOW - 50 + k, str(work)) for k in range(3)]
+        for _ in range(2):
+            self.session_rows(work, [user("go", NOW - 60, str(work)), *calls])
+        self.assertEqual([(r["project"], r["sessions"]) for r in self.due("--under", str(work))], [(str(self.web), 2)])
+
+    def session_rows(self, cwd, rows):
+        folder = self.f.projects / ("-" + re.sub(r"[^A-Za-z0-9]", "-", str(cwd)))
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"s{len(list(self.f.projects.glob('*/*.jsonl')))}.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows))
+
+    def test_under_a_repo_folder_covers_that_repo(self):
+        self.setting("all")
+        self.two_web_sessions()
+        self.assertEqual([r["project"] for r in self.due("--under", str(self.web))], [str(self.web)])
+        self.assertEqual(self.due("--under", str(self.f.base / "work" / "bare")), [])
+
+    def test_an_earlier_report_run_moves_the_window_to_its_due_json(self):
+        self.setting("all")
+        self.two_web_sessions()
+        run = self.f.state / "retros" / "2026-01-01" / "acme-web"
+        run.mkdir(parents=True)
+        listed = run / "due.json"
+        listed.write_text(json.dumps([str(self.web)]))
+        os.utime(listed, (NOW - 30, NOW - 30))  # newer than both sessions
+        self.assertEqual(self.due(), [])
+        os.utime(listed, (NOW - 3600, NOW - 3600))
+        rows = self.due()
+        self.assertEqual((rows[0]["sessions"], rows[0]["since"]), (2, iso(NOW - 3600)[:19] + "+00:00"))
+
+    def test_a_factory_row_has_no_report_only_field_and_keeps_its_origin_check(self):
+        scan = load_module()
+        with mock.patch.dict(os.environ, self.f.env()), mock.patch.object(scan, "remote_main", return_value=("abc", None)):
+            row, reason = scan.due_row(str(self.f.repo), [(None, None, str(self.f.repo), NOW)] * 2)
+        self.assertEqual((row["sha"], "report_only" in row, reason), ("abc", False, None))
 
 
 def assistant(t, cwd, text=None, *tools):

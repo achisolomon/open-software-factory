@@ -20,6 +20,12 @@ above factory projects (never the home folder or above it) counts for the projec
 tool calls; its tool-call lines are read only to find that project. Of every other session only the first lines are
 read, to learn its folder.
 
+Setting "projects" in <state>/retro-settings.json: "factory" (default) or "all". With "all", sessions of any other git
+repo are mapped too (cwd read from the transcript, never decoded from the folder name; the first folder up holding .git
+wins, a linked worktree maps to its main checkout, the walk stops before the home folder). Such a repo is report-only:
+--due lists it with "sha": null and "report_only": true once it has 2+ sessions since its last report run (24 hours
+without one), with no origin check. Factory placement always wins.
+
 Env: CLAUDE_PROJECTS_DIR (default ~/.claude/projects), SOFTWARE_FACTORY_HOME (default ~/.software-factory),
 CLAUDE_USER_SETTINGS (default ~/.claude/settings.json, read for ask rules). Stdlib only, Python 3.9+.
 """
@@ -202,10 +208,36 @@ def project_root(cwd):
     return None
 
 
+def all_projects():
+    """True when the owner opted into report-only coverage of plain git repos (retro-settings.json "projects": "all")."""
+    return overlay.settings().get("projects") == "all"
+
+
 @functools.lru_cache(maxsize=None)
-def factory_below(cwd):
-    """Main checkouts of factory projects up to BELOW_DEPTH folders under cwd. Hidden folders, node_modules and linked
-    worktrees are skipped, and so is the home folder and anything above it (too wide, and it holds private folders)."""
+def repo_root(cwd):
+    """The git repo a session's cwd belongs to, or None. A worktree suffix is stripped, then the first folder up with a
+    .git wins: a .git folder is the repo, a .git file a linked worktree mapped to its main checkout. The walk stops
+    before the home folder, so the home folder or anything above it is never a project. The folder name under
+    CLAUDE_PROJECTS_DIR is never decoded: cwd comes from the transcript."""
+    if not cwd:
+        return None
+    start, home = Path(WORKTREE.split(cwd, 1)[0]), Path.home()
+    for folder in (start, *start.parents):
+        if folder == home or folder in home.parents:
+            return None
+        main = main_checkout(folder)
+        if main:
+            return str(main)
+        if os.path.isdir(folder / ".git"):
+            return str(folder)
+    return None
+
+
+@functools.lru_cache(maxsize=None)
+def factory_below(cwd, plain=False):
+    """Main checkouts of factory projects up to BELOW_DEPTH folders under cwd, and with plain also repos holding a .git
+    folder. Hidden folders, node_modules and linked worktrees are skipped, and so is the home folder and anything above
+    it (too wide, and it holds private folders)."""
     top, home = Path(cwd), Path.home()
     if top == home or top in home.parents:
         return ()
@@ -229,7 +261,7 @@ def factory_below(cwd):
                 path = Path(entry.path)
                 if os.path.isfile(path / ".git"):  # a linked worktree counts for its main checkout, found on its own
                     continue
-                if is_factory(path):  # a project's own folders are not searched for more projects
+                if is_factory(path) or (plain and os.path.isdir(path / ".git")):  # a project's own folders are not searched
                     found.append(str(path))
                 else:
                     deeper.append(path)
@@ -276,7 +308,8 @@ def parent_project(path, cwd):
     mention, an even split between two projects, or a session that mostly worked in a folder that is no factory project
     is not counted."""
     # shortcut: the whole session counts for the winner, also its calls about a sibling; split by line if that matters
-    candidates = factory_below(cwd)
+    plain = all_projects()
+    candidates = factory_below(cwd, plain)
     if not candidates:
         return None
     named = re.compile(r"(?<![\w.-])" + json_path(cwd) + PATH_TAIL)
@@ -284,7 +317,7 @@ def parent_project(path, cwd):
     def target(p):  # the project a path under cwd is in, None for another checkout, NOWHERE when it cannot be placed
         if not p or not p.startswith(cwd + os.sep):
             return NOWHERE
-        mapped = project_root(p)  # also maps a linked worktree beside its project to that project
+        mapped = project_root(p) or (repo_root(p) if plain else None)  # also maps a linked worktree to its project
         if mapped in candidates:
             return mapped
         return None if in_checkout(p, cwd) else NOWHERE
@@ -323,13 +356,15 @@ def mtime(path):
 
 
 def main_sessions(newer_than):
-    """(path, cwd, project, mtime) for each main-session transcript of a factory project modified after newer_than."""
+    """(path, cwd, project, mtime) for each main-session transcript of a factory project modified after newer_than; with
+    the "projects": "all" setting also of any other git repo (placed last, so a factory project always wins)."""
+    plain = all_projects()
     for path in sorted(projects_dir().glob("*/*.jsonl")):
         modified = mtime(path)
         if modified is None or modified < newer_than:
             continue
         cwd = session_cwd(path)
-        root = project_root(cwd) or (cwd and parent_project(path, cwd))
+        root = project_root(cwd) or (cwd and parent_project(path, cwd)) or (plain and repo_root(cwd))
         if root:
             yield path, cwd, root, modified
 
@@ -1098,9 +1133,45 @@ def scan_floor():
 
 def scope(folder):
     """The projects a session opened in this folder covers: its own project, else the factory projects up to BELOW_DEPTH
-    folders below it (none for the home folder or above)."""
+    folders below it (none for the home folder or above). With the "projects": "all" setting plain repos count too, and
+    so does the folder's own repo."""
     root = project_root(folder)
-    return {root} if root else set(factory_below(folder))
+    if root:
+        return {root}
+    if not all_projects():
+        return set(factory_below(folder))
+    return set(factory_below(folder, True)) | {r for r in [repo_root(folder)] if r}
+
+
+def last_report_run(project):
+    """Modified time of the newest run folder's due.json that lists the project, or None."""
+    listed_at = []
+    for path in (overlay.state_dir() / overlay.RUNS_DIR).glob(f"*/*/{overlay.DUE_FILE}"):
+        try:
+            listed = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(listed, list) and project in listed:
+            listed_at.append(mtime(path) or 0)
+    return max(listed_at, default=None)
+
+
+def due_row(root, sessions):
+    """(row, None) for a project due for a retro, (None, reason) when its remote cannot be read, (None, None) when not due."""
+    if not is_factory(Path(root)):  # report-only: no remote check, the repo may have none; the launcher runs once a day
+        since = last_report_run(root) or time.time() - DAY
+        n = sum(1 for _path, _cwd, r, modified in sessions if r == root and modified >= since)
+        return ({"project": root, "sha": None, "since": iso(since), "sessions": n, "report_only": True}
+                if n >= 2 else None), None
+    sha, reason = remote_main(root)
+    if not sha:
+        return None, reason
+    last = last_retro(root)
+    if last and last.get("sha") == sha:
+        return None, None
+    since = window_start(root)
+    n = sum(1 for _path, _cwd, r, modified in sessions if r == root and modified >= since)
+    return ({"project": root, "sha": sha, "since": iso(since), "sessions": n} if n >= 2 else None), None
 
 
 def due(under=None):
@@ -1113,17 +1184,11 @@ def due(under=None):
         root = p["project"]
         if wanted is not None and root not in wanted:
             continue
-        sha, reason = remote_main(root)
-        if not sha:
+        row, reason = due_row(root, sessions)
+        if reason:
             skipped.append({"project": root, "reason": reason})
-            continue
-        last = last_retro(root)
-        if last and last.get("sha") == sha:
-            continue
-        since = window_start(root)
-        n = sum(1 for _path, _cwd, r, modified in sessions if r == root and modified >= since)
-        if n >= 2:
-            out.append({"project": root, "sha": sha, "since": iso(since), "sessions": n})
+        elif row:
+            out.append(row)
     return out, skipped
 
 
