@@ -1,8 +1,10 @@
 """Tests for plugin/scripts/alert-lint (design section 7): fixture runner, CHECKS, config, safety."""
 
 import ast
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import re
@@ -274,19 +276,32 @@ class CheckSemanticsTest(unittest.TestCase):
         self.assertNotIn("AS-5d", failing_ids(result.stdout))
 
     def test_the_family_checks_are_linear_in_the_number_of_records(self):
+        # Counts reads of record.tier, the work unit of a family scan, so no clock is involved (#578):
+        # filtering the family per call reads it about COUNT squared times, the index about 2 * COUNT.
         module = load_module()
+        count = 2000
         text = "".join(
             'resource "google_monitoring_alert_policy" "p%d" {\n  user_labels = {\n    family = "f"\n'
             '    tier = "act-now"\n  }\n}\n' % number
-            for number in range(8000)
+            for number in range(count)
         )
         records = [module.gcp_alert("a.tf", block) for block in module.parse_hcl(text).kids("resource")]
+        reads = []
+
+        class CountedRecord(module.Record):
+            @property
+            def tier(self):
+                reads.append(1)
+                return self._tier
+
+        for record in records:
+            record._tier = record.__dict__.pop("tier")
+            record.__class__ = CountedRecord
         context = module.Context(module.load_config(os.path.join(os.devnull, "absent")), records)
-        started = time.monotonic()
         for record in records:
             module._family_has_act_now(record, context)
             module._single_act_now_signal(record, context)
-        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertLessEqual(len(reads), 5 * count)
 
     def test_two_alerts_of_one_family_and_environment_with_the_same_priority_still_fail(self):
         twin = good_text().replace("shop_pages_down", "shop_pages_twin")
@@ -493,6 +508,374 @@ class SafetyTest(unittest.TestCase):
             walked = run_lint("--root", tmp, "--config", config)
         self.assertEqual((skipped.returncode, skipped.stdout), (EXIT_OK, ""))
         self.assertEqual(walked.returncode, EXIT_FAILURES)
+
+
+ALLOWLIST = "docs/operations/alerts/lint-allowlist.txt"
+CONFIG = "docs/operations/alerts/config.json"
+LINT_COPY = "scripts/alert-lint"  # where the repo vendors the lint; the base copy is read from the same path
+RESOURCE = "google_monitoring_alert_policy.shop_pages_down"
+ISSUE = "https://github.com/example/shop/issues/1"
+OTHER_ISSUE = "https://github.com/example/shop/issues/2"
+GIT_ENV = dict(
+    os.environ, GIT_AUTHOR_NAME="Tester", GIT_AUTHOR_EMAIL="tester",
+    GIT_COMMITTER_NAME="Tester", GIT_COMMITTER_EMAIL="tester",
+)
+
+
+def severity_bad():
+    return good_text().replace('severity     = "ERROR"', 'severity     = "WARNING"')  # AS-1b
+
+
+def suffix_bad():
+    return good_text().replace("(prod)", "(qa)")  # AS-2c
+
+
+def both_bad():
+    return severity_bad().replace("(prod)", "(qa)")
+
+
+def entry(check_id, number=1, url=ISSUE, resource=RESOURCE):
+    return "main.tf:%d %s %s tracked in %s" % (number, resource, check_id, url)
+
+
+def config_json(**lint):
+    return json.dumps({"version": 1, "lint": lint})
+
+
+def script_text():
+    with open(SCRIPT, encoding="utf-8") as handle:
+        return handle.read()
+
+
+class Repo:
+    """A throwaway git repository holding a vendored copy of the lint."""
+
+    def __init__(self, test):
+        tmp = tempfile.TemporaryDirectory()
+        test.addCleanup(tmp.cleanup)
+        self.path = os.path.realpath(tmp.name)
+        self.git("init", "--template=", "-q")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", self.path, *args], check=True, capture_output=True, env=GIT_ENV)
+
+    def commit(self, files, executable=()):
+        write_tree(self.path, files)
+        for name in executable:
+            os.chmod(os.path.join(self.path, name), 0o755)
+        self.git("add", "--", *files)
+        self.git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "c")
+
+    def lint(self, *args):
+        return subprocess.run(
+            [sys.executable, os.path.join(self.path, LINT_COPY), "--root", self.path, *args],
+            capture_output=True, text=True, timeout=60,
+        )
+
+
+class AllowlistTest(unittest.TestCase):
+    def lint_files(self, files, *args):
+        with tempfile.TemporaryDirectory() as tmp:
+            return run_lint("--root", write_tree(tmp, files), *args)
+
+    def test_a_listed_failure_passes(self):
+        result = self.lint_files({"main.tf": severity_bad(), ALLOWLIST: entry("AS-1b") + "\n"})
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (EXIT_OK, "", ""))
+
+    def test_an_unlisted_failure_fails(self):
+        result = self.lint_files({"main.tf": both_bad(), ALLOWLIST: entry("AS-1b") + "\n"})
+        self.assertEqual(result.returncode, EXIT_FAILURES)
+        self.assertEqual(failing_ids(result.stdout), {"AS-2c"})
+
+    def test_a_line_without_an_issue_url_fails_and_does_not_allow_the_failure(self):
+        result = self.lint_files({"main.tf": severity_bad(), ALLOWLIST: "main.tf:1 %s AS-1b no link\n" % RESOURCE})
+        self.assertEqual(result.returncode, EXIT_FAILURES)
+        self.assertIn("allowlist", result.stdout)
+        self.assertIn(" AS-1b ", result.stdout)
+
+    def test_the_issue_url_pattern_comes_from_the_config(self):
+        files = {"main.tf": severity_bad(), ALLOWLIST: entry("AS-1b") + "\n", CONFIG: config_json(issue_url=r"https://tracker\.example/\d+")}
+        self.assertEqual(self.lint_files(files).returncode, EXIT_FAILURES)
+
+    def test_a_stale_entry_fails_with_stale(self):
+        result = self.lint_files({"main.tf": good_text(), ALLOWLIST: entry("AS-1b") + "\n"})
+        self.assertEqual(result.returncode, EXIT_FAILURES)
+        self.assertIn("stale", result.stdout)
+
+    def test_comments_and_blank_lines_in_the_allowlist_are_ignored(self):
+        result = self.lint_files({"main.tf": good_text(), ALLOWLIST: "# debt\n\n   \n"})
+        self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
+
+    def test_the_line_number_is_not_part_of_the_entry_key(self):
+        result = self.lint_files({"main.tf": severity_bad(), ALLOWLIST: entry("AS-1b", number=999) + "\n"})
+        self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
+
+
+class ExtraCheckTest(unittest.TestCase):
+    FINDING = "main.tf:3 %s X-demo demo finding" % RESOURCE
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.realpath(self.tmp.name)
+
+    def tree(self, files, config=None, executable=("check.sh",)):
+        files = dict(files)
+        files.setdefault("main.tf", good_text())
+        files[CONFIG] = config_json(extra_checks=["check.sh"]) if config is None else config
+        write_tree(self.root, files)
+        for name in executable:
+            if os.path.exists(os.path.join(self.root, name)):
+                os.chmod(os.path.join(self.root, name), 0o755)
+
+    def lint(self, *args):
+        return run_lint("--root", self.root, *args)
+
+    def assert_exit_2(self, result, text=None):
+        self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""), result.stderr)
+        self.assertEqual(len(result.stderr.strip().splitlines()), 1, result.stderr)
+        if text:
+            self.assertIn(text, result.stderr)
+
+    def test_a_finding_in_the_base_format_joins_the_output(self):
+        self.tree({"check.sh": "#!/bin/sh\necho '%s'\nexit 1\n" % self.FINDING})
+        result = self.lint()
+        self.assertEqual((result.returncode, result.stdout), (EXIT_FAILURES, self.FINDING + "\n"))
+
+    def test_a_finding_in_the_base_format_can_be_allowlisted(self):
+        self.tree({"check.sh": "#!/bin/sh\necho '%s'\nexit 1\n" % self.FINDING,
+                   ALLOWLIST: entry("X-demo", number=3) + "\n"})
+        self.assertEqual((self.lint().returncode, ), (EXIT_OK,))
+
+    def test_a_stale_extra_check_entry_fails(self):
+        self.tree({"check.sh": "#!/bin/sh\nexit 0\n", ALLOWLIST: entry("X-demo", number=3) + "\n"})
+        self.assertIn("stale", self.lint().stdout)
+
+    def test_the_check_gets_an_argument_list_with_the_root_and_no_shell(self):
+        # The file name holds shell syntax: a shell would run `touch pwned`, an argv list runs the one file.
+        name = "check; touch pwned"
+        self.tree({name: "#!/bin/sh\necho \"main.tf:1 res X-arg $1 $2\"\n"},
+                  config=config_json(extra_checks=[name]), executable=(name,))
+        result = self.lint()
+        self.assertEqual(result.stdout, "main.tf:1 res X-arg --root %s\n" % self.root)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "pwned")))
+
+    def test_a_line_in_another_format_exits_2(self):
+        self.tree({"check.sh": "#!/bin/sh\necho 'all good'\n"})
+        self.assert_exit_2(self.lint())
+
+    def test_exit_2_from_the_check_exits_2(self):
+        self.tree({"check.sh": "#!/bin/sh\nexit 2\n"})
+        self.assert_exit_2(self.lint(), "exited 2")
+
+    def test_a_missing_file_exits_2(self):
+        self.tree({})
+        self.assert_exit_2(self.lint(), "not a regular file")
+
+    def test_a_directory_exits_2(self):
+        self.tree({"check.sh/inner": "x"}, executable=())
+        self.assert_exit_2(self.lint(), "not a regular file")
+
+    def test_a_named_pipe_exits_2(self):
+        self.tree({}, executable=())
+        os.mkfifo(os.path.join(self.root, "check.sh"))
+        self.assert_exit_2(self.lint(), "not a regular file")
+
+    def test_a_symlink_that_leaves_the_root_exits_2(self):
+        outside = os.path.join(self.root, "outside")
+        root = os.path.join(self.root, "root")
+        write_tree(self.root, {"outside/evil.sh": "#!/bin/sh\necho 'main.tf:1 res X-evil e'\n"})
+        os.chmod(os.path.join(outside, "evil.sh"), 0o755)
+        write_tree(root, {"main.tf": good_text(), CONFIG: config_json(extra_checks=["check.sh"])})
+        os.symlink(os.path.join(outside, "evil.sh"), os.path.join(root, "check.sh"))
+        self.assert_exit_2(run_lint("--root", root), "outside the root")
+
+    def test_an_absolute_path_and_a_dotdot_path_exit_2(self):
+        for path in ("/bin/sh", "../check.sh", "a/../../check.sh"):
+            with self.subTest(path=path):
+                self.tree({}, config=config_json(extra_checks=[path]))
+                self.assert_exit_2(self.lint())
+
+    def test_a_check_that_outlives_the_timeout_exits_2(self):
+        module = load_module()
+        module.EXTRA_CHECK_TIMEOUT = 0.3
+        self.tree({"check.sh": "#!/bin/sh\nexec sleep 30\n"})
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = module.main(["--root", self.root])
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("timed out", stderr.getvalue())
+
+    def test_the_timeout_is_120_seconds(self):
+        self.assertEqual(load_module().EXTRA_CHECK_TIMEOUT, 120)
+
+
+class BaseRefTest(unittest.TestCase):
+    def lint_commits(self, base_files, head_files, *args, base_exec=(), head_exec=()):
+        repo = Repo(self)
+        repo.commit(base_files, base_exec)
+        repo.commit(head_files, head_exec)
+        return repo.lint("--base-ref", "HEAD~1", *args)
+
+    def test_an_unknown_ref_exits_2(self):
+        repo = Repo(self)
+        repo.commit({"main.tf": good_text(), LINT_COPY: script_text()})
+        result = repo.lint("--base-ref", "no-such-ref")
+        self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""))
+        self.assertEqual(len(result.stderr.strip().splitlines()), 1)
+
+    def test_a_ref_that_starts_with_a_dash_exits_2(self):
+        repo = Repo(self)
+        repo.commit({"main.tf": good_text(), LINT_COPY: script_text()})
+        for ref in ("-x", "--upload-pack=touch pwned"):
+            with self.subTest(ref=ref):
+                result = repo.lint("--base-ref=" + ref)
+                self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""))
+                self.assertIn("--base-ref", result.stderr)
+        self.assertFalse(os.path.exists(os.path.join(repo.path, "pwned")))
+
+    def test_the_ref_is_resolved_with_verify_and_end_of_options(self):
+        self.assertIn('"rev-parse", "--verify", "--end-of-options"', script_text())
+
+    def test_a_head_config_that_adds_an_extra_check_has_no_effect(self):
+        finding = "#!/bin/sh\necho 'main.tf:3 %s X-demo demo finding'\n" % RESOURCE
+        files = {"check.sh": finding, CONFIG: config_json(extra_checks=["check.sh"])}
+        base = {"main.tf": good_text(), LINT_COPY: script_text()}
+        result = self.lint_commits(base, files, head_exec=("check.sh",))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (EXIT_OK, "", ""))
+
+    def test_a_head_config_that_loosens_the_channels_has_no_effect(self):
+        wrong_channel = good_text().replace("p2_channels", "p3_channels")
+        base = {"main.tf": wrong_channel, LINT_COPY: script_text()}
+        head = {CONFIG: config_json(channels={"p2": [r"\blocal\.p3_channels\b"]})}
+        with_head_config = Repo(self)
+        with_head_config.commit({**base, **head})
+        self.assertEqual(with_head_config.lint().returncode, EXIT_OK)
+        result = self.lint_commits(base, head)
+        self.assertEqual(result.returncode, EXIT_FAILURES)
+        self.assertEqual(failing_ids(result.stdout), {"AS-1c"})
+
+    def test_an_extra_check_of_the_base_config_runs_from_the_base_copy(self):
+        base = {
+            "main.tf": good_text(), LINT_COPY: script_text(), CONFIG: config_json(extra_checks=["check.sh"]),
+            "check.sh": "#!/bin/sh\necho 'main.tf:3 %s X-demo demo finding'\nexit 1\n" % RESOURCE,
+        }
+        result = self.lint_commits(base, {"check.sh": "#!/bin/sh\nexit 0\n"}, base_exec=("check.sh",), head_exec=("check.sh",))
+        self.assertEqual((result.returncode, result.stdout), (EXIT_FAILURES, "main.tf:3 %s X-demo demo finding\n" % RESOURCE))
+
+    def test_a_symlink_at_the_base_ref_for_an_extra_check_exits_2(self):
+        repo = Repo(self)
+        write_tree(repo.path, {"real.sh": "#!/bin/sh\nexit 0\n"})
+        os.symlink("real.sh", os.path.join(repo.path, "check.sh"))
+        repo.commit({"main.tf": good_text(), LINT_COPY: script_text(), CONFIG: config_json(extra_checks=["check.sh"]), "real.sh": "#!/bin/sh\nexit 0\n"})
+        repo.git("add", "check.sh")
+        repo.git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "link")
+        repo.commit({"note.txt": "x"})
+        result = repo.lint("--base-ref", "HEAD~1")
+        self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""))
+        self.assertIn("not a regular file", result.stderr)
+
+
+class ShrinkRuleTest(unittest.TestCase):
+    def lint_commits(self, base_files, head_files):
+        repo = Repo(self)
+        repo.commit({LINT_COPY: script_text(), **base_files})
+        repo.commit(head_files)
+        return repo.lint("--base-ref", "HEAD~1")
+
+    def test_a_smaller_allowlist_passes(self):
+        base = {"main.tf": both_bad(), ALLOWLIST: entry("AS-1b") + "\n" + entry("AS-2c") + "\n"}
+        head = {"main.tf": suffix_bad(), ALLOWLIST: entry("AS-2c") + "\n"}
+        result = self.lint_commits(base, head)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (EXIT_OK, "", ""))
+
+    def test_a_shifted_line_and_a_changed_issue_url_on_an_unchanged_entry_pass(self):
+        base = {"main.tf": severity_bad(), ALLOWLIST: entry("AS-1b", number=1) + "\n"}
+        head = {"main.tf": "# one more line\n" + severity_bad(), ALLOWLIST: entry("AS-1b", number=2, url=OTHER_ISSUE) + "\n"}
+        result = self.lint_commits(base, head)
+        self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
+
+    def test_one_entry_fixed_and_one_new_entry_of_a_known_id_fails(self):
+        base = {"main.tf": severity_bad(), ALLOWLIST: entry("AS-1b") + "\n"}
+        head = {"main.tf": suffix_bad(), ALLOWLIST: entry("AS-2c") + "\n"}
+        result = self.lint_commits(base, head)
+        self.assertEqual(result.returncode, EXIT_FAILURES)
+        self.assertIn("only shrinks", result.stdout)
+
+    def test_a_lint_present_but_no_allowlist_at_the_base_makes_any_known_id_entry_fail(self):
+        base = {"main.tf": good_text()}
+        head = {"main.tf": severity_bad(), ALLOWLIST: entry("AS-1b") + "\n"}
+        result = self.lint_commits(base, head)
+        self.assertEqual(result.returncode, EXIT_FAILURES)
+        self.assertIn("only shrinks", result.stdout)
+
+    def test_no_lint_at_the_base_skips_the_check_with_a_note(self):
+        repo = Repo(self)
+        repo.commit({"main.tf": good_text()})
+        repo.commit({"main.tf": severity_bad(), ALLOWLIST: entry("AS-1b") + "\n"})
+        write_tree(repo.path, {LINT_COPY: script_text()})
+        result = repo.lint("--base-ref", "HEAD~1")
+        self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
+        self.assertIn("note: first vendoring, shrink check skipped", result.stderr)
+
+    def test_without_a_base_ref_the_allowlist_may_grow(self):
+        repo = Repo(self)
+        repo.commit({LINT_COPY: script_text(), "main.tf": severity_bad(), ALLOWLIST: entry("AS-1b") + "\n"})
+        self.assertEqual(repo.lint().returncode, EXIT_OK)
+
+
+class ShrinkFunctionsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_module()
+
+    def key(self, check_id, resource="a.r", file="main.tf"):
+        return ((file, resource, check_id), 1)
+
+    def grown(self, head, base, known):
+        return [key for key, _ in self.module.grown_entries(head, [key for key, _ in base], known)]
+
+    def test_a_new_id_on_a_resource_with_no_base_entry_counts_as_new_and_passes(self):
+        keys = self.module.checks_keys('CHECKS = {"GCP-1": "x"}\n')
+        known = self.module.make_known(keys, [])
+        self.assertEqual(self.grown([self.key("GCP-10")], [self.key("GCP-1", resource="other.r")], known), [])
+
+    def test_an_id_only_named_in_a_comment_of_the_base_lint_is_not_known(self):
+        keys = self.module.checks_keys('# GCP-1 is planned\nCHECKS = {"AS-1a": "x"}\n')
+        self.assertEqual(keys, {"AS-1a"})
+        self.assertFalse(self.module.make_known(keys, [])("GCP-1"))
+
+    def test_a_base_lint_without_a_literal_checks_dict_raises(self):
+        for source in ("x = 1\n", "CHECKS = dict()\n", "def broken(:\n"):
+            with self.subTest(source=source):
+                with self.assertRaises(self.module.LintError):
+                    self.module.checks_keys(source)
+
+    def test_an_id_in_a_base_extra_check_is_known_by_word_bounds(self):
+        known = self.module.make_known(set(), ["echo X-demo found\n", "GCP-10 only\n"])
+        self.assertTrue(known("X-demo"))
+        self.assertTrue(known("GCP-10"))
+        self.assertFalse(known("GCP-1"))
+        self.assertFalse(known("X-dem"))
+
+    def test_an_extra_check_removed_at_head_keeps_its_ids_known(self):
+        # The base config decides which extra checks exist, so the texts come from the base ref, not from head.
+        known = self.module.make_known(set(), ["X-demo\n"])
+        self.assertEqual(self.grown([self.key("X-demo")], [], known), [self.key("X-demo")[0]])
+
+    def test_renaming_a_check_id_together_with_its_entry_fails(self):
+        known = self.module.make_known({"GCP-1"}, [])
+        self.assertEqual(self.grown([self.key("GCP-1x")], [self.key("GCP-1")], known), [self.key("GCP-1x")[0]])
+
+    def test_a_genuinely_new_id_on_a_resource_with_a_base_entry_fails(self):
+        known = self.module.make_known({"GCP-1"}, [])
+        self.assertEqual(self.grown([self.key("GCP-1"), self.key("AS-99")], [self.key("GCP-1")], known), [self.key("AS-99")[0]])
+
+    def test_fewer_entries_and_equal_entries_pass(self):
+        known = self.module.make_known({"GCP-1", "AS-1a"}, [])
+        base = [self.key("GCP-1"), self.key("AS-1a")]
+        self.assertEqual(self.grown(base[:1], base, known), [])
+        self.assertEqual(self.grown(base, base, known), [])
 
 
 if __name__ == "__main__":
