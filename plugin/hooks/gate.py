@@ -3,7 +3,7 @@
 Asks before irreversible, external or locally destructive commands (contract
 rules 9.7 and 9.12) and denies shell file writes by factory subagents (rule
 9.12). The Product Manager and Project Manager may run only `gh` from the
-shell. It never answers allow (only approvals.py may), so the user's own
+shell. It never answers allow (only approvals.py and approval_ledger.py may), so the user's own
 permission rules still decide everything it does not flag. When unsure, it asks.
 """
 
