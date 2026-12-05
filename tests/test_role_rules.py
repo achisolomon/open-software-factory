@@ -87,6 +87,16 @@ class DevOpsRulesTests(RuleLineTestCase):
             "delegation that quotes the `Approvals: prod-only` and `Non-prod targets:` facts lines",
             "Prod targets, and any target the facts do not list, still need the user's quoted approval"])
 
+    def test_the_non_prod_apply_allow_needs_a_session_with_no_secrets(self):  # 463
+        self.assertRuleLine(DEVOPS, "**No secrets in the session.**", [
+            "safe only when the Claude session holds no secrets at all",
+            "no API key, token, password, service-account file or prod credential",
+            "that use the owner's own sign-in (for example `gh auth` or a GitHub or Gmail connector) are fine",
+            "Prod applies and promotions run only in CI behind a protected environment",
+            "Never ask for a secret, never place one in a session"])
+        for doc in ("README.md", "docs/TRUST.md"):
+            self.assertIn("holds no secrets at all", (ROOT.parent / doc).read_text(), doc)
+
     def test_failed_smoke_rolls_back_and_blocks_promote(self):
         self.assertRuleLine(DEVOPS, "**CD pipeline**", ["A failed smoke rolls back and blocks promote"])
 
