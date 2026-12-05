@@ -1343,6 +1343,119 @@ class OwnerCountsAndMajorsTests(DeliveryTestCase):
                          {"value": None, "why": "no review reports in the window"})
 
 
+class RoleInputTests(DeliveryTestCase):
+    """Committed per-role metric files on the default branch: untrusted input, validated whole or dropped (S-9)."""
+
+    ROLES = {"sre-engineer", "software-developer"}
+    METRICS = {"noise_fires": 4, "incidents_without_root_cause": 2}
+
+    def setUp(self):
+        super().setUp()
+        self.today = iso(NOW)[:10]
+        self.old_day = iso(NOW - 30 * DAY)[:10]
+        self.init_repo("x\n")
+        self.scan_module = load_module()
+
+    def body(self, metrics=None, **extra):
+        return json.dumps({"since": "a", "until": "b", "metrics": self.METRICS if metrics is None else metrics, **extra})
+
+    def put(self, name, text=None):
+        self.write(f"docs/factory/retro-inputs/{name}", self.body() if text is None else text)
+
+    def found(self):
+        self.commit_all()
+        return self.scan_module.role_inputs(self.repo, NOW - 3600, NOW, roles=self.ROLES)
+
+    def test_a_valid_committed_file_in_the_window_is_read_into_role_inputs(self):
+        self.put(f"sre-engineer-{self.today}.json")
+        self.assertEqual(self.found(), {"sre-engineer": self.METRICS})
+
+    def test_the_scan_output_carries_role_inputs_for_a_real_plugin_agent(self):
+        self.put(f"software-developer-{self.today}.json")
+        self.commit_all()
+        self.assertEqual(self.scan("--no-github")["role_inputs"], {"software-developer": self.METRICS})
+
+    def test_a_name_that_is_not_a_plugin_agent_is_ignored(self):
+        self.put(f"sre-{self.today}.json")
+        self.put(f"evil-{self.today}.json")
+        self.assertEqual(self.found(), {})
+
+    def test_the_real_plugin_agent_names_are_the_allowed_roles(self):
+        roles = self.scan_module.plugin_roles()
+        self.assertIn("software-developer", roles)
+        self.assertNotIn("evil", roles)
+
+    def test_a_role_field_inside_the_file_is_ignored(self):
+        self.put(f"sre-engineer-{self.today}.json", self.body(role="software-developer"))
+        self.assertEqual(self.found(), {"sre-engineer": self.METRICS})
+
+    def test_the_newest_file_in_the_window_wins(self):
+        self.put(f"sre-engineer-{self.old_day}.json", self.body({"noise_fires": 9}))
+        self.put(f"sre-engineer-{self.today}.json")
+        self.assertEqual(self.found(), {"sre-engineer": self.METRICS})
+
+    def test_an_invalid_newest_file_does_not_fall_back_to_an_older_one(self):
+        yesterday = iso(NOW - DAY)[:10]
+        self.put(f"sre-engineer-{yesterday}.json")
+        self.put(f"sre-engineer-{self.today}.json", self.body({"noise_fires": -1}))
+        self.assertEqual(self.found(), {})
+
+    def test_a_file_outside_the_window_is_ignored(self):
+        self.put(f"sre-engineer-{self.old_day}.json")
+        self.assertEqual(self.found(), {})
+
+    def test_an_uncommitted_file_is_ignored(self):
+        self.put(f"sre-engineer-{self.today}.json")
+        self.assertEqual(self.scan_module.role_inputs(self.repo, NOW - 3600, NOW, roles=self.ROLES), {})
+
+    def test_a_file_committed_only_locally_is_not_on_the_default_branch(self):
+        self.put(f"sre-engineer-{self.today}.json")
+        self.git("add", "-A")
+        self.git("commit", "-m", "local only")
+        self.assertEqual(self.scan_module.role_inputs(self.repo, NOW - 3600, NOW, roles=self.ROLES), {})
+
+    def test_a_symlink_is_ignored(self):
+        self.put("real.json")
+        os.symlink("real.json", self.f.repo / "docs/factory/retro-inputs" / f"sre-engineer-{self.today}.json")
+        self.assertEqual(self.found(), {})
+
+    def test_a_file_over_16_kb_is_ignored(self):
+        self.put(f"sre-engineer-{self.today}.json", self.body(pad="x" * 17000))
+        self.assertEqual(self.found(), {})
+
+    def test_no_default_branch_gives_no_inputs(self):
+        self.assertEqual(self.scan_module.role_inputs(str(self.f.base), NOW - 3600, NOW, roles=self.ROLES), {})
+
+    def test_the_validator_is_importable_and_accepts_the_schema(self):
+        self.assertEqual(self.scan_module.valid_role_input(self.body()), self.METRICS)
+
+    def test_the_validator_accepts_floats_zero_and_the_limits(self):
+        metrics = {"a_b": 0, "c": 1.5, "d": 1e6, "e" * 40: 1}
+        self.assertEqual(self.scan_module.valid_role_input(self.body(metrics)), metrics)
+
+    def test_the_validator_drops_the_whole_file_for_one_invalid_value(self):
+        bad = ['"3"', "true", "null", "[1]", "NaN", "Infinity", "-Infinity", "-1", "1000001", "1e999"]
+        for value in bad:
+            with self.subTest(value=value):
+                text = '{"metrics": {"ok": 1, "bad": %s}}' % value
+                self.assertIsNone(self.scan_module.valid_role_input(text))
+
+    def test_the_validator_rejects_a_bad_key(self):
+        for key in ("Noise", "noise-fires", "n1", "", "x" * 41):
+            with self.subTest(key=key):
+                self.assertIsNone(self.scan_module.valid_role_input(self.body({key: 1})))
+
+    def test_the_validator_rejects_more_than_20_keys_and_allows_20(self):
+        names = [f"key_{chr(97 + i)}" for i in range(21)]
+        self.assertIsNone(self.scan_module.valid_role_input(self.body({n: 1 for n in names})))
+        self.assertEqual(len(self.scan_module.valid_role_input(self.body({n: 1 for n in names[:20]}))), 20)
+
+    def test_the_validator_rejects_bad_json_and_wrong_shapes(self):
+        for text in ("{", "[]", "{}", '{"metrics": []}', '{"metrics": 3}', "[" * 5000, ""):
+            with self.subTest(text=text[:20]):
+                self.assertIsNone(self.scan_module.valid_role_input(text))
+
+
 class BusinessChecksTests(DeliveryTestCase):
     OK = "#!/bin/sh\ntouch ran-ok\n"
     FAIL = "#!/bin/sh\ntouch ran-fail\nexit 3\n"
