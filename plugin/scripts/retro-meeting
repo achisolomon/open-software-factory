@@ -35,6 +35,7 @@ import retro_kpi  # noqa: E402
 from retro_scrub import scrub_patterns, scrub_text  # noqa: E402
 
 MEETING_DIR = "_meeting"  # <state>/retros/<day>/_meeting/; the launcher skips folders that start with "_"
+REPORT_ONLY_DIR = "_meeting-report-only"  # the small meeting for repos that are not factory projects (D-2)
 MAX_ROLES = 8
 NOT_ROLES = ("retro", "triage-classifier")
 LEAD_ROLE = "team-lead"
@@ -395,9 +396,10 @@ def render_minutes(day, heard, not_heard, projects, lead_text, judged, rows, now
     return "\n".join(lines) + "\n"
 
 
-def assemble(day, meeting):
-    """Write minutes.md and status.json; returns (state, reason). The minutes are scrubbed; a hit deletes them and the
-    meeting fails (D-23). Commitments, closed outcomes and covered folders are stored only after a clean scrub."""
+def assemble(day, meeting, extra_scrub=None):
+    """Write minutes.md and status.json; returns (state, reason). The minutes are scrubbed (and by extra_scrub(path) ->
+    True when clean, if given); a hit deletes them and the meeting fails (D-23). Commitments, closed outcomes and
+    covered folders are stored only after a clean scrub."""
     meeting = Path(meeting)
     minutes = meeting / "minutes.md"
     minutes.unlink(missing_ok=True)
@@ -424,6 +426,10 @@ def assemble(day, meeting):
         write_status(meeting, "failed", "scrub")
         return "failed", "scrub"
     minutes.write_text(text, encoding="utf-8")
+    if extra_scrub and not extra_scrub(minutes):  # the launcher's check with the project-name list (retro-check scrub)
+        minutes.unlink(missing_ok=True)
+        write_status(meeting, "failed", "scrub")
+        return "failed", "scrub"
     now_flat = read_json(meeting / "kpis.json", {})
     for item in judged:
         if item.get("close"):
