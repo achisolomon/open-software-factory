@@ -56,7 +56,7 @@ resource "google_monitoring_alert_policy" "shop_pages_down" {
 
 resource "google_monitoring_alert_policy" "shop_pages_slow" {
   display_name = "[P3] Shop pages load slowly (prod)"
-  combiner     = "AND"
+  combiner     = "AND_WITH_MATCHING_RESOURCE"
   severity     = "WARNING"
 
   user_labels = {

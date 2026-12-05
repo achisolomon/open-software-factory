@@ -1,6 +1,6 @@
 resource "google_monitoring_alert_policy" "disk_p3" {
   display_name = "[P3] Disk of the shop volume is filling up (prod)"
-  combiner     = "AND"
+  combiner     = "AND_WITH_MATCHING_RESOURCE"
   severity     = "WARNING"
 
   user_labels = {
