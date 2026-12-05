@@ -11,11 +11,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1] / "plugin"
 LEAD = ROOT / "agents" / "team-lead.md"
-SRE_AGENT = ROOT / "agents" / "sre-engineer.md"
 sys.path.insert(0, str(ROOT / "hooks"))
 from alert_review_due import NUDGE  # noqa: E402
 
-# Design section 3, until agents/sre-engineer.md exists; the cross-file check below then applies.
+# Design section 3. The agent file's own mode rows are compared with the dispatch table in tests/test_sre_agent_file.py.
 SRE_MODES = (
     "Design review",
     "Alert PR review",
@@ -83,12 +82,6 @@ class SreTeamLeadTests(unittest.TestCase):
 
     def test_every_sre_brief_names_the_mode_and_loads_the_skill_first(self):
         self.assertPinned(self.sre, "The SRE works in modes.", ["Name the mode in the brief", "load the `actionable-alerts` skill first"])
-
-    def test_dispatch_modes_equal_the_modes_of_the_sre_agent_file_once_it_exists(self):
-        # No skip while T-008 is open: the check starts to bite when the file lands.
-        agent = SRE_AGENT.read_text(encoding="utf-8") if SRE_AGENT.exists() else " ".join(SRE_MODES)
-        for mode in SRE_MODES:
-            self.assertIn(mode, agent)
 
     def test_build_loop_step_two_lists_the_sre_when_the_route_marks_it(self):
         self.assertPinned(self.loop, "2. When the Developer reports done", ["**SRE** in Alert PR review mode (when the route marks it required)"])

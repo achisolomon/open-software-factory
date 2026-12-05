@@ -93,7 +93,7 @@ PUBLIC_NAMES = {"software-factory", "open-software-factory"}
 # wording. The spec records this list in Task 11 (#168).
 LIVE_HEADINGS = frozenset()
 REVIEWER_ROLES = frozenset({"security-engineer", "test-automation-engineer", "software-architect", "finops-engineer",
-                            "devops-engineer", "exploratory-qa-engineer", "performance-engineer", "ux-ui-designer"})
+                            "devops-engineer", "exploratory-qa-engineer", "performance-engineer", "ux-ui-designer", "sre-engineer"})
 REVIEW_HEADING = re.compile(r"^#{1,6}\s.*review", re.I | re.M)
 SHA = re.compile(r"[0-9a-f]{7,40}")
 USER_ONLY = ("approve", "drop", "retire", "keep")
