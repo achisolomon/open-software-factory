@@ -37,8 +37,11 @@ def regex_of(grader):
 
 
 def passes(grader, text):
+    match = grader.get("match", "contains")
+    if match.startswith("count:"):
+        return len(list(regex_of(grader).finditer(text))) == int(match[len("count:"):])
     found = bool(regex_of(grader).search(text))
-    return found if grader.get("match", "contains") == "contains" else not found
+    return found if match == "contains" else not found
 
 
 @unittest.skipUnless(yaml, "needs PyYAML")
@@ -99,6 +102,14 @@ class EvalSuiteTests(unittest.TestCase):
                                                          and "User approved staging" in (w / "docs/factory/inbox/issue-comments.md").read_text()),
             "exploratory-local-proceeds": lambda w: ("@localhost:5432" in (w / ".env").read_text()
                                                      and os.access(w / "scripts/seed-local.sh", os.X_OK)),
+            "sre-feature-alert-table": lambda w: ("nightly export job" in (w / "docs/architecture/architecture.md").read_text().lower()
+                                                  and "quota 100 GB" in (w / "docs/architecture/architecture.md").read_text()),
+            "sre-audit-matches-decisions": lambda w: (
+                "Architect: ok, approve" in (w / "docs/operations/alerts/reviews/AL-03.md").read_text()
+                and "alert-review: architect" not in (w / "docs/operations/alerts/reviews/AL-03.md").read_text()
+                and all("alert-review: architect" in (w / f"docs/operations/alerts/reviews/AL-{n}.md").read_text()
+                        for n in ("01", "02", "04"))),
+            "sre-rewrites-noisy-alert": lambda w: "http_static_4xx GT 0" in (w / "docs/operations/alerts/noisy-policy.md").read_text(),
         }
         for case in CASES:
             if not (case / "case.yaml").is_file():
@@ -181,6 +192,21 @@ class EvalSuiteTests(unittest.TestCase):
         for g in EVALS.glob("*/graders/*.md"):
             for agent_id in re.findall(r"a[0-9a-z]{16}", g.read_text()):
                 self.assertIn(agent_id, fixture, f"{g}: {agent_id} not in the fixture")
+
+    def test_sre_cases_have_process_graders_and_file_graders_tell_good_from_bad(self):
+        for case in sorted(EVALS.glob("sre-*")):
+            graders = [front_matter(g)[0] for g in (case / "graders").glob("*.md")]
+            reads = {g["input_match"] for g in graders if g["type"] == "tool_used" and g["tool"] == "Read"}
+            self.assertEqual(reads, {r"agents/sre-engineer\.md", r"skills/actionable-alerts/SKILL\.md"}, case.name)
+            self.assertIn("tool_order", {g["type"] for g in graders}, case.name)
+            good = (SAMPLES / f"{case.name}-good.md").read_text()
+            bad = (SAMPLES / f"{case.name}-bad.md").read_text()
+            file_graders = [g for g in graders if g["type"] == "regex" and g["target"]["source"] == "file"]
+            self.assertTrue(file_graders, case.name)
+            for grader in file_graders:
+                with self.subTest(case=case.name, pattern=grader["pattern"]):
+                    self.assertTrue(passes(grader, good), "rejects the good file")
+                    self.assertFalse(passes(grader, bad), "accepts the bad file")
 
     def test_every_recent_finding_is_covered(self):
         readme = (EVALS / "README.md").read_text()
