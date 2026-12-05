@@ -249,6 +249,45 @@ class GateTests(unittest.TestCase):
             "python3 -m pytest -q",
         ], None)
 
+    GCLOUD_TRACKS = ("gcloud", "gcloud alpha", "gcloud beta")
+
+    def gcloud_forms(self, subcommands):
+        return [f"{track} {sub}" for track in self.GCLOUD_TRACKS for sub in subcommands]
+
+    def test_gcloud_alert_writes_ask_in_every_track(self):
+        writes = [f"monitoring {g} {v}" for g in ("policies", "channels") for v in ("create", "update", "delete")]
+        writes += [f"monitoring snoozes {v}" for v in ("create", "update", "cancel")]
+        writes += [f"monitoring uptime {v}" for v in ("create", "update", "delete")]
+        writes += [f"logging {g} {v}" for g in ("metrics", "sinks", "views") for v in ("create", "update", "delete")]
+        writes += [f"logging buckets {v}" for v in ("create", "update", "delete", "undelete")]
+        writes += ["logging write my-log hello", "logging settings update", "logging exclusions create x",
+                   "logging exclusions update x", "logging exclusions delete x"]
+        writes += [f"pubsub topics {v} t" for v in ("create", "delete", "publish")]
+        writes += [f"pubsub subscriptions {v} s" for v in ("create", "delete", "ack", "seek", "modify-ack-deadline")]
+        writes += ["pubsub subscriptions pull s --auto-ack"]
+        for group in ("monitoring policies", "monitoring channels", "logging sinks", "logging buckets", "pubsub topics",
+                      "pubsub subscriptions"):
+            writes += [f"{group} {v} x" for v in ("add-iam-policy-binding", "remove-iam-policy-binding",
+                                                  "set-iam-policy")]
+        self.assert_decision(self.gcloud_forms(writes), "ask")
+
+    def test_gcloud_alert_reads_are_not_asked_in_every_track(self):
+        self.assert_decision(self.gcloud_forms([
+            "monitoring policies list", "monitoring policies describe p", "monitoring uptime list",
+            "logging read 'severity>=ERROR' --limit 5", "pubsub subscriptions pull s", "run services list",
+        ]), None)
+
+    def test_gcloud_alert_write_cannot_dodge_the_gate_by_flag_order(self):
+        self.assert_decision([
+            "gcloud pubsub subscriptions --auto-ack pull s",
+            "gcloud pubsub subscriptions pull --auto-ack s",
+            "gcloud --project=x monitoring --format=json policies delete p",
+            "gcloud --project x logging sinks update s",
+            "gcloud beta --project=x pubsub --quiet topics publish t --message=m",
+            "gcloud pubsub subscriptions pull s --flags-file=args.yaml",
+            "gcloud --flags-file args.yaml monitoring policies list",
+        ], "ask")
+
     def test_asks_for_remote_or_ambiguous_db_commands(self):
         self.assert_decision([
             "psql -h db.staging.example.com -c \"DELETE FROM orders\"",

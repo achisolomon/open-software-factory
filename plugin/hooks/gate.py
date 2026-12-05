@@ -968,6 +968,28 @@ def rm_rule(args, cwd):
     return None
 
 
+GCLOUD_VALUE_FLAGS = {"--project", "--account", "--format", "--configuration", "--impersonate-service-account",
+                      "--billing-project", "--verbosity", "--flags-file"}
+GCLOUD_ALERT_GROUPS = {"monitoring", "logging", "pubsub"}
+GCLOUD_ALERT_WRITES = {
+    "create", "update", "delete", "undelete", "cancel", "enable", "disable", "write", "publish", "ack", "seek",
+    "modify-ack-deadline", "add-iam-policy-binding", "remove-iam-policy-binding", "set-iam-policy"}
+
+
+def gcloud_alert_write(args):
+    """True for a write in the monitoring, logging or Pub/Sub groups: they can silence or flood alerts (S-2).
+
+    shortcut: any write verb after the group asks, even one that is a resource name (fails toward asking).
+    --flags-file may hold --auto-ack, which the gate cannot read, so it asks too.
+    """
+    pos = positionals(args, GCLOUD_VALUE_FLAGS)
+    if pos[:1] in (["alpha"], ["beta"]):
+        pos = pos[1:]
+    if pos[:1] and pos[0] not in GCLOUD_ALERT_GROUPS:
+        return False
+    return bool(GCLOUD_ALERT_WRITES & set(pos[1:])) or any(a.startswith(("--auto-ack", "--flags-file")) for a in args)
+
+
 def rule(name, args, cwd, assigns=(), state=None):
     """Why this command needs the user's approval, or None.
 
@@ -1023,7 +1045,7 @@ def rule(name, args, cwd, assigns=(), state=None):
         hit = positionals(args, {"--project", "-P"})[:1] in (
             ["deploy"], ["firestore:delete"], ["database:remove"], ["functions:delete"], ["database:set"])
     elif name == "gcloud":
-        hit = bool({"deploy", "delete"} & set(pos))
+        hit = bool({"deploy", "delete"} & set(pos)) or gcloud_alert_write(args)
     elif name == "aws":
         hit = any(p.startswith("delete-") for p in pos) or bool(
             pairs & {("s3", "rm"), ("s3", "rb"), ("cloudformation", "deploy"), ("cloudformation", "delete-stack")})
