@@ -79,6 +79,6 @@ Plugin files run on users' machines, so treat every pull request as untrusted co
 - Never run `claude --plugin-dir` on a fork until you have read its hooks and prompts. Hooks run code on your machine.
 - Do runtime tests in a throwaway VM or container that holds no credentials: no mounted home directory, no `gh` or `git` auth, no API keys or tokens.
 - Read the full diff, line by line, for any change under `plugin/`, `.claude-plugin/`, `.claude/`, or `.github/`. These ship to every user on merge or control what runs in CI.
-- Review Dependabot pull requests as code, not as routine bumps.
+- Review Dependabot pull requests as code, not as routine bumps. Never auto-merge them: a merge to `main` is a release, so a maintainer reviews each one by hand.
 
 After the release steps above, create an annotated tag on the merge commit (`git tag -a vX.Y.Z -m "vX.Y.Z"`) and publish the release with `gh release create vX.Y.Z --notes-file <file with the CHANGELOG section>`. Pushing a tag needs the owner's explicit approval.

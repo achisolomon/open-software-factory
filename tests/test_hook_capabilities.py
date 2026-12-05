@@ -39,11 +39,11 @@ ALLOWLIST = {
     ("retro_session.py", "subprocess"),
     ("scratch.py", "subprocess"),
 }
-# shortcut: AST name matching only; getattr, string-built names and rebinding (e = eval) evade it. Full-diff review is the real control; widen the lists if a hook ever needs one of these.
-HOOK_COMMAND = re.compile(r'^python3 "\$\{CLAUDE_PLUGIN_ROOT\}/hooks/([a-z_]+\.py)"( [a-z-]+)?$')
+HOOK_COMMAND = re.compile(r'python3 "\$\{CLAUDE_PLUGIN_ROOT\}/hooks/([a-z_]+\.py)"( [a-z][a-z-]*)?')
 FRONTMATTER_HOOKS = re.compile(r"^hooks:", re.MULTILINE)
 
 
+# shortcut: AST name matching only; getattr, string-built names and rebinding (e = eval) evade it. Full-diff review is the real control; widen the lists if a hook ever needs one of these.
 def capabilities(source):
     found = set()
     for node in ast.walk(ast.parse(source)):
@@ -121,7 +121,7 @@ class HookRegistrationTests(unittest.TestCase):
         for hook in registered_hooks(hooks_json):
             with self.subTest(hook=hook):
                 self.assertEqual("command", hook.get("type"), registration_message(hook))
-                match = HOOK_COMMAND.match(hook.get("command", ""))
+                match = HOOK_COMMAND.fullmatch(hook.get("command", ""))
                 self.assertIsNotNone(match, registration_message(hook))
                 self.assertTrue((HOOKS / match.group(1)).is_file(), registration_message(hook))
 
