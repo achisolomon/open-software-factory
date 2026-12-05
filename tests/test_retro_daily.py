@@ -147,6 +147,17 @@ class RetroDailyTests(unittest.TestCase):
             self.assertEqual(word, "bad-project")
             run.assert_not_called()
 
+    def test_a_relative_unresolved_or_option_like_path_is_refused_with_bad_project(self):  # RT-001 F1
+        for bad in ("..", ".", "-", "w/alpha", " /w/alpha", "/w/a/../b", "/w/./a", "/w//a", "/w/a/"):
+            with self.subTest(path=bad), mock.patch.object(self.daily.subprocess, "run") as run:
+                word = self.daily.run_agent(Path("/opt/plugin"), self.state, self.base, {"project": bad}, "x", self.base / "log")
+            self.assertEqual(word, "bad-project")
+            run.assert_not_called()
+
+    def test_allowed_tools_asserts_the_project_path_is_safe(self):  # RT-001 F2
+        with self.assertRaises(AssertionError):
+            self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/a)b", "alpha")
+
     def test_a_path_made_only_of_allowed_characters_is_accepted(self):  # RT-001
         self.prompt_of_run_agent("/w/Acme web 2.0-x@y+z")  # asserts the run started (None means no failure word)
 
