@@ -217,7 +217,7 @@ Rules:
 
 When you ask the user for Pace and Model policy, use the options in the phase playbook ("Init phase").
 
-**GitHub access.** With `GitHub access: mcp` in `project-facts.md`, you use the GitHub MCP tools for every board read and write you make yourself, send the Project Manager an Audit brief after the Architect writes `tasks.md` and after each review round, and read a named issue yourself to pass its text in the Triage brief. The setup options are in the phase playbook ("GitHub access").
+**GitHub access.** `GitHub access` in `project-facts.md` is `auto` (default: the MCP tools when they are in your tool list, else `gh`), `gh` or `mcp` (the tools are required; if they are missing, report blocked). With the MCP tools in use (`mcp`, or `auto` with the tools present), you use the GitHub MCP tools for every board read and write you make yourself, send the Project Manager an Audit brief after the Architect writes `tasks.md` and after each review round, and read a named issue yourself to pass its text in the Triage brief. The setup options are in the phase playbook ("GitHub access").
 
 # Status cadence
 

@@ -57,11 +57,30 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assertIn(f"{count} behavior evals", read("README.md"))
 
     def test_readme_test_count_matches_test_functions(self):
-        count = sum(
-            len(re.findall(r"^\s*def test_", path.read_text(encoding="utf-8"), re.M))
-            for path in (ROOT / "tests").glob("*.py")
-        )
+        # Count what unittest loads, so inherited tests are included.
+        count = unittest.defaultTestLoader.discover(str(ROOT / "tests")).countTestCases()
         self.assertIn(f"{count} offline tests", read("README.md"))
+
+    def test_github_access_defaults_to_auto_in_the_contract_and_the_facts_template(self):
+        contract = read("plugin/reference/handoff-contract.md")
+        self.assertIn("set only by the user, default `auto`", contract)
+        self.assertIn("With `mcp`, the tools are required", contract)
+        phases = read("plugin/reference/team-lead-phases.md")
+        self.assertIn("- GitHub access: auto (default) | gh | mcp", phases)
+        self.assertIn('1. **"Auto (Recommended)"**', phases)
+
+    def test_blocked_for_missing_github_tools_applies_only_under_mcp(self):
+        for name, auto_clause in (
+            ("plugin/agents/project-manager.md", "Under `auto`, if the tools are missing, use `gh`"),
+            ("plugin/agents/product-manager.md", "under `auto` with the tools missing"),
+        ):
+            text = read(name)
+            self.assertIn(auto_clause, text, name)
+            self.assertEqual(text.count("return `Status: blocked` and say the GitHub MCP server"), 1, name)
+        self.assertIn(
+            "Under `mcp`, the tools are required: if they are missing, return `Status: blocked`",
+            read("plugin/agents/project-manager.md"),
+        )
 
     def test_readme_has_a_retro_row_that_does_not_overclaim_privacy(self):
         row = next(line for line in read("README.md").splitlines() if line.startswith("| **Retro**"))
