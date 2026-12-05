@@ -264,7 +264,10 @@ class GateTests(unittest.TestCase):
                    "logging exclusions update x", "logging exclusions delete x"]
         writes += [f"pubsub topics {v} t" for v in ("create", "delete", "publish")]
         writes += [f"pubsub subscriptions {v} s" for v in ("create", "delete", "ack", "seek", "modify-ack-deadline")]
-        writes += ["pubsub subscriptions pull s --auto-ack"]
+        writes += ["pubsub subscriptions pull s --auto-ack", "pubsub topics detach-subscription s",
+                   "pubsub subscriptions modify-push-config s", "logging copy b d", "pubsub schemas commit s",
+                   "pubsub schemas rollback s", "monitoring policies enable p", "monitoring policies disable p",
+                   "monitoring snoozes create", "--format json pubsub topics create t"]
         for group in ("monitoring policies", "monitoring channels", "logging sinks", "logging buckets", "pubsub topics",
                       "pubsub subscriptions"):
             writes += [f"{group} {v} x" for v in ("add-iam-policy-binding", "remove-iam-policy-binding",
@@ -287,6 +290,19 @@ class GateTests(unittest.TestCase):
             "gcloud pubsub subscriptions pull s --flags-file=args.yaml",
             "gcloud --flags-file args.yaml monitoring policies list",
         ], "ask")
+
+    def test_gcloud_alert_write_asks_after_an_unlisted_global_value_flag(self):
+        flags = ("--access-token-file f", "--trace-token t", "--flatten x")
+        writes = ("monitoring policies create", "pubsub topics publish t", "logging write my-log hello")
+        self.assert_decision([f"gcloud {flag} {write}" for flag in flags for write in writes], "ask")
+        self.assert_decision([f"gcloud beta {flag} {write}" for flag in flags for write in writes], "ask")
+
+    def test_gcloud_group_word_as_a_value_in_another_command_is_not_asked(self):
+        self.assert_decision([
+            "gcloud compute instances create logging",
+            "gcloud config set project logging",
+            "gcloud run services list --flags-file args.yaml",
+        ], None)
 
     def test_asks_for_remote_or_ambiguous_db_commands(self):
         self.assert_decision([

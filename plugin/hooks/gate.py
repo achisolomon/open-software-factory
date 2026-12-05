@@ -973,21 +973,25 @@ GCLOUD_VALUE_FLAGS = {"--project", "--account", "--format", "--configuration", "
 GCLOUD_ALERT_GROUPS = {"monitoring", "logging", "pubsub"}
 GCLOUD_ALERT_WRITES = {
     "create", "update", "delete", "undelete", "cancel", "enable", "disable", "write", "publish", "ack", "seek",
-    "modify-ack-deadline", "add-iam-policy-binding", "remove-iam-policy-binding", "set-iam-policy"}
+    "modify-ack-deadline", "add-iam-policy-binding", "remove-iam-policy-binding", "set-iam-policy",
+    "detach-subscription", "modify-push-config", "copy", "commit", "rollback"}
 
 
 def gcloud_alert_write(args):
     """True for a write in the monitoring, logging or Pub/Sub groups: they can silence or flood alerts (S-2).
 
-    shortcut: any write verb after the group asks, even one that is a resource name (fails toward asking).
-    --flags-file may hold --auto-ack, which the gate cannot read, so it asks too.
+    The group is the first group word among the positionals, so an unlisted global value flag can only cause an
+    extra ask, never a miss. A write verb after the group asks.
+
+    shortcut: a resource named like a write verb asks too, and --flags-file asks even on reads in these groups
+    because it may hold --auto-ack; upgrade by parsing the flags file when asks on reads become a nuisance.
     """
     pos = positionals(args, GCLOUD_VALUE_FLAGS)
-    if pos[:1] in (["alpha"], ["beta"]):
-        pos = pos[1:]
-    if pos[:1] and pos[0] not in GCLOUD_ALERT_GROUPS:
+    group = next((i for i, p in enumerate(pos) if p in GCLOUD_ALERT_GROUPS), None)
+    if group is None:
         return False
-    return bool(GCLOUD_ALERT_WRITES & set(pos[1:])) or any(a.startswith(("--auto-ack", "--flags-file")) for a in args)
+    return bool(GCLOUD_ALERT_WRITES & set(pos[group + 1:])) or any(
+        a.startswith(("--auto-ack", "--flags-file")) for a in args)
 
 
 def rule(name, args, cwd, assigns=(), state=None):
