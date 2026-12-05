@@ -1,6 +1,6 @@
-"""Tripwire: a new network, process or dynamic-code capability in hooks/ must fail CI until allowlisted on purpose.
+"""Tripwire: a new network, process or dynamic-code capability in plugin/hooks/ must fail CI until allowlisted on purpose.
 
-Also checks that every registered hook is a scanned top-level hooks/*.py script.
+Also checks that every registered hook is a scanned top-level plugin/hooks/*.py script.
 """
 
 import ast
@@ -12,7 +12,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-HOOKS = ROOT / "hooks"
+PLUGIN = ROOT / "plugin"
+HOOKS = PLUGIN / "hooks"
 FLAGGED_MODULES = {
     "socket", "subprocess", "urllib", "http", "requests", "ctypes",
     "asyncio", "ftplib", "importlib", "multiprocessing", "pty", "runpy", "smtplib", "ssl", "webbrowser", "xmlrpc",
@@ -25,9 +26,21 @@ OS_PROCESS_CALLS = {
     "posix_spawn", "posix_spawnp",
 }
 # (hook file, capability) pairs that were reviewed and accepted. Edit only after reading the diff.
-ALLOWLIST = {("version_check.py", "urllib")}
+# Baseline of the hooks on main when this tripwire was added (PR 44); Security reviews it with that PR.
+ALLOWLIST = {
+    ("version_check.py", "urllib"),
+    ("approval_ledger.py", "importlib"),
+    ("approval_ledger.py", "subprocess"),
+    ("approval_ledger.py", "urllib"),
+    ("approvals.py", "subprocess"),
+    ("approvals.py", "urllib"),
+    ("gate.py", "subprocess"),
+    ("gate.py", "urllib"),
+    ("retro_session.py", "subprocess"),
+    ("scratch.py", "subprocess"),
+}
 # shortcut: AST name matching only; getattr, string-built names and rebinding (e = eval) evade it. Full-diff review is the real control; widen the lists if a hook ever needs one of these.
-HOOK_COMMAND = re.compile(r'^python3 "\$\{CLAUDE_PLUGIN_ROOT\}/hooks/([a-z_]+\.py)"$')
+HOOK_COMMAND = re.compile(r'^python3 "\$\{CLAUDE_PLUGIN_ROOT\}/hooks/([a-z_]+\.py)"( [a-z-]+)?$')
 FRONTMATTER_HOOKS = re.compile(r"^hooks:", re.MULTILINE)
 
 
@@ -74,7 +87,7 @@ def failure_message(found):
 def registration_message(where):
     return (
         f"Hook registration outside the scanned shape: {where}. "
-        'Review the diff; hooks must be `python3 "${CLAUDE_PLUGIN_ROOT}/hooks/<file>.py"`.'
+        'Review the diff; hooks must be `python3 "${CLAUDE_PLUGIN_ROOT}/hooks/<file>.py"` with at most one plain subcommand word.'
     )
 
 
@@ -113,11 +126,11 @@ class HookRegistrationTests(unittest.TestCase):
                 self.assertTrue((HOOKS / match.group(1)).is_file(), registration_message(hook))
 
     def test_manifest_does_not_register_hooks(self):
-        manifest = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertNotIn("hooks", manifest, registration_message(".claude-plugin/plugin.json"))
+        manifest = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertNotIn("hooks", manifest, registration_message("plugin/.claude-plugin/plugin.json"))
 
     def test_agents_and_skills_do_not_register_hooks_in_frontmatter(self):
-        for path in [*ROOT.glob("agents/*.md"), *ROOT.glob("skills/*/SKILL.md")]:
+        for path in [*PLUGIN.glob("agents/*.md"), *PLUGIN.glob("skills/*/SKILL.md")]:
             with self.subTest(path=path.relative_to(ROOT).as_posix()):
                 self.assertIsNone(FRONTMATTER_HOOKS.search(frontmatter(path)), registration_message(path.name))
 

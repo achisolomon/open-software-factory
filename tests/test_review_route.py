@@ -9,12 +9,13 @@ import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "review-route"
+SCRIPT = Path(__file__).resolve().parents[1] / "plugin" / "scripts" / "review-route"
 
 
-def route_json(changes=None, raw=None):
+def route_json(changes=None, raw=None, facts=os.devnull):
     data = raw if raw is not None else json.dumps({"changes": changes})
-    result = subprocess.run([sys.executable, str(SCRIPT), "--changes-json"], input=data, capture_output=True, text=True)
+    result = subprocess.run([sys.executable, str(SCRIPT), "--changes-json", "--facts", facts], input=data,
+                            capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
@@ -24,8 +25,19 @@ def required(out):
 
 
 class ReviewRouteTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # The trigger-rule tests pin every soft role to per-task, so they test the rules and not the default roster.
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.per_task = str(Path(cls.tmp.name) / "project-facts.md")
+        Path(cls.per_task).write_text("- Team: security=per-epic, ux=per-task, finops=per-task, devops=per-task\n")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
     def assert_routes(self, change, reviewers, depth="standard"):
-        out = route_json([change])
+        out = route_json([change], facts=self.per_task)
         self.assertEqual(required(out), {"architect", "test"} | set(reviewers), change)
         self.assertEqual(out["depth"], depth, change)
         self.assertEqual(out["action"], "route-only")
@@ -41,8 +53,10 @@ class ReviewRouteTests(unittest.TestCase):
             {"path": "src/api.py", "removed": ["    require_auth(request)"], "added": []},  # deleted guard
             {"path": "src/api.py", "added": ["if (!user.isAdmin) throw new Forbidden()"]},
             {"path": "src/userAcl.ts", "added": ["x"]},
-            {"path": "src/client.ts", "added": ["const r = await fetch(url)"]},
             {"path": "app/hooks.py", "added": ["requests.post(WEBHOOK_URL)"]},
+            {"path": "firestore.rules", "added": ["allow read: if true;"]},
+            {"path": "functions/src/payments/refund.ts", "added": ["x"]},
+            {"path": "web/src/render.ts", "added": ["el.innerHTML = name"]},
             {"path": "package-lock.json", "added": ["x"]},
             {"path": "requirements-dev.txt", "added": ["x"]},
             {"path": "db/migrations/001_init.sql", "added": ["create table t ();"]},
@@ -79,12 +93,19 @@ class ReviewRouteTests(unittest.TestCase):
         self.assert_routes({"path": "config/app.yaml", "added": ["log_retention_days: 30"]}, ["finops"])
         self.assert_routes({"path": "manifests/api.yaml", "added": ["apiVersion: apps/v1", "kind: Deployment"]},
                            ["finops"])
-        self.assert_routes({"path": ".github/workflows/ci.yml", "added": ["on: push"]}, ["finops", "devops"], "deep")
+        self.assert_routes({"path": ".github/workflows/ci.yml", "added": ["on: push"]},
+                           ["finops", "devops", "security"], "deep")  # deep always runs Security
 
     def test_deep_rules(self):
         for path in ("agents/team-lead.md", "reference/handoff-contract.md", "hooks/gate.py",
                      "skills/build/SKILL.md", "CLAUDE.md", "pkg/AGENTS.md", ".claude/settings.json",
                      "tests/fixtures/expected.json", "src/__snapshots__/a.snap", ".husky/pre-commit"):
+            out = route_json([{"path": path, "added": ["x"]}])
+            self.assertEqual(out["depth"], "deep", path)
+            self.assertIn(f"deep: {path}", out["reasons"])
+
+    def test_policy_paths_under_the_plugin_folder_are_deep(self):
+        for path in ("plugin/hooks/gate.py", "plugin/agents/team-lead.md", "plugin/reference/x.md"):
             out = route_json([{"path": path, "added": ["x"]}])
             self.assertEqual(out["depth"], "deep", path)
             self.assertIn(f"deep: {path}", out["reasons"])
@@ -98,6 +119,60 @@ class ReviewRouteTests(unittest.TestCase):
         out = route_json([])
         self.assertEqual(out["depth"], "deep")
         self.assertIn("unresolved: (empty diff)", out["reasons"])
+
+    def test_soft_security_waits_for_the_epic_by_default(self):
+        for change in ({"path": "src/client.ts", "added": ["const r = await fetch(url)"]},
+                       {"path": "src/coupon.ts", "added": ["const uid = auth.currentUser.uid"]},
+                       {"path": "src/api.ts", "added": ["headers: { token }"]},
+                       {"path": "src/models/coupon.ts", "added": ["export type Coupon = {}"]}):
+            out = route_json([change])
+            self.assertEqual(out["reviewers"]["security"], "epic-end", change)
+            self.assertTrue(any(r.startswith("security-soft: ") for r in out["reasons"]), change)
+
+    def test_tests_and_docs_do_not_trigger_security_or_ux(self):
+        for change in ({"path": "src/auth.test.ts", "added": ["const password = 'x'"]},
+                       {"path": "tests/test_login.py", "removed": ["check_token(r)"]},
+                       {"path": "docs/security.md", "added": ["secret rotation"]},
+                       {"path": "web/src/__tests__/Button.tsx", "added": ["<button/>"]}):
+            out = route_json([change])
+            self.assertEqual(out["reviewers"]["security"], "optional", change)
+            self.assertEqual(out["reviewers"]["ux"], "optional", change)
+
+    def test_generated_code_graph_is_ignored(self):
+        out = route_json([{"path": "graphify-out/graph.json", "removed": ['"label": "requireAuth"'],
+                           "added": ['"label": "checkToken"']},
+                          {"path": "src/util.py", "added": ["x = 1"]}])
+        self.assertEqual(required(out), {"architect", "test"})
+        self.assertEqual(out["reasons"], [])
+
+    def test_roster_moves_soft_triggers_but_never_hard_ones(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            facts = Path(tmp) / "project-facts.md"
+            facts.write_text("## Preferences\n- Team: security=off, ux=per-epic, finops=off, devops=bogus\n")
+            soft = route_json([{"path": "src/client.ts", "added": ["fetch(url)"]},
+                               {"path": "web/src/components/Card.tsx", "added": ["<div/>"]},
+                               {"path": "infra/main.tf", "added": ["x = 1"]}], facts=str(facts))
+            self.assertEqual(soft["reviewers"]["security"], "off")
+            self.assertEqual(soft["reviewers"]["ux"], "epic-end")
+            self.assertEqual(soft["reviewers"]["finops"], "off")
+            self.assertEqual(soft["reviewers"]["devops"], "epic-end")  # unknown level keeps the default
+            self.assertEqual(soft["roster"]["devops"], "per-epic")
+            hard = route_json([{"path": "src/api.py", "removed": ["require_auth(request)"]}], facts=str(facts))
+            self.assertEqual(hard["reviewers"]["security"], "required")
+            facts.write_text("- Team: security=per-task\n")
+            out = route_json([{"path": "src/client.ts", "added": ["fetch(url)"]}], facts=str(facts))
+            self.assertEqual(out["reviewers"]["security"], "required")
+
+    def test_default_roster_is_lean(self):
+        out = route_json([{"path": "web/src/components/Card.tsx", "added": ["<div/>"]},
+                          {"path": "infra/main.tf", "added": ["x = 1"]}])
+        self.assertEqual(out["roster"], {"security": "per-epic", "ux": "per-epic", "finops": "off", "devops": "per-epic"})
+        self.assertEqual(required(out), {"architect", "test"})
+        self.assertEqual(out["reviewers"]["ux"], "epic-end")
+        self.assertEqual(out["reviewers"]["devops"], "epic-end")
+        self.assertEqual(out["reviewers"]["finops"], "off")
+        hard = route_json([{"path": "src/api.py", "removed": ["require_auth(request)"]}])
+        self.assertEqual(hard["reviewers"]["security"], "required")  # hard triggers ignore the default
 
     def test_unreadable_input_requires_every_reviewer(self):
         for raw in ("not json", "{}", json.dumps({"changes": [{"added": ["x"]}]}),
@@ -135,7 +210,8 @@ class ReviewRouteGitTests(unittest.TestCase):
         (self.repo / "src" / "components").mkdir()
         (self.repo / "src" / "components" / "Card.tsx").write_text("export const Card = () => null\n")
         out = self.route()
-        self.assertEqual(required(out), {"architect", "test", "security", "ux"})
+        self.assertEqual(required(out), {"architect", "test", "security"})
+        self.assertEqual(out["reviewers"]["ux"], "epic-end")  # default roster runs UX at epic end
         self.assertIn("security: src/api.py", out["reasons"])
         self.assertIn("ux: src/components/Card.tsx", out["reasons"])
         self.assertEqual(out["depth"], "standard")

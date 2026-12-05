@@ -14,7 +14,7 @@ I will reply within 7 days. That is a first reply, not a promise of a fix or a t
 
 ## In scope
 
-- A bypass of the hooks in `hooks/` or evasion of the gate (`hooks/gate.py`) that is not already described as a limit in `docs/TRUST.md`.
+- A bypass of the hooks in `plugin/hooks/` or evasion of the gate (`plugin/hooks/gate.py`) that is not already described as a limit in `docs/TRUST.md`.
 - Prompt or agent text that makes an agent leak data or run commands you did not approve.
 - Anything that lets a pull request or a release change what ships to users without being noticed.
 

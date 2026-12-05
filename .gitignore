@@ -1,8 +1,14 @@
 .DS_Store
 
+# Local Claude Code settings and worktrees
+.claude/
+
 # Local Python verification artifacts
 __pycache__/
 .ruff_cache/
+
+# Per-session scratch folders (hooks/scratch.py deletes them at session end)
+.software-factory-tmp/
 
 # Plugin eval results
 evals/results/

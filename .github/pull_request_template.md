@@ -12,4 +12,4 @@ How did you check it? (For example: `python3 -m unittest discover -s tests`, and
 
 ## Sensitive paths
 
-- [ ] This PR touches `hooks/`, `agents/`, `skills/`, `reference/`, `scripts/`, `.claude-plugin/`, `.claude/`, or `.github/`. These ship to every user on merge, so the maintainer reads the full diff line by line.
+- [ ] This PR touches `plugin/`, `.claude-plugin/`, `.claude/`, or `.github/`. These ship to every user on merge, so the maintainer reads the full diff line by line.

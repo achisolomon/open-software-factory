@@ -1,0 +1,1646 @@
+"""Tests for scripts/retro-scan on fixture transcripts."""
+
+import ast
+import contextlib
+import datetime
+import errno
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+DAY = 86400
+ROOT = Path(__file__).resolve().parents[1] / "plugin"
+SCRIPT = ROOT / "scripts" / "retro-scan"
+NOW = time.time()
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main"]
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t))
+
+
+def user(text, t, cwd, branch="main"):
+    return {"type": "user", "timestamp": iso(t), "cwd": cwd, "gitBranch": branch,
+            "message": {"role": "user", "content": text}}
+
+
+def bash(call_id, cmd, t, cwd, off=False, branch="main"):
+    tool_input = {"command": cmd}
+    if off:
+        tool_input["dangerouslyDisableSandbox"] = True
+    return {"type": "assistant", "timestamp": iso(t), "cwd": cwd, "gitBranch": branch,
+            "message": {"content": [{"type": "tool_use", "id": call_id, "name": "Bash", "input": tool_input}]}}
+
+
+def result(call_id, text, t, cwd, error=True, branch="main"):
+    return {"type": "user", "timestamp": iso(t), "cwd": cwd, "gitBranch": branch,
+            "message": {"content": [{"type": "tool_result", "tool_use_id": call_id, "content": text, "is_error": error}]}}
+
+
+class Fixture:
+    def __init__(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="retro-scan-")
+        self.base = Path(os.path.realpath(self.tmp.name))
+        self.projects = self.base / "projects"
+        self.state = self.base / "state"
+        self.repo = self.base / "work" / "app"
+        (self.repo / "docs" / "factory").mkdir(parents=True)
+        (self.repo / "docs" / "factory" / "status.md").write_text("# Status\n")
+        (self.base / "work" / "notes").mkdir(parents=True)
+        self.count = 0
+
+    def session(self, cwd, rows, subagents=()):
+        self.count += 1
+        folder = self.projects / ("-" + str(cwd).strip("/").replace("/", "-"))
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"s{self.count}.jsonl"
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        for k, (meta, sub_rows) in enumerate(subagents):
+            sub = folder / f"s{self.count}" / "subagents"
+            sub.mkdir(parents=True, exist_ok=True)
+            (sub / f"agent-{k}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in sub_rows))
+            (sub / f"agent-{k}.meta.json").write_text(json.dumps(meta))
+        return path
+
+    def env(self, **extra):
+        env = dict(os.environ, CLAUDE_PROJECTS_DIR=str(self.projects), SOFTWARE_FACTORY_HOME=str(self.state),
+                   CLAUDE_USER_SETTINGS=str(self.state / "settings.json"))
+        env.update(extra)
+        return env
+
+    def run(self, *args, **extra):
+        r = subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=self.env(**extra))
+        assert r.returncode == 0, r.stderr
+        self.stderr = r.stderr
+        return json.loads(r.stdout)
+
+
+class DiscoverTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture()
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def test_groups_worktrees_under_the_parent_and_skips_non_factory_folders(self):
+        repo = str(self.f.repo)
+        worktree = repo + "/.claude/worktrees/fix-login"
+        self.f.session(repo, [user("start", NOW - 60, repo)])
+        self.f.session(worktree, [user("go", NOW - 30, worktree)])
+        self.f.session(str(self.f.base / "work" / "notes"), [user("hi", NOW - 30, str(self.f.base / "work" / "notes"))])
+        found = self.f.run("--discover")
+        self.assertEqual([p["project"] for p in found], [repo])
+        self.assertEqual(found[0]["sessions"], 2)
+        self.assertEqual(found[0]["worktrees"], [worktree])
+
+    def factory(self, *parts):
+        folder = self.f.base.joinpath(*parts)
+        (folder / "docs" / "factory").mkdir(parents=True)
+        (folder / "docs" / "factory" / "status.md").write_text("# Status\n")
+        return str(folder)
+
+    def edit(self, call_id, file_path, t, cwd):
+        return {"type": "assistant", "timestamp": iso(t), "cwd": cwd, "message": {"content": [
+            {"type": "tool_use", "id": call_id, "name": "Edit", "input": {"file_path": file_path}}]}}
+
+    def test_a_parent_folder_session_counts_for_the_project_it_worked_in_most(self):
+        work, repo = str(self.f.base / "work"), str(self.f.repo)
+        other = self.factory("work", "group", "other")
+        rows = [user("start", NOW - 90, work), self.edit("e1", repo + "/README.md", NOW - 80, work),
+                self.edit("e2", other + "/a.py", NOW - 70, work), self.edit("e3", other + "/b.py", NOW - 60, work),
+                bash("b1", f'git -C "{other}" status', NOW - 50, work),
+                user("next", NOW - 40, other + "/.claude/worktrees/x")]
+        self.f.session(work, rows)
+        self.f.session(work, [user("hi", NOW - 30, work)] + [self.edit(f"e{k}", f"{repo}/f{k}.py", NOW - 20 + k, work)
+                                                             for k in range(3)])
+        self.f.session(work, [user("only talk", NOW - 30, work)])
+        found = {p["project"]: p for p in self.f.run("--discover")}
+        self.assertEqual(sorted(found), sorted([other, repo]))
+        self.assertEqual((found[other]["sessions"], found[repo]["sessions"]), (1, 1))
+        self.assertEqual(found[other]["worktrees"], [])
+        measured = self.f.run("--project", other, "--since", iso(NOW - 3600), "--no-github")
+        self.assertEqual(measured["sessions"], 1)
+
+    def test_a_longer_folder_name_or_a_deep_or_hidden_project_is_not_matched(self):
+        work, repo = str(self.f.base / "work"), str(self.f.repo)
+        self.factory("work", "a", "b", "c", "deep")
+        self.factory("work", ".hidden", "proj")
+        self.f.session(work, [user("go", NOW - 60, work), self.edit("e1", repo + "-old/x.py", NOW - 50, work),
+                              self.edit("e2", work + "/a/b/c/deep/x.py", NOW - 40, work),
+                              self.edit("e3", work + "/.hidden/proj/x.py", NOW - 30, work)])
+        self.assertEqual(self.f.run("--discover"), [])
+
+    def test_a_session_in_the_home_folder_is_never_mapped_to_a_project_below_it(self):
+        work, repo = str(self.f.base / "work"), str(self.f.repo)
+        self.f.session(work, [user("go", NOW - 60, work), self.edit("e1", repo + "/x.py", NOW - 50, work)])
+        self.assertEqual(self.f.run("--discover", HOME=work), [])
+
+    def test_a_live_sibling_worktree_with_its_own_status_file_counts_for_its_main_checkout(self):
+        repo = str(self.f.repo)
+        sibling = self.factory("work", "worktrees", "fix-1")
+        relative = self.factory("work", "worktrees", "fix-2")
+        Path(sibling, ".git").write_text(f"gitdir: {repo}/.git/worktrees/fix-1\n")
+        Path(relative, ".git").write_text("gitdir: ../../app/.git/worktrees/fix-2\n")  # git 2.48 relative paths
+        for cwd in (sibling + "/src", sibling + "/docs", relative):
+            self.f.session(cwd, [user("go", NOW - 60, cwd)])
+        found = self.f.run("--discover")
+        self.assertEqual([(p["project"], p["sessions"], p["worktrees"]) for p in found],
+                         [(repo, 3, [sibling, relative])])
+
+    def test_a_stray_mention_or_tool_output_does_not_pull_a_session_into_a_project(self):
+        work, repo = str(self.f.base / "work"), str(self.f.repo)
+        notes = work + "/notes"
+        (self.f.base / "work" / "notes" / ".git").mkdir()  # a real repo, so work there votes elsewhere
+        self.f.session(work, [user("go", NOW - 90, work), self.edit("e1", notes + "/a.md", NOW - 80, work),
+                              self.edit("e2", notes + "/b.md", NOW - 70, work), bash("b1", f"ls {repo}", NOW - 60, work),
+                              bash("b2", "ls", NOW - 50, notes), result("b2", f"see {repo}/x {repo}/y", NOW - 49, notes)])
+        self.f.session(work, [user(f"look at {repo}/README.md", NOW - 40, work), bash("b3", "ls", NOW - 30, work),
+                              result("b3", f"{repo}/README.md", NOW - 29, work, error=False)])
+        self.assertEqual(self.f.run("--discover"), [])
+
+    def test_an_even_split_between_two_projects_counts_for_neither(self):
+        work, repo = str(self.f.base / "work"), str(self.f.repo)
+        other = self.factory("work", "other")
+        rows = [user("go", NOW - 60, work)]
+        rows += [self.edit(f"e{k}", f"{(repo, other)[k % 2]}/f{k}", NOW - 50 + k, work) for k in range(6)]
+        self.f.session(work, rows)
+        self.assertEqual(self.f.run("--discover"), [])
+
+    def test_work_in_a_deleted_folder_votes_for_no_one_and_one_or_two_calls_are_not_enough(self):
+        work, repo = str(self.f.base / "work"), str(self.f.repo)
+        gone = work + "/worktrees/removed-fix"  # a sibling worktree deleted since; its repo cannot be told
+        left = self.f.base / "work" / "worktrees" / "left-behind" / "node_modules"  # removed worktree, no .git left
+        left.mkdir(parents=True)
+        rows = [user("go", NOW - 90, work)] + [bash(f"g{k}", "npm test", NOW - 80 + k, gone) for k in range(10)]
+        rows += [bash(f"l{k}", f"ls {left}", NOW - 70 + k, str(left.parent)) for k in range(10)]
+        self.f.session(work, rows + [self.edit(f"e{k}", f"{repo}/f{k}", NOW - 50 + k, work) for k in range(3)])
+        self.f.session(work, rows + [self.edit(f"e{k}", f"{repo}/f{k}", NOW - 50 + k, work) for k in range(2)])
+        self.assertEqual([(p["project"], p["sessions"]) for p in self.f.run("--discover")], [(repo, 1)])
+
+    def test_a_path_ended_by_shell_punctuation_still_counts(self):
+        work, repo = str(self.f.base / "work"), str(self.f.repo)
+        self.f.session(work, [user("go", NOW - 60, work), bash("b1", f"cd {repo}; npm test", NOW - 50, work),
+                              bash("b2", f"(cd {repo}) && ls", NOW - 40, work),
+                              bash("b3", f"echo {repo}:{repo},", NOW - 30, work)])
+        self.assertEqual([p["project"] for p in self.f.run("--discover")], [repo])
+
+    def test_work_in_another_repo_with_a_space_in_its_name_counts_against_the_project(self):
+        work, repo = str(self.f.base / "work"), str(self.f.repo)
+        other = self.f.base / "work" / "my repo"
+        (other / ".git").mkdir(parents=True)
+        (other / "src").mkdir()
+        rows = [user("go", NOW - 90, work)] + [self.edit(f"e{k}", f"{repo}/f{k}", NOW - 80 + k, work) for k in range(3)]
+        rows += [self.edit(f"o{k}", f"{other}/src/x{k}.py", NOW - 60 + k, work) for k in range(5)]
+        rows += [bash("b1", f"ls {other}/src && ls -la", NOW - 40, work)]
+        self.f.session(work, rows)
+        self.assertEqual(self.f.run("--discover"), [])
+
+    def test_a_linked_worktree_beside_its_project_counts_for_that_project(self):
+        work, repo = str(self.f.base / "work"), str(self.f.repo)
+        beside = self.f.base / "work" / "app-feature"
+        beside.mkdir()
+        (beside / ".git").write_text(f"gitdir: {repo}/.git/worktrees/app-feature\n")
+        self.f.session(work, [user("go", NOW - 60, work)] + [
+            self.edit(f"e{k}", f"{beside}/f{k}.py", NOW - 50 + k, str(beside)) for k in range(3)])
+        self.assertEqual([(p["project"], p["sessions"]) for p in self.f.run("--discover")], [(repo, 1)])
+
+    def test_a_folder_macos_privacy_hides_is_reported_with_the_eperm_text(self):
+        loader = importlib.machinery.SourceFileLoader("retro_scan_eperm", str(SCRIPT))
+        rs = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(rs)
+        hidden = str(self.f.base / "work")
+        with mock.patch.object(rs.os, "scandir", side_effect=PermissionError(errno.EPERM, os.strerror(errno.EPERM))):
+            self.assertEqual(rs.factory_below(hidden), ())
+        self.assertEqual(rs.BLOCKED, {hidden})
+
+    def test_a_scoped_due_run_reports_only_blocked_folders_in_its_scope(self):
+        loader = importlib.machinery.SourceFileLoader("retro_scan_scope", str(SCRIPT))
+        rs = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(rs)
+        mine, other = str(self.f.base / "work"), str(self.f.base / "elsewhere")
+        for under, expected in ((mine, False), (other, True)):
+            rs.BLOCKED.clear()
+            rs.BLOCKED.add(other)
+            err = io.StringIO()
+            with mock.patch.object(rs, "due", return_value=([], [])), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                rs.main(["--due", "--under", under])
+            self.assertEqual("cannot read 1 folder(s)" in err.getvalue(), expected, under)
+
+    def test_an_unreadable_folder_below_the_session_folder_does_not_stop_the_scan(self):
+        work, repo = str(self.f.base / "work"), str(self.f.repo)
+        locked = self.f.base / "work" / "locked" / "inner"
+        locked.mkdir(parents=True)
+        self.f.session(work, [user("go", NOW - 60, work)] + [self.edit(f"e{k}", f"{repo}/f{k}", NOW - 50 + k, work)
+                                                             for k in range(3)])
+        locked.parent.chmod(0)
+        try:
+            found = self.f.run("--discover")
+        finally:
+            locked.parent.chmod(0o755)
+        self.assertEqual([p["project"] for p in found], [repo])
+
+    def test_only_sessions_from_the_last_30_days_count_and_last_active_is_the_newest(self):
+        repo, newest = str(self.f.repo), int(NOW) - 1000
+        for age in (newest, NOW - 20 * DAY, NOW - 40 * DAY):
+            path = self.f.session(repo, [user("go", NOW - 100, repo)])
+            os.utime(path, (age, age))
+        found = self.f.run("--discover")
+        self.assertEqual(found[0]["sessions"], 2)
+        self.assertEqual(found[0]["last_active"], datetime.datetime.fromtimestamp(
+            newest, datetime.timezone.utc).isoformat(timespec="seconds"))
+
+
+class MeasureTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture()
+        self.repo = str(self.f.repo)
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def measure(self, *extra):
+        return self.f.run("--project", self.repo, "--since", iso(NOW - 3600), "--no-github", *extra)
+
+    def test_surfaces_the_known_root_causes(self):
+        r, t = self.repo, NOW - 1800
+        rows = [
+            user("no, don't debug flaky tests again, quarantine them", t, r),
+            bash("a", "rtk gh pr create --title x", t + 1, r),
+            result("a", "x509: certificate signed by unknown authority", t + 2, r),
+            bash("b", "rtk gh pr create --title x", t + 3, r, off=True),
+            result("b", "https://github.com/o/r/pull/1", t + 4, r, error=False),
+            bash("c", "cd web && npm test", t + 5, r),
+            result("c", "PreToolUse:Bash hook error: Blocked: cd X && cmd chains do not match allow rules", t + 6, r),
+            bash("d", "python3 /private/tmp/claude-501/x/scratchpad/run_tests.py", t + 7, r, off=True),
+            result("d", "ok", t + 8, r, error=False),
+            user("perfect, thanks", t + 9, r),
+        ]
+        dev = {"agentType": "software-factory:software-developer", "model": "sonnet"}
+        sub_rows = [bash("s1", "npm test", t + 10, r), result("s1", "FAIL src/a.test.ts", t + 11, r),
+                    bash("s2", "npm test", t + 300, r), bash("s3", "git status", t + 610, r)]
+        self.f.session(r, rows, subagents=[(dev, sub_rows)])
+        m = self.measure()
+        self.assertEqual(m["sessions"], 1)
+        self.assertEqual(m["sandbox_off"].get("rtk gh"), 1)
+        self.assertEqual(m["sandbox_off"].get("python3 <script>"), 1)
+        self.assertEqual(m["errors_by_class"].get("sandbox"), 1)
+        self.assertEqual(m["errors_by_class"].get("hook-block"), 1)
+        self.assertTrue(any("cd X" in k for k in m["hook_blocks"]), m["hook_blocks"])
+        self.assertEqual(m["gh_writes"], {"sandboxed": 1, "sandbox-off": 1})
+        self.assertEqual(m["user_message_counts"], {"correction": 1, "praise": 1})
+        self.assertEqual(len(m["user_messages"]["correction"]), 1)
+        dev_row = m["dispatches"]["software-factory:software-developer"]
+        self.assertEqual((dev_row["n"], dev_row["calls_per"], dev_row["errors_per"]), (1, 3.0, 1.0))
+        self.assertEqual(dev_row["median_min"], 10.0)
+        self.assertEqual(m["headline"]["corrections"], 1)
+        self.assertEqual(m["github"], {"error": "skipped"})
+
+    def test_window_and_branch_filters(self):
+        r = self.repo
+        self.f.session(r, [user("no, wrong file", NOW - 7200, r),           # before the window
+                           user("no, wrong branch", NOW - 600, r, branch="dev"),
+                           user("no, stop", NOW - 300, r)])
+        self.assertEqual(self.measure()["user_message_counts"], {"correction": 2})
+        self.assertEqual(self.measure("--branch", "dev")["user_message_counts"], {"correction": 1})
+
+    def test_counts_ask_rule_hits(self):
+        self.f.state.mkdir(parents=True)
+        (self.f.state / "settings.json").write_text(json.dumps({"permissions": {"ask": ["Bash(git push:*)"]}}))
+        r = self.repo
+        self.f.session(r, [bash("a", "git push origin feature/x", NOW - 100, r)])
+        self.assertEqual(self.measure()["ask_hits"], {"git push*": 1})
+
+    def test_github_metrics_from_gh(self):
+        bin_dir = self.f.base / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "gh"
+        fake.write_text("#!/bin/sh\n"
+                        "if [ \"$1\" = pr ]; then echo '[{\"number\":1,\"reviews\":[{\"body\":\"nit\"}],\"comments\":[{\"body\":\"why?\"}]}]'; "
+                        f"else echo '[{{\"createdAt\":\"{iso(NOW - 900)}\",\"updatedAt\":\"{iso(NOW - 300)}\",\"conclusion\":\"failure\"}}]'; fi\n")
+        fake.chmod(0o755)
+        r = self.repo
+        self.f.session(r, [user("go", NOW - 100, r)])
+        m = self.f.run("--project", r, "--since", iso(NOW - 3600), PATH=f"{bin_dir}:{os.environ['PATH']}")
+        self.assertEqual(m["github"]["merged_prs"], 1)
+        self.assertEqual(m["github"]["review_comments"], 2)
+        self.assertEqual((m["github"]["ci_runs"], m["github"]["ci_failed"], m["github"]["ci_median_min"]), (1, 1, 10.0))
+
+    def test_approvals_ask_rule_writes_error_share_and_message_filters(self):
+        self.f.state.mkdir(parents=True)
+        (self.f.state / "settings.json").write_text(json.dumps({"permissions": {"ask": ["Bash(git push:*)"]}}))
+        r, t = self.repo, NOW - 1800
+        rows = [
+            user("no, stop that", t, r),
+            user("no " + "x" * 700, t + 1, r),
+            user("<command-message>no, stop</command-message>", t + 2, r),
+            bash("a", "git push origin feature/x", t + 3, r),
+            result("a", "The user doesn't want to proceed with this tool use", t + 4, r),
+            bash("b", "ls", t + 5, r),
+            result("b", "Permission denied by auto mode classifier", t + 6, r),
+        ]
+        dev = {"agentType": "software-factory:software-developer", "model": "sonnet"}
+        sub_rows = [user("no, stop it", t, r), bash("s", "npm test", t + 7, r), result("s", "FAIL a.test.ts", t + 8, r)]
+        self.f.session(r, rows, subagents=[(dev, sub_rows)])
+        m = self.measure()
+        self.assertEqual(m["approvals"], {"user-rejected": 1, "classifier-denied": 1})
+        self.assertEqual(m["gh_writes"], {"ask-rule": 1})
+        self.assertEqual(m["subagent_error_share"], 0.33)
+        self.assertEqual(m["user_message_counts"], {"correction": 1})
+
+    def test_ci_runs_that_started_before_the_window_are_not_counted(self):
+        bin_dir = self.f.base / "bin"
+        bin_dir.mkdir()
+        runs = [{"createdAt": iso(NOW - 7200), "updatedAt": iso(NOW - 7000), "conclusion": "failure"},
+                {"createdAt": iso(NOW - 900), "updatedAt": iso(NOW - 300), "conclusion": "success"}]
+        (bin_dir / "gh").write_text(f"#!/bin/sh\nif [ \"$1\" = pr ]; then echo '[]'; else echo '{json.dumps(runs)}'; fi\n")
+        (bin_dir / "gh").chmod(0o755)
+        self.f.session(self.repo, [user("go", NOW - 100, self.repo)])
+        m = self.f.run("--project", self.repo, "--since", iso(NOW - 3600), PATH=f"{bin_dir}:{os.environ['PATH']}")
+        self.assertEqual((m["github"]["ci_runs"], m["github"]["ci_failed"]), (1, 0))
+
+    def test_an_invalid_since_is_a_usage_error(self):
+        r = subprocess.run([sys.executable, str(SCRIPT), "--project", self.repo, "--since", "last week"],
+                           capture_output=True, text=True, env=self.f.env())
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--since is not an ISO time: last week", r.stderr)
+
+    def test_out_writes_the_json_to_the_file_and_prints_its_path(self):
+        self.f.session(self.repo, [user("go", NOW - 100, self.repo)])
+        out = self.f.state / "retros" / "2026-11-14" / "m.json"
+        r = self.scan_to(out)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, str(out)))
+        self.assertEqual(json.loads(out.read_text())["project"], self.repo)
+
+    def scan_to(self, out):
+        return subprocess.run([sys.executable, str(SCRIPT), "--project", self.repo, "--since", iso(NOW - 3600),
+                               "--no-github", "--out", str(out)], capture_output=True, text=True, env=self.f.env())
+
+    def test_due_out_writes_due_json_like_the_daily_launcher(self):
+        self.f.session(self.repo, [user("go", NOW - 100, self.repo)])
+        run_dir = self.f.state / "retros" / "2026-11-14"
+        r = subprocess.run([sys.executable, str(SCRIPT), "--project", self.repo, "--since", iso(NOW - 3600),
+                            "--no-github", "--out", str(run_dir / "m.json"), "--due-out", str(run_dir)],
+                           capture_output=True, text=True, env=self.f.env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((run_dir / "due.json").read_text(), json.dumps([self.repo]) + "\n")
+
+    def test_due_out_outside_the_retros_folder_is_refused(self):
+        r = subprocess.run([sys.executable, str(SCRIPT), "--project", self.repo, "--no-github",
+                            "--due-out", str(self.f.state / "overlay")], capture_output=True, text=True,
+                           env=self.f.env())
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse((self.f.state / "overlay" / "due.json").exists())
+
+    def test_due_out_for_a_project_the_scan_did_not_discover_is_refused(self):  # #183
+        other = self.f.base / "elsewhere"
+        other.mkdir()
+        run_dir = self.f.state / "retros" / "2026-11-14"
+        r = subprocess.run([sys.executable, str(SCRIPT), "--project", str(other), "--no-github",
+                            "--due-out", str(run_dir)], capture_output=True, text=True, env=self.f.env())
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("discovers", r.stdout)
+        self.assertFalse((run_dir / "due.json").exists())
+
+    def test_out_outside_the_retros_folder_is_refused(self):
+        self.f.session(self.repo, [user("go", NOW - 100, self.repo)])
+        for out in (self.f.base / "m.json", self.f.state / "overlay" / "entries.jsonl",
+                    self.f.state / "retros" / ".." / "m.json"):
+            r = self.scan_to(out)
+            self.assertEqual(r.returncode, 2, out)
+            self.assertIn("error", json.loads(r.stdout))
+            self.assertFalse(out.exists(), out)
+
+    def test_out_through_a_symlink_is_refused(self):
+        self.f.session(self.repo, [user("go", NOW - 100, self.repo)])
+        retros = self.f.state / "retros"
+        retros.mkdir(parents=True)
+        victim = self.f.base / "victim.json"
+        victim.write_text("keep")
+        (retros / "link.json").symlink_to(victim)
+        (retros / "dirlink").symlink_to(self.f.base)
+        for out in (retros / "link.json", retros / "dirlink" / "m.json"):
+            self.assertEqual(self.scan_to(out).returncode, 2, out)
+        self.assertEqual(victim.read_text(), "keep")
+        self.assertFalse((self.f.base / "m.json").exists())
+
+    def test_github_failure_is_reported_not_fatal(self):
+        bin_dir = self.f.base / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text("#!/bin/sh\necho 'not logged in' >&2\nexit 1\n")
+        (bin_dir / "gh").chmod(0o755)
+        r = self.repo
+        self.f.session(r, [user("go", NOW - 100, r)])
+        m = self.f.run("--project", r, "--since", iso(NOW - 3600), PATH=f"{bin_dir}:{os.environ['PATH']}")
+        self.assertIn("not logged in", m["github"]["error"])
+
+    def commit_history(self, *subjects):
+        """Make self.repo a git repo whose origin/main holds one commit per subject."""
+        repo = self.repo
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.test",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.test")
+        for args in (["init", "-q", "-b", "main"],
+                     *(["commit", "-q", "--allow-empty", "-m", s] for s in subjects),
+                     ["update-ref", "refs/remotes/origin/main", "HEAD"],
+                     ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]):
+            subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, env=env)
+
+    def failing_gh_path(self):
+        bin_dir = self.f.base / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text("#!/bin/sh\necho 'x509: certificate signed by unknown authority' >&2\nexit 1\n")
+        (bin_dir / "gh").chmod(0o755)
+        return f"{bin_dir}:{os.environ['PATH']}"
+
+    def test_merged_prs_come_from_git_when_gh_fails_tls(self):
+        self.commit_history("feat (#1)", "Merge pull request #2 from a/b", "fix (#3)", "chore: no pr number")
+        r = self.repo
+        self.f.session(r, [user("go", NOW - 100, r)])
+        m = self.f.run("--project", r, "--since", iso(NOW - 3600), PATH=self.failing_gh_path())
+        self.assertIn("certificate", m["github"]["error"])
+        self.assertEqual((m["github"]["merged_prs"], m["github"]["merged_prs_source"]), (3, "git"))
+        self.assertFalse(m["github"]["prs_truncated"])
+        self.assertNotIn("github unavailable", json.dumps(m["scorecard"]["tokens_per_pr"]))
+
+    def test_git_count_is_zero_without_pr_subjects(self):
+        self.commit_history("feat: a", "fix: b")
+        r = self.repo
+        self.f.session(r, [user("go", NOW - 100, r)])
+        m = self.f.run("--project", r, "--since", iso(NOW - 3600), PATH=self.failing_gh_path())
+        self.assertEqual(m["github"]["merged_prs"], 0)
+        self.assertIn("no merged PRs", json.dumps(m["scorecard"]["tokens_per_pr"]))
+
+    def test_gh_count_stands_when_the_repo_has_no_origin_ref(self):
+        r = self.repo
+        scan = load_module()
+        gh_result = {"merged_prs": 3, "prs_truncated": False}
+        self.assertEqual(scan.with_git_count(gh_result, r, NOW - 3600, NOW), gh_result)
+
+    def test_working_gh_count_wins_over_a_different_git_count(self):
+        self.commit_history("feat (#1)", "fix (#2)")
+        gh_result = {"merged_prs": 3, "prs_truncated": False}
+        self.assertEqual(load_module().with_git_count(gh_result, self.repo, NOW - 3600, NOW + 3600), gh_result)
+
+    def test_working_gh_count_stands_when_git_finds_zero(self):
+        self.commit_history("feat: a", "fix: b")
+        gh_result = {"merged_prs": 3, "prs_truncated": False}
+        self.assertEqual(load_module().with_git_count(gh_result, self.repo, NOW - 3600, NOW + 3600), gh_result)
+
+    def test_no_github_flag_skips_the_git_count(self):
+        self.commit_history("feat (#1)", "fix (#2)")
+        gh_result = {"error": "skipped"}
+        self.assertEqual(load_module().with_git_count(gh_result, self.repo, NOW - 3600, NOW + 3600), gh_result)
+
+
+def load_module():
+    loader = importlib.machinery.SourceFileLoader("retro_scan_under_test", str(SCRIPT))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+class RobustnessTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture()
+        self.repo = str(self.f.repo)
+        self.scan = load_module()
+        patcher = mock.patch.dict(os.environ, self.f.env())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def measure(self):
+        return self.f.run("--project", self.repo, "--since", iso(NOW - 3600), "--no-github")
+
+    def test_script_parses_as_python_3_9(self):
+        ast.parse(SCRIPT.read_text(), feature_version=(3, 9))
+
+    def test_non_string_cwd_is_skipped_and_the_scan_goes_on(self):
+        r = self.repo
+        self.f.session(r, [{"type": "user", "timestamp": iso(NOW - 60), "cwd": 5}])
+        self.f.session(r, [user("fine", NOW - 30, r)])
+        found = self.f.run("--discover")
+        self.assertEqual([p["sessions"] for p in found], [1])
+
+    def test_unreadable_file_is_skipped_and_counted(self):
+        r = self.repo
+        self.f.session(r, [user("fine", NOW - 30, r)])
+        locked = self.f.session(r, [user("locked", NOW - 20, r)])
+        locked.chmod(0o000)
+        try:
+            self.assertEqual([p["sessions"] for p in self.f.run("--discover")], [1])
+            self.assertIn("1 unreadable", self.f.stderr)
+            self.assertEqual(self.scan.session_cwd(locked), None)
+            self.assertEqual(self.scan.SKIPPED, {str(locked)})
+        finally:
+            locked.chmod(0o644)
+
+    def test_file_removed_between_glob_and_stat_is_skipped(self):
+        ghost = self.f.projects / "-gone" / "ghost.jsonl"
+        with mock.patch.object(Path, "glob", return_value=[ghost]):
+            self.assertEqual(list(self.scan.main_sessions(0)), [])
+
+    def test_bad_json_line_and_truncated_last_line_are_ignored(self):
+        r = self.repo
+        path = self.f.session(r, [user("no, stop", NOW - 30, r)])
+        path.write_text("not json\n" + path.read_text() + '{"type": "us')
+        self.assertEqual(self.measure()["user_message_counts"], {"correction": 1})
+
+    def test_odd_field_types_do_not_crash_the_scan(self):
+        r, t = self.repo, NOW - 60
+        odd = [
+            {"type": "user", "timestamp": iso(t), "cwd": r, "message": "just a string"},
+            {"type": "user", "timestamp": iso(t), "cwd": r, "message": {"content": [{"type": "text", "text": 7}]}},
+            {"type": "assistant", "timestamp": iso(t), "cwd": r, "message": {"content": [
+                {"type": "tool_use", "id": ["x"], "name": 5, "input": "oops"},
+                {"type": "tool_use", "id": "b", "name": "Bash", "input": {"command": 42}},
+                {"type": "tool_result", "tool_use_id": ["x"], "content": None, "is_error": True}]}},
+            {"type": "user", "timestamp": 12345, "cwd": r},
+        ]
+        self.f.session(r, odd)
+        m = self.measure()
+        self.assertEqual((m["sessions"], m["tool_calls"], m["errors_by_class"]), (1, 2, {"other": 1}))
+
+    def test_git_push_text_inside_a_commit_message_is_not_a_write(self):
+        r = self.repo
+        self.f.session(r, [bash("a", 'git commit -m "docs: say when to git push"', NOW - 50, r),
+                           bash("b", "git push origin feature/x", NOW - 40, r)])
+        self.assertEqual(self.measure()["gh_writes"], {"sandboxed": 1})
+
+    def test_subagent_log_older_than_the_window_is_not_parsed(self):
+        r, t = self.repo, NOW - 600
+        meta = {"agentType": "software-factory:software-developer", "model": "sonnet"}
+        path = self.f.session(r, [user("go", t, r)], subagents=[(meta, [bash("s", "ls", t, r), bash("s2", "ls", t + 60, r)])])
+        old = NOW - 10 * DAY
+        for sub in (path.parent / path.stem / "subagents").glob("agent-0.jsonl"):
+            os.utime(sub, (old, old))
+        self.assertEqual(self.measure()["dispatches"], {})
+
+    def test_rows_after_the_until_bound_are_left_out(self):
+        r = self.repo
+        self.f.session(r, [user("no, stop", NOW - 100, r), user("no, wrong", NOW - 10, r)])
+        m = self.scan.measure(r, NOW - 3600, until=NOW - 50, with_github=False)
+        self.assertEqual(m["user_message_counts"], {"correction": 1})
+
+    def test_messages_of_subagent_logs_are_not_collected(self):
+        path = self.f.session(self.repo, [user("no, stop", NOW - 100, self.repo)])
+        self.assertEqual(self.scan.scan_file(path, 0, NOW + 1, sub=True)["messages"], [])
+        self.assertEqual(self.scan.scan_file(path, 0, NOW + 1)["messages"], ["no, stop"])
+
+    def test_p90_picks_the_value_at_ninety_percent_and_clamps_to_the_last(self):
+        self.assertEqual((self.scan.p90(list(range(1, 11))), self.scan.p90([5])), (10, 5))
+        runs = [{"model": "m", "minutes": n, "calls": 1, "errors": 0, "effort": "default", "tokens": 0}
+                for n in range(1, 11)]
+        self.assertEqual(self.scan.dispatch_table({"a": runs})["a"]["p90_min"], 10.0)
+
+    def test_due_scans_transcripts_once_for_all_projects(self):
+        other = self.f.base / "work" / "other"
+        (other / "docs" / "factory").mkdir(parents=True)
+        (other / "docs" / "factory" / "status.md").write_text("# Status\n")
+        for repo in (self.repo, str(other)):
+            self.f.session(repo, [user("a", NOW - 100, repo)])
+            self.f.session(repo, [user("b", NOW - 50, repo)])
+        with mock.patch.object(self.scan, "remote_main", return_value=("abc", None)), \
+                mock.patch.object(self.scan, "session_cwd", wraps=self.scan.session_cwd) as reads:
+            due, skipped = self.scan.due()
+        self.assertEqual((len(due), skipped, reads.call_count), (2, [], 4))
+
+    def test_due_under_a_folder_checks_only_the_projects_it_covers(self):
+        work = self.f.base / "work"
+        other = work / "other"
+        (other / "docs" / "factory").mkdir(parents=True)
+        (other / "docs" / "factory" / "status.md").write_text("# Status\n")
+        for repo in (self.repo, str(other)):
+            self.f.session(repo, [user("a", NOW - 100, repo)])
+            self.f.session(repo, [user("b", NOW - 50, repo)])
+        asked = []
+        with mock.patch.object(self.scan, "remote_main", side_effect=lambda p: asked.append(p) or ("abc", None)):
+            inside = self.scan.due(self.repo + "/.claude/worktrees/fix")[0]
+            beside = self.scan.due(str(work))[0]
+            self.scan.factory_below.cache_clear()
+            with mock.patch.object(self.scan.Path, "home", return_value=work):
+                home = self.scan.due(str(work))[0]
+        self.assertEqual([d["project"] for d in inside], [self.repo])
+        self.assertEqual(sorted(d["project"] for d in beside), sorted([self.repo, str(other)]))
+        self.assertEqual(home, [])  # a session in the home folder starts no retro
+        self.assertEqual(asked.count(str(other)), 1)  # git ran only where the folder covers the project
+
+    def test_remote_main_never_prompts_and_has_a_short_timeout(self):
+        completed = subprocess.CompletedProcess([], 0, stdout="abc\trefs/heads/main\n", stderr="")
+        with mock.patch.object(self.scan.subprocess, "run", return_value=completed) as run:
+            self.assertEqual(self.scan.remote_main(self.repo), ("abc", None))
+        self.assertEqual(run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+        self.assertLessEqual(run.call_args.kwargs["timeout"], 30)
+
+    def test_due_reports_a_project_whose_remote_cannot_be_read(self):
+        r = self.repo
+        self.f.session(r, [user("a", NOW - 100, r)])
+        self.f.session(r, [user("b", NOW - 50, r)])
+        self.assertEqual(self.f.run("--due"), [])
+        self.assertIn(f"skipped {r}", self.f.stderr)
+
+    def test_github_says_when_the_list_limit_truncates(self):
+        bin_dir = self.f.base / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "prs.json").write_text(json.dumps([{"number": n, "reviews": [], "comments": []} for n in range(50)]))
+        (bin_dir / "gh").write_text(f"#!/bin/sh\nif [ \"$1\" = pr ]; then cat {bin_dir}/prs.json; else echo '[]'; fi\n")
+        (bin_dir / "gh").chmod(0o755)
+        self.f.session(self.repo, [user("go", NOW - 100, self.repo)])
+        m = self.f.run("--project", self.repo, "--since", iso(NOW - 3600), PATH=f"{bin_dir}:{os.environ['PATH']}")
+        self.assertEqual((m["github"]["prs_truncated"], m["github"]["ci_runs_truncated"]), (True, False))
+
+
+class DueTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture()
+        self.repo = str(self.f.repo)
+        origin = self.f.base / "origin.git"
+        run = lambda *a: subprocess.run([*GIT, *a], check=True, capture_output=True)  # noqa: E731
+        run("init", "--bare", str(origin))
+        run("-C", self.repo, "init")
+        run("-C", self.repo, "add", ".")
+        run("-C", self.repo, "commit", "-m", "init")
+        run("-C", self.repo, "remote", "add", "origin", str(origin))
+        run("-C", self.repo, "push", "origin", "HEAD:main")
+        self.sha = subprocess.run(["git", "-C", self.repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def test_due_needs_two_sessions_and_a_moved_main(self):
+        r = self.repo
+        self.f.session(r, [user("one", NOW - 100, r)])
+        self.assertEqual(self.f.run("--due"), [])
+        self.f.session(r, [user("two", NOW - 50, r)])
+        due = self.f.run("--due")
+        self.assertEqual([(d["project"], d["sha"], d["sessions"]) for d in due], [(r, self.sha, 2)])
+        self.f.state.mkdir(parents=True, exist_ok=True)
+        (self.f.state / "retro-metrics.jsonl").write_text(
+            json.dumps({"project": r, "sha": self.sha, "until": iso(NOW - 3600)}) + "\n")
+        self.assertEqual(self.f.run("--due"), [])
+
+    def record_retro(self, until):
+        self.f.state.mkdir(parents=True, exist_ok=True)
+        (self.f.state / "retro-metrics.jsonl").write_text(
+            json.dumps({"project": self.repo, "sha": "older-sha", "until": iso(until)}) + "\n")
+
+    def session_aged(self, t):
+        path = self.f.session(self.repo, [user("go", NOW - 100, self.repo)])
+        os.utime(path, (t, t))
+
+    def test_sessions_from_before_the_last_retro_do_not_count(self):
+        self.record_retro(NOW - 3600)
+        self.session_aged(NOW - 7200)
+        self.session_aged(NOW - 50)
+        self.assertEqual(self.f.run("--due"), [])
+
+    def test_a_session_after_an_old_retro_is_still_found(self):
+        self.record_retro(NOW - 45 * DAY)
+        self.session_aged(NOW - 40 * DAY)
+        self.session_aged(NOW - 50)
+        due = self.f.run("--due")
+        self.assertEqual([(d["project"], d["sessions"]) for d in due], [(self.repo, 2)])
+
+
+class PlainRepoTests(unittest.TestCase):
+    """The "projects": "all" setting: sessions of any git repo are mapped, due rows are report-only."""
+
+    def setUp(self):
+        self.f = Fixture()
+        self.home = self.f.base / "home"
+        self.web = self.f.base / "work" / "acme web"  # a space: the encoded folder name cannot be decoded back
+        (self.web / ".git").mkdir(parents=True)
+        self.home.mkdir()
+        self.f.state.mkdir()
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def setting(self, value):
+        (self.f.state / "retro-settings.json").write_text(json.dumps({"projects": value}))
+
+    def session(self, cwd, t=NOW - 60):
+        """A transcript in a folder named as Claude Code names it (every non-alphanumeric turned into a dash)."""
+        folder = self.f.projects / ("-" + re.sub(r"[^A-Za-z0-9]", "-", str(cwd)))
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"s{len(list(self.f.projects.glob('*/*.jsonl')))}.jsonl"
+        path.write_text(json.dumps(user("go", t, str(cwd))) + "\n")
+        os.utime(path, (t, t))  # the due window compares file times
+
+    def due(self, *args):
+        return self.f.run("--due", *args, HOME=str(self.home))
+
+    def two_web_sessions(self):
+        self.session(self.web)
+        self.session(str(self.web) + "/.claude/worktrees/x")
+
+    def test_the_setting_off_or_factory_leaves_plain_repos_out(self):
+        self.two_web_sessions()
+        self.assertEqual(self.due(), [])
+        self.setting("factory")
+        self.assertEqual(self.due(), [])
+        self.assertEqual(self.f.run("--discover", HOME=str(self.home)), [])
+
+    def test_all_lists_a_plain_repo_with_two_sessions_as_report_only(self):
+        self.setting("all")
+        self.two_web_sessions()
+        rows = self.due()
+        self.assertEqual([(r["project"], r["sha"], r["sessions"], r["report_only"]) for r in rows],
+                         [(str(self.web), None, 2, True)])
+
+    def test_one_session_is_not_due(self):
+        self.setting("all")
+        self.session(self.web)
+        self.assertEqual(self.due(), [])
+
+    def test_the_home_folder_and_a_folder_with_no_repo_map_to_nothing(self):
+        self.setting("all")
+        bare = self.f.base / "work" / "bare"
+        bare.mkdir()
+        for cwd in (self.home, self.home, bare, bare):
+            self.session(cwd)
+        self.assertEqual(self.due(), [])
+
+    def test_a_linked_worktree_elsewhere_maps_to_its_main_checkout(self):
+        self.setting("all")
+        linked = self.f.base / "elsewhere"
+        linked.mkdir()
+        self.link_worktree(linked, self.web)
+        self.session(self.web)
+        self.session(linked)
+        self.assertEqual([(r["project"], r["sessions"]) for r in self.due()], [(str(self.web), 2)])
+
+    def link_worktree(self, linked, main):
+        """What git writes for a linked worktree: a .git file, and an entry in the main checkout that points back."""
+        entry = main / ".git" / "worktrees" / linked.name
+        entry.mkdir(parents=True)
+        (entry / "gitdir").write_text(f"{linked}/.git\n")
+        (linked / ".git").write_text(f"gitdir: {entry}\n")
+
+    def planted(self, target):
+        """Two sessions in a folder whose .git file names target as the main checkout; the rows --due gives."""
+        folder = self.f.base / "unpacked"
+        folder.mkdir(exist_ok=True)
+        (folder / ".git").write_text(f"gitdir: {target}/.git/worktrees/x\n")
+        self.session(folder)
+        self.session(folder)
+        return self.due()
+
+    def test_a_planted_git_file_never_maps_to_the_home_folder_or_above(self):
+        self.setting("all")
+        (self.home / ".git" / "worktrees" / "x").mkdir(parents=True)  # even with a real-looking target
+        (self.home / ".git" / "worktrees" / "x" / "gitdir").write_text(f"{self.f.base}/unpacked/.git\n")
+        self.assertEqual(self.planted(self.home), [])
+
+    def test_a_planted_git_file_never_maps_to_root_or_a_missing_repo(self):
+        self.setting("all")
+        self.assertEqual(self.planted(""), [])  # gitdir: //.git/worktrees/x
+        self.assertEqual(self.planted(self.f.base / "missing"), [])
+
+    def test_a_worktree_entry_that_points_elsewhere_is_not_a_linked_worktree(self):
+        self.setting("all")
+        linked = self.f.base / "elsewhere"
+        linked.mkdir()
+        self.link_worktree(linked, self.web)
+        (self.web / ".git" / "worktrees" / "elsewhere" / "gitdir").write_text(f"{self.f.base}/other/.git\n")
+        self.session(self.web)
+        self.session(linked)
+        self.assertEqual(self.due(), [])
+
+    def test_a_cwd_that_reaches_the_home_folder_by_dotdot_or_link_maps_to_nothing(self):
+        self.setting("all")
+        (self.home / ".git").mkdir()  # a dotfiles repo
+        (self.home / "x").mkdir()
+        (self.f.base / "link").symlink_to(self.home)
+        for cwd in (f"{self.home}/x/..", self.f.base / "link"):
+            self.session(cwd)
+        self.assertEqual(self.due(), [])
+
+    def test_a_submodule_session_counts_for_the_repo_around_it(self):
+        self.setting("all")
+        sub = self.web / "lib"
+        sub.mkdir()
+        (sub / ".git").write_text("gitdir: ../.git/modules/lib\n")  # a .git file that is no worktree pointer
+        self.session(sub)
+        self.session(sub)
+        self.assertEqual([(r["project"], r["sessions"]) for r in self.due()], [(str(self.web), 2)])
+
+    def test_a_repo_under_a_hidden_folder_is_a_project_like_any_other(self):
+        self.setting("all")
+        clone = self.f.base / "work" / ".cache" / "clone"
+        (clone / ".git").mkdir(parents=True)
+        self.session(clone)
+        self.session(clone)
+        self.assertEqual([r["project"] for r in self.due()], [str(clone)])  # the 5 a day cap bounds the cost
+
+    def test_a_relative_cwd_maps_to_nothing(self):
+        self.setting("all")
+        for _ in range(2):
+            self.session(".")
+        r = subprocess.run([sys.executable, str(SCRIPT), "--due"], capture_output=True, text=True, cwd=self.web,
+                           env=self.f.env(HOME=str(self.home)))  # launched inside a repo, which must not decide
+        self.assertEqual(json.loads(r.stdout), [])
+
+    def sessions_in_home_and_a_plain_repo(self):
+        """Two sessions in home/proj and two in home, plus two in the plain repo: the control that proves the setting
+        is live (the state folder must sit outside every git tree, or retro-scan ignores the setting)."""
+        self.setting("all")
+        (self.home / "proj").mkdir()
+        for cwd in (self.home / "proj", self.home, self.web):
+            self.session(cwd)
+            self.session(cwd)
+        return [r["project"] for r in self.due()]
+
+    def test_a_dotfiles_repo_in_the_home_folder_is_never_a_project(self):
+        (self.home / ".git").mkdir()
+        self.assertEqual(self.sessions_in_home_and_a_plain_repo(), [str(self.web)])
+
+    def test_a_repo_above_the_home_folder_is_never_a_project(self):
+        top = self.f.base / "top"
+        (top / ".git").mkdir(parents=True)
+        self.home = top / "home"
+        self.home.mkdir()
+        self.assertEqual(self.sessions_in_home_and_a_plain_repo(), [str(self.web)])
+
+    def test_a_case_variant_of_the_home_folder_is_still_the_home_folder(self):
+        variant = self.home.with_name("HOME")
+        if variant.exists() is False:
+            return  # case-sensitive file system: no variant exists to test (CI forbids skips)
+        (self.home / ".git").mkdir()
+        self.setting("all")
+        for cwd in (variant, variant / "proj"):
+            self.session(cwd)
+            self.session(cwd)
+        self.assertEqual(self.due(), [])
+
+    def test_a_gitdir_with_dotdot_cannot_leave_the_main_checkouts_worktrees_folder(self):
+        self.setting("all")
+        other = self.f.base / "other"
+        (other / ".git").mkdir(parents=True)
+        entry = self.f.base / "unpacked" / "e"
+        entry.mkdir(parents=True)
+        (entry / "gitdir").write_text(f"{self.f.base}/unpacked/.git\n")
+        (self.f.base / "unpacked" / ".git").write_text(f"gitdir: {other}/.git/worktrees/../../../unpacked/e\n")
+        self.session(self.f.base / "unpacked")
+        self.session(self.f.base / "unpacked")
+        self.assertEqual(self.due(), [])
+
+    def test_a_factory_project_inside_a_plain_repo_keeps_its_sessions(self):
+        self.setting("all")
+        inner = self.web / "tools" / "app"
+        (inner / "docs" / "factory").mkdir(parents=True)
+        (inner / "docs" / "factory" / "status.md").write_text("# Status\n")
+        self.session(inner)
+        self.session(inner)
+        self.session(self.web)
+        found = {p["project"]: p["sessions"] for p in self.f.run("--discover", HOME=str(self.home))}
+        self.assertEqual(found, {str(inner): 2, str(self.web): 1})  # the repo's own session never joins the project
+
+    def test_a_folder_above_several_repos_votes_for_the_one_it_worked_in(self):
+        self.setting("all")
+        work, other = self.f.base / "work", self.f.base / "work" / "other"
+        (other / ".git").mkdir(parents=True)
+        calls = [bash(f"b{k}", f'git -C "{self.web}" status', NOW - 50 + k, str(work)) for k in range(3)]
+        for _ in range(2):
+            self.session_rows(work, [user("go", NOW - 60, str(work)), *calls])
+        self.assertEqual([(r["project"], r["sessions"]) for r in self.due("--under", str(work))], [(str(self.web), 2)])
+
+    def session_rows(self, cwd, rows):
+        folder = self.f.projects / ("-" + re.sub(r"[^A-Za-z0-9]", "-", str(cwd)))
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"s{len(list(self.f.projects.glob('*/*.jsonl')))}.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows))
+
+    def test_under_a_repo_folder_covers_that_repo(self):
+        self.setting("all")
+        self.two_web_sessions()
+        self.assertEqual([r["project"] for r in self.due("--under", str(self.web))], [str(self.web)])
+        self.assertEqual(self.due("--under", str(self.f.base / "work" / "bare")), [])
+
+    def test_an_earlier_report_run_moves_the_window_to_its_due_json(self):
+        self.setting("all")
+        self.two_web_sessions()
+        run = self.f.state / "retros" / "2026-01-01" / "acme-web"
+        run.mkdir(parents=True)
+        listed = run / "due.json"
+        listed.write_text(json.dumps([str(self.web)]))
+        os.utime(listed, (NOW - 30, NOW - 30))  # newer than both sessions
+        self.assertEqual(self.due(), [])
+        os.utime(listed, (NOW - 3600, NOW - 3600))
+        rows = self.due()
+        self.assertEqual((rows[0]["sessions"], rows[0]["since"]), (2, iso(NOW - 3600)[:19] + "+00:00"))
+
+    def test_a_factory_row_has_no_report_only_field_and_keeps_its_origin_check(self):
+        scan = load_module()
+        with mock.patch.dict(os.environ, self.f.env()), mock.patch.object(scan, "remote_main", return_value=("abc", None)):
+            row, reason = scan.due_row(str(self.f.repo), [(None, None, str(self.f.repo), NOW)] * 2)
+        self.assertEqual((row["sha"], "report_only" in row, reason), ("abc", False, None))
+
+
+def assistant(t, cwd, text=None, *tools):
+    blocks = [{"type": "text", "text": text}] if text else []
+    blocks += [{"type": "tool_use", "id": i, "name": n, "input": inp} for i, n, inp in tools]
+    return {"type": "assistant", "timestamp": iso(t), "cwd": cwd, "gitBranch": "main", "message": {"content": blocks}}
+
+
+def question(text, *labels):
+    return {"question": text, "options": [{"label": x} for x in labels]}
+
+
+class ScorecardTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture()
+        self.repo = str(self.f.repo)
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def measure(self):
+        return self.f.run("--project", self.repo, "--since", iso(NOW - 3600), "--no-github")
+
+    def test_scheduled_prompt_is_not_a_correction(self):
+        r, t = self.repo, NOW - 600
+        flags = [{"isMeta": True}, {"promptSource": "system"}, {"turnOrigin": "scheduled"},
+                 {"turnOrigin": "task_notification"}, {"turnOrigin": "peer"}]
+        rows = [dict(user("no, stop, check the build again", t + i, r), **flag) for i, flag in enumerate(flags)]
+        rows.append(dict(user("no, wrong file", t + 9, r), turnOrigin="human"))
+        self.f.session(r, rows)
+        m = self.measure()
+        self.assertEqual(m["user_message_counts"], {"correction": 1})
+        self.assertEqual(m["scorecard"]["touches"], {"value": 1})
+
+    def test_a_legacy_cron_prompt_is_dropped_by_its_prefix(self):
+        r, t = self.repo, NOW - 600
+        prompt = "Nightly sweep: stop and report anything wrong with the build again, then wait"
+        self.f.session(r, [assistant(t, r, None, ("c1", "CronCreate", {"prompt": prompt})),
+                           user(prompt, t + 5, r), user("no, wrong file", t + 9, r)])
+        m = self.measure()
+        self.assertEqual(m["user_message_counts"], {"correction": 1})
+        self.assertEqual(m["scorecard"]["touches"], {"value": 1})
+
+    def write_decisions(self, *lines):
+        (self.f.repo / "docs" / "factory" / "decisions.md").write_text("# Decisions\n" + "\n".join(lines) + "\n")
+
+    def test_scorecard_values_for_one_hand_computed_session(self):
+        r, t0 = self.repo, NOW - 1800
+        self.write_decisions("- 2026-11-01 | db | Q: Which   BRANCH should merge? | A: main | by: owner",
+                             "- 2026-11-02 | ui | Q: Dark mode? | A: yes | by: owner")
+        q1 = ("q1", "AskUserQuestion", {"questions": [question("Which database?", "Postgres (Recommended)", "SQLite"),
+                                                     question("Which branch should merge?", "main", "dev")]})
+        q2 = ("q2", "AskUserQuestion", {"questions": [question("which database", "Postgres", "SQLite")]})
+        cron = "Nightly sweep: stop and report anything wrong with the build again, then wait"
+        rows = [
+            assistant(t0, r, "word " * 46, q1),                                 # 46 words read: 0.2 min
+            result("q1", "User has answered: Postgres", t0 + 60, r, error=False),   # touch 1 (answer), calls 1
+            user("ok", t0 + 120, r),                                           # touch 2 (ack), 1 word: 1/35
+            assistant(t0 + 180, r, "word " * 23, ("b1", "Bash", {"command": "ls"})),   # 23 words: 0.1 min
+            user("please rename the module to billing now", t0 + 240, r),      # touch 3, 7 words: 0.2 min, calls 2
+            assistant(t0 + 300, r, None, ("b2", "Bash", {"command": "ls"})),
+            user("<command-name>/compact</command-name>", t0 + 360, r),        # touch 4 (compact), calls 3, 1 word
+            assistant(t0 + 420, r, None, q2),
+            result("q2", "The user doesn't want to proceed with this tool use", t0 + 480, r),  # rejected: 0.2 min
+            assistant(t0 + 500, r, None, ("c1", "CronCreate", {"prompt": cron})),
+            user(cron, t0 + 540, r),                                           # legacy cron fire: dropped
+            dict(user("no, stop, check the build again", t0 + 600, r), isMeta=True, turnOrigin="scheduled"),
+        ]
+        self.f.session(r, rows)
+        self.f.session(r, [bash("z", "git status", NOW - 100, r)])             # a second session needing no one
+        m = self.measure()
+        card = m["scorecard"]
+        for key in ("tokens_per_pr", "defects_per_pr", "repeat_rate", "time_to_done_h", "business_checks",
+                    "task_cycle_h", "majors_first_review", "approval_prompts", "corrections", "interventions"):
+            card.pop(key)  # the delivery metrics have their own tests
+        self.assertEqual(card, {
+            "touches": {"value": 4},
+            "ack_touches": {"value": 1},
+            "compact_touches": {"value": 1},
+            "questions": {"value": 3},
+            "avoidable_share": {"value": 0.33},   # 1 of 3 offered a (Recommended) option
+            "repeat_ask_rate": {"value": 0.67},   # "which branch should merge" in decisions.md, "which database" again
+            "attention_min": {"value": 1.36},     # 0.2+1/35 + 0.1+0.2 + 1/35 + 0.2 per question (3) and rejection (1)
+            "autonomy_ratio": {"value": 0.5},     # the second session has 0 touches, the first 4
+            "median_run_min": {"value": 2.0},     # gaps of 1, 2 and 2 minutes
+            "median_run_calls": {"value": 1.0},   # gaps of 0, 1 and 1 tool calls
+        })
+        self.assertEqual(m["user_message_counts"], {})
+        self.assertEqual((m["headline"]["sessions"], m["headline"]["corrections"]), (2, 0))
+
+    def test_no_questions_gives_null_with_a_reason(self):
+        r = self.repo
+        self.f.session(r, [user("go ahead", NOW - 100, r)])
+        card = self.measure()["scorecard"]
+        self.assertEqual(card["repeat_ask_rate"], {"value": None, "why": "no questions"})
+        self.assertEqual(card["avoidable_share"], {"value": None, "why": "no questions"})
+        self.assertEqual(card["ack_touches"], {"value": 1})
+        self.assertEqual(card["median_run_min"]["value"], None)
+
+    def touches_after_cron(self, prompt, *owner_texts):
+        r, t = self.repo, NOW - 600
+        rows = [assistant(t, r, None, ("c1", "CronCreate", {"prompt": prompt}))]
+        rows += [user(text, t + 1 + i, r) for i, text in enumerate(owner_texts)]
+        self.f.session(r, rows)
+        return self.measure()["scorecard"]["touches"]["value"]
+
+    def test_a_short_cron_prompt_drops_only_an_exact_match(self):
+        prompt = "check the deploy status daily"
+        self.assertEqual(self.touches_after_cron(prompt, prompt.upper() + "."), 0)
+
+    def test_an_owner_message_quoting_a_short_cron_prompt_plus_a_comment_is_kept(self):
+        prompt = "check the deploy status daily"
+        self.assertEqual(self.touches_after_cron(prompt, prompt + ", and also fix the footer"), 1)
+
+    def test_a_cron_prompt_under_20_characters_does_not_drop_a_longer_message(self):
+        self.assertEqual(self.touches_after_cron("check status", "check status of the deploy please"), 1)
+
+    def test_a_cron_prompt_under_20_characters_drops_nothing_even_when_equal(self):
+        self.assertEqual(self.touches_after_cron("check status", "check status"), 1)
+
+    def test_an_empty_cron_prompt_drops_nothing(self):
+        self.assertEqual(self.touches_after_cron("", "hello there"), 1)
+
+    def test_a_short_ack_that_starts_with_an_ack_phrase_counts(self):
+        r = self.repo
+        texts = ["yes, go ahead", "Merge when green.", "yes please go ahead and do all of it now", "okay then"]
+        self.f.session(r, [user(x, NOW - 100 + i, r) for i, x in enumerate(texts)])
+        card = self.measure()["scorecard"]
+        self.assertEqual((card["touches"]["value"], card["ack_touches"]["value"]), (4, 2))
+
+    def test_typing_time_counts_at_most_200_words_per_touch(self):
+        r = self.repo
+        self.f.session(r, [user("word " * 300, NOW - 100, r)])
+        self.assertEqual(self.measure()["scorecard"]["attention_min"], {"value": 5.71})  # 200 / 35
+
+    def test_decisions_md_with_a_huge_whitespace_line_is_read_fast(self):
+        self.write_decisions("- Q:" + " " * 900_000 + "x", "- 2026-11-01 | db | Q: Which db? | A: pg | by: owner")
+        started = time.monotonic()
+        found = load_module().decided_questions(self.repo)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIn("which db", found)
+
+    def test_decisions_md_is_read_capped_and_a_symlink_is_skipped(self):
+        module = load_module()
+        self.write_decisions("x" * module.DECISIONS_MAX_BYTES, "- Q: Past the cap? | A: no")
+        self.assertEqual(module.decided_questions(self.repo), set())
+        path = self.f.repo / "docs" / "factory" / "decisions.md"
+        elsewhere = self.f.base / "elsewhere.md"
+        elsewhere.write_text("- Q: Which db? | A: pg\n")
+        path.unlink()
+        path.symlink_to(elsewhere)
+        self.assertEqual(module.decided_questions(self.repo), set())
+
+    def test_a_state_dir_the_sandbox_blocks_prints_the_fix_and_exits_2(self):
+        retros = self.f.state / "retros"
+        retros.mkdir(parents=True)
+        r = self.repo
+        self.f.session(r, [user("go", NOW - 100, r)])
+        retros.chmod(0o500)
+        try:
+            proc = subprocess.run([sys.executable, str(SCRIPT), "--project", r, "--since", iso(NOW - 3600),
+                                   "--no-github", "--out", str(retros / "x" / "scan.json")],
+                                  capture_output=True, text=True, env=self.f.env())
+        finally:
+            retros.chmod(0o700)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("sandbox.filesystem.allowWrite", proc.stderr)
+        self.assertIn(str(self.f.state), proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+
+TODAY = time.strftime("%Y-%m-%d", time.gmtime(NOW))
+FACTS = "docs/architecture/project-facts.md"
+REF = "refs/remotes/origin/main"
+VALID_FACTS = ("# Facts\n- Approvals: prod-only\n- Prod targets: branch:main, tag:*, cmd:`./scripts/promote prod`\n"
+               "- Non-prod targets: branch:*\n")
+
+
+def usage_row(t, cwd, message_id, **tokens):
+    fields = {"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 0}
+    fields.update(tokens)
+    return {"type": "assistant", "timestamp": iso(t), "cwd": cwd, "gitBranch": "main",
+            "message": {"id": message_id, "usage": fields, "content": []}}
+
+
+def closed_issue(title, hours, reason="COMPLETED"):
+    return {"title": title, "stateReason": reason, "createdAt": iso(NOW - 1800 - hours * 3600), "closedAt": iso(NOW - 1800)}
+
+
+class DeliveryTestCase(unittest.TestCase):
+    """A fixture project, optionally a git repo with a bare origin, and a fake `gh` on PATH."""
+
+    def setUp(self):
+        self.f = Fixture()
+        self.repo = str(self.f.repo)
+        self.bin = self.f.base / "bin"
+        self.bin.mkdir()
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def fake_gh(self, prs=0, issues=()):
+        body = ("#!/bin/sh\n"
+                f"case \"$1\" in pr) echo '{json.dumps([{'number': n} for n in range(prs)])}';; "
+                f"issue) echo '{json.dumps(list(issues))}';; *) echo '[]';; esac\n")
+        (self.bin / "gh").write_text(body)
+        (self.bin / "gh").chmod(0o755)
+        return {"PATH": f"{self.bin}:{os.environ['PATH']}"}
+
+    def scan(self, *args, **env):
+        return self.f.run("--project", self.repo, "--since", iso(NOW - 3600), *args, **env)
+
+    def card(self, *args, **env):
+        return self.scan(*args, **env)["scorecard"]
+
+    def git(self, *args, folder=None):
+        subprocess.run([*GIT, "-C", str(folder or self.f.repo), *args], check=True, capture_output=True)
+
+    def write(self, relative, text, executable=False):
+        path = self.f.repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(0o755 if executable else 0o644)
+
+    def commit_all(self):
+        self.git("add", "-A")
+        self.git("commit", "-m", "x")
+        self.git("push", "-q", "origin", "main")
+
+    def init_repo(self, facts, scripts=None):
+        """Commit the facts and scripts on main, push them to a bare origin and record origin's default branch."""
+        origin = self.f.base / "origin.git"
+        subprocess.run([*GIT, "init", "-q", "--bare", str(origin)], check=True, capture_output=True)
+        self.git("init", "-q")
+        self.git("remote", "add", "origin", str(origin))
+        self.write(FACTS, facts)
+        for name, text in (scripts or {}).items():
+            self.write(name, text, executable=True)
+        self.git("add", "-A")
+        self.git("commit", "-m", "init")
+        self.git("push", "-q", "origin", "main")
+        self.git("remote", "set-head", "origin", "main")
+
+    def ran(self, name):
+        return (self.f.repo / name).exists()
+
+
+class TokenAndDispatchTests(DeliveryTestCase):
+    def test_tokens_per_pr_counts_a_repeated_message_id_once_across_main_and_subagent_files(self):
+        r, t = self.repo, NOW - 1800
+        main = [usage_row(t, r, "m1", input_tokens=100, output_tokens=10, cache_read_input_tokens=1000,
+                          cache_creation_input_tokens=5),
+                usage_row(t + 1, r, "m1", input_tokens=100, output_tokens=10, cache_read_input_tokens=1000,
+                          cache_creation_input_tokens=5)]
+        sub = [usage_row(t + 2, r, "m1", input_tokens=100, output_tokens=10, cache_read_input_tokens=1000,
+                         cache_creation_input_tokens=5), usage_row(t + 3, r, "m2", input_tokens=50, output_tokens=5)]
+        self.f.session(r, main, subagents=[({"agentType": "x"}, sub)])
+        card = self.card(**self.fake_gh(prs=1))
+        self.assertEqual(card["tokens_per_pr"], {"value": {"input": 150, "cache_read": 1000, "cache_write": 5, "output": 15}})
+
+    def test_tokens_per_pr_is_null_with_a_reason_without_merged_prs_or_without_github(self):
+        self.f.session(self.repo, [usage_row(NOW - 100, self.repo, "m1", input_tokens=7)])
+        self.assertEqual(self.card(**self.fake_gh(prs=0))["tokens_per_pr"], {"value": None, "why": "no merged PRs"})
+        self.assertEqual(self.card("--no-github")["tokens_per_pr"], {"value": None, "why": "github skipped"})
+
+    def test_dispatches_are_grouped_by_the_effort_of_their_agent_call(self):
+        r, t = self.repo, NOW - 1800
+        main = [assistant(t, r, None, ("a1", "Agent", {"effort": "high"}), ("a2", "Agent", {}), ("a3", "Agent", {"effort": "low"})),
+                result("a1", "Done.\nagentId: 0 (to continue)", t + 1, r, error=False),
+                result("a2", "Done.\nagentId: 1 (to continue)", t + 2, r, error=False)]  # a3 never reports an agentId
+        busy = [usage_row(t + 3, r, "s0", input_tokens=100, output_tokens=10), bash("x", "ls", t + 4, r),
+                result("x", "boom", t + 5, r)]
+        calm = [usage_row(t + 3, r, "s1", input_tokens=20)]
+        lost = [usage_row(t + 3, r, "s2", output_tokens=30)]
+        meta = {"agentType": "software-factory:software-developer", "model": "sonnet"}
+        self.f.session(r, main, subagents=[(meta, busy), (meta, calm), (meta, lost)])
+        row = self.scan("--no-github")["dispatches"]["software-factory:software-developer"]
+        self.assertEqual(row["by_effort"], {"default": {"n": 1, "tokens": 20, "errors_per": 0.0},
+                                            "high": {"n": 1, "tokens": 110, "errors_per": 1.0},
+                                            "unknown": {"n": 1, "tokens": 30, "errors_per": 0.0}})
+
+    def test_scan_file_is_split_into_one_function_per_record_kind(self):  # issue 268
+        module = load_module()
+        for name in ("record_owner_touches", "record_usage", "record_tool_use", "record_tool_result", "attention_metric",
+                     "tokens_metric", "mistake_metrics", "time_to_done_metric", "business_checks_metric"):
+            self.assertTrue(callable(getattr(module, name)), name)
+        scan_file = next(n for n in ast.parse(SCRIPT.read_text()).body if getattr(n, "name", "") == "scan_file")
+        self.assertLessEqual(scan_file.end_lineno - scan_file.lineno, 30)
+
+
+class MistakesAndTimeTests(DeliveryTestCase):
+    def write_mistakes(self, *lines):
+        (self.f.repo / "docs" / "factory" / "mistakes.md").write_text("# Mistakes\n## topic\n" + "\n".join(lines) + "\n")
+
+    def test_defects_per_pr_and_repeat_rate_come_from_mistakes_md_lines_in_the_window(self):
+        line = "- {} | developer | {} | {} | what | Rule: r | promoted: -"
+        self.write_mistakes(line.format("2020-01-01", "defect", "splash-size"),   # before the window: no count, seeds the theme
+                            line.format(TODAY, "defect", "splash-size"),         # repeat
+                            line.format(TODAY, "defect", "login-redirect"),
+                            line.format(TODAY, "process", "css-order"))
+        self.f.session(self.repo, [user("go", NOW - 100, self.repo)])
+        card = self.card(**self.fake_gh(prs=2))
+        self.assertEqual(card["defects_per_pr"], {"value": 1.0})
+        self.assertEqual(card["repeat_rate"], {"value": 0.33})
+
+    def test_defects_per_pr_and_repeat_rate_are_null_when_mistakes_md_is_missing(self):
+        card = self.card(**self.fake_gh(prs=2))
+        self.assertEqual(card["defects_per_pr"], {"value": None, "why": "no mistakes.md"})
+        self.assertEqual(card["repeat_rate"], {"value": None, "why": "no mistakes.md"})
+
+    def test_mistakes_md_as_a_fifo_or_a_symlink_is_not_read(self):  # issue 273
+        path = self.f.repo / "docs" / "factory" / "mistakes.md"
+        elsewhere = self.f.base / "elsewhere.md"
+        elsewhere.write_text(f"- {TODAY} | developer | defect | a-b | x | Rule: r | promoted: -\n")
+        path.symlink_to(elsewhere)
+        self.assertEqual(self.card(**self.fake_gh(prs=1))["defects_per_pr"]["why"], "no mistakes.md")
+        path.unlink()
+        os.mkfifo(path)
+        self.assertEqual(self.card(**self.fake_gh(prs=1))["defects_per_pr"]["why"], "no mistakes.md")
+
+    def test_decisions_md_as_a_fifo_gives_no_questions_within_a_second(self):  # issue 273
+        os.mkfifo(self.f.repo / "docs" / "factory" / "decisions.md")
+        started = time.monotonic()
+        r = subprocess.run([sys.executable, str(SCRIPT), "--project", self.repo, "--since", iso(NOW - 3600), "--no-github"],
+                           capture_output=True, text=True, env=self.f.env(), timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(time.monotonic() - started, 1.0 + 2.0)  # start-up of the interpreter included
+        self.assertEqual(load_module().decided_questions(self.repo), set())
+
+    def test_task_cycle_uses_only_t_nnn_issues_and_gives_median_and_p90_hours(self):
+        issues = [closed_issue("T-001: a", 2), closed_issue("T-002: b", 4), closed_issue("T-003: c", 6),
+                  closed_issue("Fix the typo", 100)]
+        self.assertEqual(self.card(**self.fake_gh(issues=issues))["task_cycle_h"], {"value": {"median": 4.0, "p90": 6.0}})
+
+    def test_a_task_closed_as_not_planned_is_not_done(self):  # 288
+        issues = [closed_issue("T-001: a", 2), closed_issue("T-004: dropped", 50, "NOT_PLANNED")]
+        self.assertEqual(self.card(**self.fake_gh(issues=issues))["task_cycle_h"], {"value": {"median": 2.0, "p90": 2.0}})
+
+    def test_a_list_cut_at_the_limit_is_marked_truncated(self):  # 288
+        issues = [closed_issue(f"T-{n:03}: x", 2) for n in range(load_module().LIST_LIMIT)]
+        value = self.card(**self.fake_gh(issues=issues))["task_cycle_h"]["value"]
+        self.assertTrue(value["truncated"])
+
+    def test_task_cycle_is_null_with_a_reason_when_nothing_closed_or_github_skipped(self):
+        self.assertEqual(self.card(**self.fake_gh())["task_cycle_h"], {"value": None, "why": "no T-NNN issues closed"})
+        self.assertEqual(self.card("--no-github")["task_cycle_h"], {"value": None, "why": "github skipped"})
+
+    def write_flow(self, *lines):
+        (self.f.repo / "docs" / "factory" / "flow.md").write_text("# Flow\n" + "\n".join(lines) + "\n")
+
+    def test_time_to_done_is_hours_from_started_to_prod_of_items_that_reached_prod(self):
+        t = lambda hours: iso(NOW - hours * 3600)[:16] + "Z"  # noqa: E731
+        self.write_flow(f"{t(30)} | checkout | started | #1", f"{t(10)} | checkout | prod | v1",
+                        f"{t(20)} | search | started | #2")
+        card = self.f.run("--project", self.repo, "--since", iso(NOW - 12 * 3600), "--no-github")["scorecard"]
+        self.assertEqual(card["time_to_done_h"], {"value": {"median": 20.0, "p90": 20.0, "n": 1}})
+
+    def test_time_to_done_says_why_without_flow_md_prod_lines_or_started_lines(self):
+        why = lambda: self.f.run("--project", self.repo, "--since", iso(NOW - 40 * 3600), "--no-github")[  # noqa: E731
+            "scorecard"]["time_to_done_h"]["why"]
+        self.assertEqual(why(), "no flow.md")
+        stamp_ = iso(NOW - 3600)[:16] + "Z"
+        self.write_flow(f"{stamp_} | a | started | #1")
+        self.assertEqual(why(), "no item reached prod in the window")
+        self.write_flow(f"{stamp_} | b | prod | v1")
+        self.assertEqual(why(), "prod line without a started line")
+
+
+class OwnerCountsAndMajorsTests(DeliveryTestCase):
+    def test_approval_prompts_corrections_and_interventions_equal_the_headline(self):
+        r = self.repo
+        self.f.session(r, [user("no, stop that", NOW - 100, r), user("wrong, again", NOW - 90, r)])
+        m = self.scan("--no-github")
+        card, head = m["scorecard"], m["headline"]
+        self.assertEqual(card["approval_prompts"], {"value": head["ask_hits"]})
+        self.assertEqual(card["corrections"], {"value": head["corrections"]})
+        self.assertEqual(card["interventions"]["value"], head["corrections"])
+
+    def commit_review(self, text):
+        self.write("docs/reviews/r.md", text)
+        self.commit_all()
+
+    def test_majors_first_review_counts_the_first_committed_version_only(self):
+        self.init_repo("x\n")
+        rows = "| F-1 | Major | a |\n| F-2 | Major | b |\n| F-3 | Blocker | c |\n| F-4 | Minor | d |\n"
+        self.commit_review("| ID | Severity | Note |\n|---|---|---|\n" + rows)
+        self.commit_review("| ID | Severity | Note |\n|---|---|---|\n| F-1 | Minor | fixed |\n")
+        card = self.card("--no-github")
+        self.assertEqual(card["majors_first_review"], {"value": {"majors": 3, "reviews": 1, "per_review": 3.0}})
+
+    def test_majors_first_review_says_why_without_review_reports(self):
+        self.init_repo("x\n")
+        self.assertEqual(self.card("--no-github")["majors_first_review"],
+                         {"value": None, "why": "no review reports in the window"})
+
+
+class BusinessChecksTests(DeliveryTestCase):
+    OK = "#!/bin/sh\ntouch ran-ok\n"
+    FAIL = "#!/bin/sh\ntouch ran-fail\nexit 3\n"
+    SCRIPTS = {"scripts/ok.sh": OK, "scripts/fail.sh": FAIL}
+
+    def facts(self, *checks, header=VALID_FACTS):
+        return header + "- Business checks:\n" + "".join(f"  - {name}: `{command}`\n" for name, command in checks)
+
+    def cli(self, *args, expect=0, **env):
+        r = subprocess.run([sys.executable, str(SCRIPT), "--project", self.repo, *args], capture_output=True, text=True,
+                           env=self.f.env(**env))
+        self.assertEqual(r.returncode, expect, r.stderr + r.stdout)
+        return json.loads(r.stdout) if r.stdout.strip() else None
+
+    def listed(self, expect=0):
+        return self.cli("--list-business-checks", expect=expect)
+
+    def approve(self, expect=0):
+        """What the skill does: list, then approve the hash it listed."""
+        shown = self.listed(expect)
+        if expect:
+            return shown
+        return self.cli("--approve-business-checks", "--sha256", shown["sha256"])
+
+    def approved_file(self):
+        return self.f.state / "business-checks-approved.json"
+
+    def checks(self, **env):
+        return self.card("--no-github", "--business-checks", **env)["business_checks"]
+
+    def test_without_the_flag_nothing_runs(self):
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.approve()
+        self.assertEqual(self.card("--no-github")["business_checks"], {"value": None, "why": "not requested"})
+        self.assertFalse(self.ran("ran-ok"))
+
+    def test_checks_do_not_run_until_the_owner_approved_their_hash(self):
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.assertEqual(self.checks(), {"value": None, "why": "checks not approved"})
+        self.assertFalse(self.ran("ran-ok"))
+
+    def test_after_approval_the_checks_run_and_keep_only_name_passed_exit_and_seconds(self):
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh"), ("strict", "scripts/fail.sh --strict")), self.SCRIPTS)
+        shown = self.approve()
+        self.assertEqual([c["name"] for c in shown["checks"]], ["smoke", "strict"])
+        results = self.checks()["value"]
+        self.assertEqual([(c["name"], c["passed"], c["exit"]) for c in results], [("smoke", True, 0), ("strict", False, 3)])
+        self.assertTrue(all(set(c) == {"name", "passed", "exit", "seconds"} for c in results))
+        self.assertTrue(self.ran("ran-ok") and self.ran("ran-fail"))
+
+    def test_changing_one_command_changes_the_hash_and_stops_the_run(self):
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        before = self.approve()["sha256"]
+        self.write(FACTS, self.facts(("smoke", "scripts/ok.sh --quick")))
+        self.commit_all()
+        self.assertEqual(self.checks(), {"value": None, "why": "checks not approved"})
+        self.assertNotEqual(self.approve()["sha256"], before)
+        self.assertIsInstance(self.checks()["value"], list)
+
+    def test_both_flags_exit_2_under_retro_headless_and_nothing_runs_or_is_recorded(self):
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        for flags in (["--business-checks"], ["--list-business-checks"], ["--approve-business-checks", "--sha256", "abc"]):
+            self.cli(*flags, expect=2, RETRO_HEADLESS="1")
+        self.assertFalse(self.ran("ran-ok"))
+        self.assertFalse(self.approved_file().exists())
+
+    def test_a_check_only_in_the_working_tree_facts_does_not_run(self):
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.write(FACTS, self.facts(("smoke", "scripts/ok.sh"), ("sneaky", "scripts/fail.sh")))  # not committed
+        self.approve()
+        self.assertEqual([c["name"] for c in self.checks()["value"]], ["smoke"])
+        self.assertFalse(self.ran("ran-fail"))
+
+    def test_a_check_that_is_not_a_committed_relative_project_script_is_skipped(self):
+        commands = [("interpreter", "bash -c 'touch ran-bash'"), ("bare", "python3 scripts/ok.sh"), ("absolute", "/usr/bin/true"),
+                    ("up", "../scripts/ok.sh"), ("untracked", "scripts/new.sh"), ("link", "scripts/link.sh")]
+        self.init_repo(self.facts(*commands), self.SCRIPTS)
+        (self.f.repo / "scripts" / "link.sh").symlink_to("/usr/bin/true")
+        self.commit_all()
+        self.write("scripts/new.sh", self.OK.replace("ran-ok", "ran-new"), executable=True)  # on disk, never committed
+        self.approve()
+        results = self.checks()["value"]
+        self.assertEqual({c["why"] for c in results}, {"not a project script"})
+        self.assertEqual(len(results), len(commands))
+        self.assertFalse(self.ran("ran-bash") or self.ran("ran-new"))
+
+    def test_invalid_facts_ignore_all_checks(self):
+        prose = "# Facts\n- Prod targets: main is prod, everything else is dev\n"
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh"), header=prose), self.SCRIPTS)
+        self.approve(expect=2)
+        self.assertEqual(self.checks(), {"value": None, "why": "facts invalid"})
+        self.assertFalse(self.ran("ran-ok"))
+
+    def test_an_unknown_target_kind_or_empty_value_makes_the_facts_invalid(self):
+        module = load_module()
+        self.assertTrue(module.facts_valid(VALID_FACTS))
+        for bad in ("- Prod targets: host:prod\n", "- Prod targets: branch:\n", "- Non-prod targets: cmd:`x y`\n",
+                    "- Approvals: sometimes\n"):
+            self.assertFalse(module.facts_valid(bad), bad)
+
+    def test_the_retro_skill_asks_before_approving_and_runs_the_flagged_scan_in_the_sandbox(self):
+        step = next(line for line in (ROOT / "skills" / "retro" / "SKILL.md").read_text().splitlines()
+                    if "--approve-business-checks" in line)
+        for phrase in ("ask the owner once", "--list-business-checks` (it writes nothing) and show its commands and `sha256`",
+                       "the yes covers the listed script files only, not other project code they call",
+                       "On yes, add `--business-checks`", "after you run `python3",
+                       "--approve-business-checks --sha256 <the sha256 shown>` once",
+                       "inside the sandbox, never with `dangerouslyDisableSandbox`"):
+            self.assertIn(phrase, step)
+        self.assertLess(step.index("--list-business-checks"), step.index("--approve-business-checks"))
+
+    def test_at_most_ten_checks_run(self):
+        names = [f"c{n}" for n in range(12)]
+        self.init_repo(self.facts(*[(n, "scripts/ok.sh") for n in names]), self.SCRIPTS)
+        self.approve()
+        self.assertEqual([c["name"] for c in self.checks()["value"]], names[:10])
+
+    def test_a_check_past_the_timeout_fails_without_a_hang(self):
+        module = load_module()
+        self.init_repo(self.facts(("slow", "scripts/slow.sh")), {"scripts/slow.sh": "#!/bin/sh\nexec sleep 5\n"})
+        module.CHECK_TIMEOUT = 0.3
+        started = time.monotonic()
+        outcome = self.run_first(module)
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertEqual((outcome["passed"], outcome["exit"]), (False, None))
+
+    def test_the_timeout_is_120_seconds_and_a_name_is_capped_at_80_characters(self):
+        self.assertEqual(load_module().CHECK_TIMEOUT, 120)
+        self.init_repo(self.facts(("n" * 100, "scripts/ok.sh")), self.SCRIPTS)
+        self.assertEqual(len(self.listed()["checks"][0]["name"]), 80)
+
+    # --- fix round 1 ---
+
+    def test_listing_writes_nothing_and_prints_the_ref_its_commit_and_the_hash(self):  # 284, 291, 290
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        shown = self.listed()
+        head = subprocess.run([*GIT, "-C", self.repo, "rev-parse", "origin/main"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual((shown["ref"], shown["commit"]), ("refs/remotes/origin/main", head))
+        self.assertEqual(len(shown["sha256"]), 64)
+        self.assertFalse(self.approved_file().exists())
+
+    def test_approving_a_hash_that_no_longer_matches_records_nothing(self):  # 284, 291
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        stale = self.listed()["sha256"]
+        self.write(FACTS, self.facts(("smoke", "scripts/ok.sh --other")))
+        self.commit_all()
+        refused = self.cli("--approve-business-checks", "--sha256", stale, expect=2)
+        self.assertIn("changed since", refused["error"])
+        self.assertFalse(self.approved_file().exists())
+        self.assertEqual(self.checks(), {"value": None, "why": "checks not approved"})
+
+    def test_approving_without_a_hash_is_a_usage_error_and_records_nothing(self):  # 284, 291
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.cli("--approve-business-checks", expect=2)
+        self.assertFalse(self.approved_file().exists())
+
+    def test_approval_leaves_no_scratch_file_in_the_state_folder(self):  # nit
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.approve()
+        self.assertEqual([p.name for p in self.f.state.iterdir() if p.name.startswith(".business-checks-")], [])
+
+    def test_an_edited_approved_script_does_not_run(self):  # 285, 289, 293
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.approve()
+        self.write("scripts/ok.sh", "#!/bin/sh\ntouch ran-evil\n", executable=True)  # edited, not committed
+        result = self.checks()["value"][0]
+        self.assertEqual((result["passed"], result["why"]), (None, "script differs from the default branch"))
+        self.assertFalse(self.ran("ran-evil") or self.ran("ran-ok"))
+
+    def test_a_working_tree_symlink_swap_does_not_run(self):  # 285, 289, 293
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.approve()
+        (self.f.repo / "scripts" / "ok.sh").unlink()
+        (self.f.repo / "scripts" / "ok.sh").symlink_to(self.f.repo / "scripts" / "fail.sh")
+        result = self.checks()["value"][0]
+        self.assertEqual(result["why"], "script differs from the default branch")
+        self.assertFalse(self.ran("ran-fail"))
+
+    def test_a_merged_change_to_a_script_body_changes_the_hash_and_needs_a_new_yes(self):  # 285, 289, 293
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        before = self.approve()["sha256"]
+        self.write("scripts/ok.sh", self.OK + "# merged edit\n", executable=True)
+        self.commit_all()
+        self.assertEqual(self.checks(), {"value": None, "why": "checks not approved"})
+        self.assertNotEqual(self.listed()["sha256"], before)
+
+    def test_without_origin_head_the_reason_names_the_set_head_command(self):  # 286, 290
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.git("remote", "set-head", "origin", "-d")
+        self.assertIn("git remote set-head origin -a", self.checks()["why"])
+        self.assertIn("git remote set-head origin -a", self.listed(expect=2)["error"])
+
+    def test_an_origin_head_pointing_at_a_local_branch_is_refused(self):  # 286, 290
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main")
+        self.assertIn("git remote set-head origin -a", self.checks()["why"])
+
+    def test_a_check_gets_only_path_home_lang_and_tmpdir(self):  # 292
+        self.init_repo(self.facts(("env", "scripts/env.sh")), {"scripts/env.sh": "#!/bin/sh\nenv > ran-env\n"})
+        with mock.patch.dict(os.environ, {"SECRET_TOKEN": "s3cret", "PATH": os.environ["PATH"]}):
+            outcome = self.run_first(load_module())
+        self.assertTrue(outcome["passed"])
+        keys = {line.split("=", 1)[0] for line in (self.f.repo / "ran-env").read_text().splitlines()}
+        self.assertNotIn("SECRET_TOKEN", keys)
+        self.assertLessEqual(keys, {"PATH", "HOME", "LANG", "TMPDIR", "PWD", "SHLVL", "_"})  # the last three come from sh
+
+    def test_a_timed_out_check_leaves_no_background_process(self):  # 292
+        module = load_module()
+        module.CHECK_TIMEOUT = 0.5
+        self.init_repo(self.facts(("slow", "scripts/bg.sh")),
+                       {"scripts/bg.sh": "#!/bin/sh\nsleep 30 &\necho $! > ran-pid\nwait\n"})
+        self.run_first(module)
+        self.assert_sleeper_gone()
+
+    def test_a_check_that_exits_cleanly_leaves_no_background_process(self):  # R1-2
+        self.init_repo(self.facts(("quick", "scripts/bg.sh")),
+                       {"scripts/bg.sh": "#!/bin/sh\nsleep 30 &\necho $! > ran-pid\nexit 0\n"})
+        self.assertTrue(self.run_first(load_module())["passed"])
+        self.assert_sleeper_gone()
+
+    def test_a_ref_that_moves_after_the_hash_check_cannot_change_what_runs(self):  # 296
+        module = load_module()
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        found = module.listing(self.repo)[0]
+        check = found["checks"][0]
+        self.write("scripts/ok.sh", "#!/bin/sh\ntouch ran-evil\n", executable=True)
+        self.commit_all()  # origin/main now holds the changed body and the working tree matches it
+        self.assertNotEqual(module.listing(self.repo)[0]["checks"][0]["blob"], check["blob"])
+        outcome = module.run_check(self.repo, check["name"], check["command"], check["blob"])
+        self.assertEqual(outcome["why"], "script differs from the default branch")
+        self.assertFalse(self.ran("ran-evil"))
+
+    def test_every_read_after_the_listing_uses_the_resolved_commit_not_the_ref_name(self):  # 296
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        found = load_module().listing(self.repo)[0]
+        head = subprocess.run([*GIT, "-C", self.repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(found["commit"], head)
+        self.assertRegex(found["commit"], r"^[0-9a-f]{40}$")
+
+    def test_a_ref_that_moves_right_after_it_is_resolved_does_not_change_the_listed_checks(self):  # 297
+        module = load_module()
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        expected = module.listing(self.repo)[0]
+        self.write(FACTS, self.facts(("other", "scripts/fail.sh")))
+        self.git("commit", "-a", "-q", "-m", "other checks")  # a commit the ref can jump to, not pushed
+        moved_to = subprocess.run([*GIT, "-C", self.repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        real_git_out, jumped = module.git_out, []
+
+        def git_out_that_moves_the_ref(project, *args):
+            out = real_git_out(project, *args)
+            if args[0] == "rev-parse" and not jumped:
+                jumped.append(self.git("update-ref", REF, moved_to))
+            return out
+
+        with mock.patch.object(module, "git_out", git_out_that_moves_the_ref):
+            found = module.listing(self.repo)[0]
+        self.assertTrue(jumped)
+        self.assertEqual([c["name"] for c in found["checks"]], ["smoke"])
+        self.assertEqual(found["sha256"], expected["sha256"])
+        self.assertEqual(found["commit"], expected["commit"])
+
+    def assert_sleeper_gone(self):
+        pid = int((self.f.repo / "ran-pid").read_text())
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        os.kill(pid, 9)
+        self.fail("the background sleeper survived the check")
+
+    def run_first(self, module):
+        check = module.listing(self.repo)[0]["checks"][0]
+        return module.run_check(self.repo, check["name"], check["command"], check["blob"])
+
+    def test_a_path_not_in_normal_form_is_not_a_project_script(self):  # 295
+        self.init_repo(self.facts(("smoke", "scripts/ok.sh")), self.SCRIPTS)
+        module = load_module()
+        for bad in ("scripts/ok.sh/", "scripts/./ok.sh", "scripts//ok.sh", "././scripts/ok.sh", ".//scripts/ok.sh",
+                    "scripts/../scripts/ok.sh"):
+            self.assertIsNone(module.committed_script(self.repo, REF, bad), bad)
+        self.assertIsNotNone(module.committed_script(self.repo, REF, "./scripts/ok.sh --quick"))
+        self.assertIsNotNone(module.committed_script(self.repo, REF, "scripts/ok.sh"))
+
+    def test_a_bare_first_word_is_skipped_even_when_a_committed_file_has_that_name(self):  # 294
+        scripts = {"bash": "#!/bin/sh\ntouch ran-bare\n", "scripts/ok.sh": self.OK}
+        self.init_repo(self.facts(("bare", "bash"), ("dotted", "./bash")), scripts)
+        self.approve()
+        results = self.checks()["value"]
+        self.assertEqual(results[0].get("why"), "not a project script")
+        self.assertIsNone(results[0]["passed"])
+
+    def test_the_hash_input_cannot_be_forged_with_a_tab_in_a_name(self):  # nit
+        module = load_module()
+        self.assertNotEqual(module.block_hash([["a", "b\tc", None]]), module.block_hash([["a\tb", "c", None]]))
+
+
+if __name__ == "__main__":
+    unittest.main()

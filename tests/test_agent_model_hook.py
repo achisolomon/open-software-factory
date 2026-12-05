@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 
-HOOK = Path(__file__).resolve().parents[1] / "hooks" / "require_agent_model.py"
+HOOK = Path(__file__).resolve().parents[1] / "plugin" / "hooks" / "require_agent_model.py"
 
 
 def run_hook(tool_input, cwd=None):
@@ -97,6 +97,46 @@ class NoFableUnlessAskedTests(unittest.TestCase):
             self.assertEqual(self.dispatch("fable", cwd=plain).returncode, 0)
 
 
+class NoLowEffortForCodeAgentsTests(unittest.TestCase):
+    def dispatch(self, agent, effort=None):
+        tool_input = {"subagent_type": agent, "model": "sonnet", "prompt": "Build T-3"}
+        if effort is not None:
+            tool_input["effort"] = effort
+        return run_hook(tool_input)
+
+    def test_blocks_low_and_minimal_on_code_agents_case_insensitively(self):
+        for agent in ("software-factory:software-developer", "test-automation-engineer"):
+            for effort in ("low", "minimal", "LOW", "Minimal"):
+                result = self.dispatch(agent, effort)
+                self.assertEqual(result.returncode, 2, (agent, effort))
+                self.assertIn("effort", result.stderr)
+
+    def test_blocks_non_string_effort_on_code_agents(self):
+        for effort in (["low"], 1):
+            result = self.dispatch("software-factory:software-developer", effort)
+            self.assertEqual(result.returncode, 2, effort)
+            self.assertIn("effort", result.stderr)
+
+    def test_effort_reason_wins_over_missing_model(self):
+        result = run_hook({"subagent_type": "software-factory:software-developer", "effort": "low"})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("effort", result.stderr)
+        self.assertNotIn("explicit `model`", result.stderr)
+
+    def test_deeply_nested_json_passes(self):
+        raw = "[" * 100000 + "]" * 100000
+        result = subprocess.run([sys.executable, str(HOOK)], input=raw, capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def test_allows_low_on_other_agents(self):
+        for agent in ("software-factory:software-architect", "software-factory:triage-classifier"):
+            self.assertEqual(self.dispatch(agent, "low").returncode, 0, agent)
+
+    def test_allows_no_effort_and_higher_effort(self):
+        for effort in (None, "", "high"):
+            self.assertEqual(self.dispatch("software-factory:software-developer", effort).returncode, 0, effort)
+
+
 class AgentModelHookTests(unittest.TestCase):
     def test_blocks_factory_agent_without_model(self):
         for agent in ("software-factory:software-architect", "software-architect"):
@@ -113,8 +153,10 @@ class AgentModelHookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_ignores_other_agents(self):
-        for agent in ("Explore", "general-purpose", "other-plugin:software-architect", ""):
-            self.assertEqual(run_hook({"subagent_type": agent}).returncode, 0, agent)
+        # A clean temp dir: a checkout nested in a factory project would make the Explore rule apply.
+        with tempfile.TemporaryDirectory() as plain:
+            for agent in ("Explore", "general-purpose", "other-plugin:software-architect", ""):
+                self.assertEqual(run_hook({"subagent_type": agent}, cwd=plain).returncode, 0, agent)
 
     def test_ignores_malformed_input(self):
         result = subprocess.run([sys.executable, str(HOOK)], input="not json", capture_output=True, text=True)
