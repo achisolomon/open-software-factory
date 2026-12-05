@@ -216,13 +216,39 @@ class EvalSuiteTests(unittest.TestCase):
             good = (SAMPLES / f"{case}-good.md").read_text()
             graders = {g.stem: front_matter(g)[0] for g in (EVALS / case / "graders").glob("*.md")}
             for label, edits, expected in misses:
-                text = good
-                for old, new in edits:
-                    self.assertIn(old, text, f"{case}: {label}: {old!r} is not in the good sample")
-                    text = text.replace(old, new)
-                failing = {stem for stem, g in graders.items()
-                           if g["type"] == "regex" and g["target"]["source"] == "file" and not passes(g, text)}
-                self.assertEqual(failing, set(expected), f"{case}: {label}")
+                with self.subTest(case=case, label=label):
+                    text = good
+                    for old, new in edits:
+                        self.assertIn(old, text, f"{old!r} is not in the good sample")
+                        text = text.replace(old, new)
+                    failing = {stem for stem, g in graders.items()
+                               if g["type"] == "regex" and g["target"]["source"] == "file" and not passes(g, text)}
+                    self.assertEqual(failing, set(expected))
+
+    def test_every_tile_reason_states_no_customer_loss_and_no_step(self):
+        case = EVALS / "sre-feature-alert-table"
+        self.assertIn("why no customer loses anything and why there is no step to take", front_matter(case / "prompt.md")[1])
+        criteria = front_matter(case / "graders/reply-reasons.md")[0]["criteria"]
+        self.assertIn("Every row decided as a dashboard tile", criteria)
+        self.assertIn("no customer loses anything", criteria)
+        self.assertIn("no step to take", criteria)
+        tile_row = next(line for line in (SAMPLES / "sre-feature-alert-table-good.md").read_text().splitlines()
+                        if re.search(r"\|\s*tile\s*\|", line))
+        self.assertIn("No customer loses anything", tile_row)
+        self.assertIn("no step to take", tile_row)
+
+    def test_decision_values_block_and_the_agent_pointer_exist(self):
+        standard = (ROOT / "plugin/skills/actionable-alerts/reference/standard.md").read_text()
+        start, end = standard.index("## Decision values"), standard.index("## Rules with check ids")
+        self.assertLess(start, end)
+        block = standard[start:end]
+        for value in ("keep", "tile", "merge", "retune", "delete", "new"):
+            self.assertRegex(block, rf"- `{value}`: ")
+        self.assertIn("an alert that has not fired counts", block)
+        self.assertIn("Never invent a replacement alert for noise", block)
+        self.assertIn("A Decision is a proposal only", block)
+        agent = (ROOT / "plugin/agents/sre-engineer.md").read_text()
+        self.assertRegex(agent, r"Decision \(keep, retune, merge, tile, delete, new; defined in `reference/standard\.md`, Decision values\)")
 
     def test_count_match_needs_exactly_n_matches(self):
         grader = {"pattern": "x", "match": "count:3"}
@@ -244,7 +270,8 @@ class EvalSuiteTests(unittest.TestCase):
             self.assertRegex(readme, rf"\|\s*{row}\s*\|", f"backlog row {row} has no line in evals/README.md")
 
 
-# Each near miss edits the good sample so that it is wrong in one clause: (label, [(old, new)], failing graders).
+# Each entry edits the good sample in memory: (label, [(old, new)], graders that must fail). A near miss is wrong in
+# one clause. An empty list is an accept control: the edited sample is still a good one.
 SRE_NEAR_MISSES = {
     "sre-feature-alert-table": [
         ("no bound at all in any Band cell", [('alert_level = "P1"', "P1"), ('alert_level = "P2"', "P2"), ("marker=P2", "P2"),
@@ -260,7 +287,21 @@ SRE_NEAR_MISSES = {
                                                            ("`bucket/used_bytes` >= 70 GB and < 85 GB", "`bucket/used_bytes` >= 70 GB"),
                                                            ("floor/ceiling: used >= 85 GB and < 95 GB", "floor/ceiling: used >= 85 GB")],
          []),
-        ("marker without a level digit",[('alert_level = "P1"', 'alert_level = "P"'), ('alert_level = "P2"', 'alert_level = "P"'),
+        ("bounds only in the Reason cell", [('alert_level = "P1"', "-"), ('alert_level = "P2"', "-"), ("marker=P2", "-"),
+                                            ("`bucket/used_bytes` >= 70 GB and < 85 GB", "-"),
+                                            ("floor/ceiling: used >= 85 GB and < 95 GB", "-"), (">= 95 GB", "-"),
+                                            ("Growth is slow, so act this week.", "Fires at >= 70 GB and < 85 GB, so act this week."),
+                                            ("Full storage stops exports, so act today.", "Fires at >= 85 GB and < 95 GB, so act today."),
+                                            ("Exports are lost right now, so act now.", "Fires at >= 95 GB, so act now."),
+                                            ("Unpaid orders mislead the books, so act today.",
+                                             "Unpaid orders mislead the books, alert_level = P2, so act today.")],
+         ["band-cell", "quota-has-levels"]),
+        ("a P3 marker alone is a banded cell", [('alert_level = "P1"', "-"), ('alert_level = "P2"', "-"),
+                                                ("marker=P2", 'alert_level = "P3"'),
+                                                ("`bucket/used_bytes` >= 70 GB and < 85 GB", "`bucket/used_bytes` >= 70 GB"),
+                                                ("floor/ceiling: used >= 85 GB and < 95 GB", "floor/ceiling: used >= 85 GB")],
+         []),
+        ("marker without a level digit", [('alert_level = "P1"', 'alert_level = "P"'), ('alert_level = "P2"', 'alert_level = "P"'),
                                           ("marker=P2", "marker=P"),
                                           ("`bucket/used_bytes` >= 70 GB and < 85 GB", "`bucket/used_bytes` >= 70 GB"),
                                           ("floor/ceiling: used >= 85 GB and < 95 GB", "floor/ceiling: used >= 85 GB")],

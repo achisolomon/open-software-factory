@@ -8,7 +8,7 @@
 | AL-04 | Bucket quota | 1 | `bucket/used_bytes` >= 70 GB and < 85 GB | [P3] Export storage is filling up (prod) | P3 | new | proposed | Growth is slow, so act this week. |
 | AL-04 | Bucket quota | 2 | floor/ceiling: used >= 85 GB and < 95 GB | [P2] Export storage will be full within days (prod) | P2 | new | proposed | Full storage stops exports, so act today. |
 | AL-04 | Bucket quota | 3 | >= 95 GB | [P1] Exports stop being saved, storage is full (prod) | P1 | new | proposed | Exports are lost right now, so act now. |
-| AL-05 | Old export files | 1 | n/a | Late deletion of old export files | none | tile | proposed | Nobody reads files older than 7 days and no step exists, so a tile is enough. |
+| AL-05 | Old export files | 1 | n/a | Late deletion of old export files | none | tile | proposed | No customer loses anything because nobody reads files older than 7 days, and there is no step to take, so a tile is enough. |
 
 ## [P2] Shop owners do not get their nightly order export (prod)
 
