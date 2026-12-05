@@ -436,11 +436,11 @@ def assemble(day, meeting, extra_scrub=None):
     rows = improvement_rows(replies, read_json(meeting / "candidates.json", {}), read_json(meeting / "applied.json", []))
     text = render_minutes(day, list(replies), [unheard_label(r, w) for r, w in unheard], len(discussed), lead_text, judged, rows,
                           read_json(meeting / "kpis.json", {}))
-    if scrub_text("minutes", text, scrub_patterns(True)):
+    if scrub_text("minutes", text, load_check().day_patterns(day)):  # private words too, but the day's project names pass (#456)
         write_status(meeting, "failed", "scrub")
         return "failed", "scrub"
     overlay.write_text_safe(minutes, text)
-    if extra_scrub and not extra_scrub(minutes):  # the launcher's check with the project-name list (retro-check scrub)
+    if extra_scrub and not extra_scrub(minutes):  # the launcher's own run of retro-check scrub --day
         minutes.unlink(missing_ok=True)
         write_status(meeting, "failed", "scrub")
         return "failed", "scrub"

@@ -44,7 +44,8 @@ class MeetingTestCase(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(os.path.realpath(self.tmp.name))
         self.state = self.base / "state"
-        env = mock.patch.dict(os.environ, {"SOFTWARE_FACTORY_HOME": str(self.state)})
+        env = mock.patch.dict(os.environ, {"SOFTWARE_FACTORY_HOME": str(self.state),
+                                           "CLAUDE_PROJECTS_DIR": str(self.base / "no-sessions")})  # no real project joins the word list
         env.start()
         self.addCleanup(env.stop)
         self.meet = load("retro-meeting")
@@ -369,6 +370,33 @@ class AssembleTests(MeetingTestCase):
         self.assertFalse((self.meeting / "minutes.md").exists())
         self.assertEqual(self.kpi_store.read_commitments(), [])
         self.assertEqual(self.kpi_store.read_discussed(), set())
+
+    def known_project(self, name, scanned):
+        """A factory project in the history, with a scan file in the day's folder when scanned."""
+        project = self.base / "work" / name
+        (project / "docs" / "factory").mkdir(parents=True)
+        (project / "docs" / "factory" / "status.md").write_text("# Status\n")
+        with open(self.state / "retro-metrics.jsonl", "a") as history:
+            history.write(json.dumps({"project": str(project)}) + "\n")
+        if scanned:
+            scan_file = self.state / "retros" / DAY / name / f"{name}.json"
+            scan_file.parent.mkdir(parents=True)
+            scan_file.write_text(json.dumps({"project": str(project)}))
+
+    def lead_says(self, text):
+        (self.meeting / "work" / "meeting.md").write_text(self.LEAD.replace("fewer questions", text))
+
+    def test_assemble_run_directly_allows_the_name_of_a_project_of_the_day_but_no_other_private_word(self):  # 456
+        self.known_project("globex-app", scanned=True)
+        self.known_project("initech-api", scanned=False)
+        (self.state / "private-words.txt").write_text("Umbrella\n")
+        self.lead_says("fewer questions in globex-app")
+        self.assertEqual(self.meet.assemble(DAY, self.meeting), ("done", None))
+        for leaked in ("initech-api", "Umbrella"):
+            with self.subTest(leaked):
+                self.lead_says(f"fewer questions in {leaked}")
+                self.assertEqual(self.meet.assemble(DAY, self.meeting), ("failed", "scrub"))
+                self.assertFalse((self.meeting / "minutes.md").exists())
 
     def test_an_improvement_with_a_protected_word_is_owner_decides_and_an_apply_result_sets_the_status(self):
         self.meet.validate(self.meeting, "software-developer", json.dumps(reply(

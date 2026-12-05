@@ -9,7 +9,8 @@ chart per group, and the full report. It refuses to build while the meeting's st
                                           Sends nothing and reads no Keychain: this is what the owner looks at first
   retro-digest send [--now]               mail the digest. Does nothing (exit 0) unless "enabled" is true in
                                           <state>/approvals/email.json. Refuses when the sandbox may write that folder, when
-                                          there are more than 3 recipients, when the strict scrub finds anything or the
+                                          there are more than 3 recipients, when the strict scrub (with the private words,
+                                          but the day's factory project names allowed, #456) finds anything or the
                                           Keychain item is missing. One mail per day (a sent.json marker made before the send)
   retro-digest setup                      print the one-time owner setup steps
 
@@ -24,6 +25,8 @@ import collections
 import datetime
 import email.message
 import html
+import importlib.util
+from importlib.machinery import SourceFileLoader
 import json
 import os
 from pathlib import Path
@@ -39,7 +42,7 @@ import approval_ledger  # noqa: E402
 import overlay  # noqa: E402
 import kpi_store  # noqa: E402
 import retro_kpi  # noqa: E402
-from retro_scrub import scrub_patterns, scrub_text  # noqa: E402
+from retro_scrub import scrub_text  # noqa: E402
 
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 KEYCHAIN_SERVICE = "software-factory-mail"
@@ -314,11 +317,21 @@ def keychain_password(sender):
     return run.stdout.strip() if run.returncode == 0 and run.stdout.strip() else None
 
 
-def scrub_hits(*bodies):
-    """{pattern kind: count} over the bodies, strict mode. Never the matched text."""
+def load_check():
+    """retro-check as a module (its file name has a dash): it owns the private word list."""
+    loader = SourceFileLoader("retro_check_for_digest", str(Path(__file__).with_name("retro-check")))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def scrub_hits(day, *bodies):
+    """{pattern kind: count} over the bodies: the strict scrub with the private word list, except the names of the
+    day's factory projects, which the owner allowed in his own mail (#456). Never the matched text."""
+    patterns = load_check().day_patterns(day)
     hits = collections.Counter()
     for body in bodies:
-        hits.update(h["pattern"] for h in scrub_text("digest", body, scrub_patterns(True)))
+        hits.update(h["pattern"] for h in scrub_text("digest", body, patterns))
     return hits
 
 
@@ -389,7 +402,7 @@ def cmd_send(state, now):
     except DigestError as err:
         log(state, f"send refused: {err}")
         return 1
-    hits = scrub_hits(page, plain)
+    hits = scrub_hits(day, page, plain)
     if hits:
         log(state, "send blocked by the scrub: " + ", ".join(f"{k} x{n}" for k, n in sorted(hits.items())))
         return 1

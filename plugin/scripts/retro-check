@@ -30,6 +30,8 @@ Every command except check, lessons and scrub holds an exclusive lock on <state>
   retro-check scrub FILE... [--strict]                  exit 1 if a file holds a secret, a home path or an email;
                                                         --strict also flags links, reference-style link definitions,
                                                         srcset, discovered project names and private-words.txt.
+                                                        --day D is --strict, except that the names of the factory
+                                                        projects with a scan in <state>/retros/D/ are allowed (#456).
                                                         Exit 2 on a missing or unreadable file
   retro-check draft-diff DRAFT REPO                     exit 1 when the uncommitted change in REPO (git diff HEAD) holds
                                                         anything but added lines that the draft shows: a deletion, an
@@ -343,7 +345,31 @@ def discovered_projects():
     return [p["project"] for p in scan.discover()]
 
 
-def private_words(own_project=None):
+def day_factory_names(day):
+    """Lower-case folder names of the factory projects with a scan file in <state>/retros/<day>/ (#456: the owner's own
+    mail may name them). A folder that is not a factory project (no docs/factory/status.md) is not named here."""
+    names = set()
+    if not DAY.fullmatch(str(day)):
+        return names
+    for scan in sorted((overlay.state_dir() / "retros" / day).glob("*/*.json")):
+        folder = scan.parent.name
+        if scan.stem != folder or folder.startswith("_") or folder.endswith(NOW_FOLDER_SUFFIX):
+            continue
+        try:
+            project = json.loads(overlay.read_text_safe(scan)).get("project")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(project, str) and (Path(project) / "docs" / "factory" / "status.md").is_file():
+            names.add(Path(project).name.lower())
+    return names
+
+
+def day_patterns(day):
+    """The strict scrub of a day's mail: every private word, except the names of that day's factory projects."""
+    return scrub_patterns(True, private_words(allowed=day_factory_names(day)))
+
+
+def private_words(own_project=None, allowed=()):
     projects = {r.get("project") for r in overlay.read_jsonl(overlay.history_file()) if r.get("project")}
     projects.update(discovered_projects())
     words = {Path(p).name.lower() for p in projects}
@@ -352,15 +378,15 @@ def private_words(own_project=None):
     except OSError:
         pass
     own = Path(own_project).name.lower() if own_project else None
-    return sorted(w for w in words if len(w) >= 4 and w not in PUBLIC_NAMES and w != own)
+    return sorted(w for w in words if len(w) >= 4 and w not in PUBLIC_NAMES and w != own and w not in allowed)
 
 
 def report_patterns(strict, own_project=None):
     return scrub_patterns(strict, private_words(own_project) if strict else ())
 
 
-def cmd_scrub(paths, strict):
-    patterns = report_patterns(strict)
+def cmd_scrub(paths, strict, day=None):
+    patterns = day_patterns(day) if day else report_patterns(strict)
     hits = [h for p in paths for h in scrub_text(p, read_text_file(p), patterns)]
     return {"hits": hits}, 1 if hits else 0
 
@@ -556,6 +582,7 @@ def build_parser():
     p = sub.add_parser("scrub")
     p.add_argument("files", nargs="+")
     p.add_argument("--strict", action="store_true")
+    p.add_argument("--day", help="strict, but the names of that day's factory projects are allowed (the owner's mail)")
     p = sub.add_parser("draft-diff")
     p.add_argument("draft")
     p.add_argument("repo")
@@ -592,7 +619,7 @@ def run(a):
     if a.cmd == "lessons":
         return cmd_lessons()
     if a.cmd == "scrub":
-        return cmd_scrub(a.files, a.strict)
+        return cmd_scrub(a.files, a.strict, a.day)
     if a.cmd == "draft-diff":
         return cmd_draft_diff(a.draft, a.repo)
     if a.cmd == "now":

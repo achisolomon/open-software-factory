@@ -34,7 +34,8 @@ class DigestTestCase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name)
-        env = mock.patch.dict(os.environ, {"SOFTWARE_FACTORY_HOME": str(self.state)})
+        env = mock.patch.dict(os.environ, {"SOFTWARE_FACTORY_HOME": str(self.state),
+                                           "CLAUDE_PROJECTS_DIR": str(self.state / "no-sessions")})  # the word list finds no real project
         env.start()
         self.addCleanup(env.stop)
         self.digest = load("retro-digest")
@@ -251,6 +252,43 @@ class SendTests(DigestTestCase):
         (self.state / "retro-settings.json").write_text(json.dumps({"email": ENABLED}))
         self.assertEqual(self.digest.main(["send", "--now"]), 0)
         self.smtp_class.assert_not_called()
+
+    def make_factory_project(self, name, scanned=True):
+        """A factory project folder, known to the history; with a scan file in the day's folder when scanned."""
+        project = self.state / "work" / name
+        (project / "docs" / "factory").mkdir(parents=True)
+        (project / "docs" / "factory" / "status.md").write_text("# Status\n")
+        with open(self.state / "retro-metrics.jsonl", "a") as history:
+            history.write(json.dumps({"project": str(project)}) + "\n")
+        if scanned:
+            scan_file = self.state / "retros" / DAY / name / f"{name}.json"
+            scan_file.parent.mkdir(parents=True)
+            scan_file.write_text(json.dumps({"project": str(project)}))
+        return project
+
+    def sent(self):
+        return self.smtp_class.return_value.__enter__.return_value.send_message.call_count
+
+    def test_the_name_of_a_factory_project_of_the_day_is_allowed_in_the_mail(self):  # 456
+        self.make_factory_project("globex-app")
+        self.put_report("# Report\nglobex-app had fewer questions.")
+        self.settings(ENABLED)
+        self.assertEqual(self.digest.main(["send", "--now"]), 0)
+        self.assertEqual(self.sent(), 1)
+
+    def test_a_private_word_a_path_and_a_project_not_in_the_report_still_block_the_send(self):  # 456
+        self.make_factory_project("globex-app")
+        self.make_factory_project("initech-api", scanned=False)  # known, but not in the day's report
+        (self.state / "private-words.txt").write_text("Umbrella\n")
+        self.settings(ENABLED)
+        cases = {"word": "Umbrella shipped late.", "other project": "initech-api shipped late.",
+                 "path": "see /Use" + "rs/jane/work"}  # split: no home path in this file
+        for label, text in cases.items():
+            with self.subTest(label):
+                self.put_report("# Report\nglobex-app fine. " + text)
+                self.assertEqual(self.digest.main(["send", "--now"]), 1)
+        self.assertEqual(self.sent(), 0)
+        self.assertIn("project name", self.log_text())
 
     def test_send_refuses_when_the_sandbox_may_write_the_approvals_folder(self):
         self.settings(ENABLED)
