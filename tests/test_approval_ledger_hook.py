@@ -49,10 +49,21 @@ class LedgerCase(unittest.TestCase):
         self.home = self.base / "home"
         self.state = self.home / ".software-factory"
         (self.home / ".claude").mkdir(parents=True)
+        for patcher in (mock.patch.dict(os.environ, {"HOME": str(self.home)}),  # in-process shape() reads settings too
+                        mock.patch.object(approval_ledger, "home_dir", return_value=self.home),
+                        mock.patch.object(approval_ledger, "MANAGED_DIRS", [])):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.web, self.api = self.make_repo("acme-web", "web"), self.make_repo("acme-api", "api")
         self.env = {**{k: v for k, v in os.environ.items() if k not in DROPPED_ENV}, "HOME": str(self.home),
                     "SOFTWARE_FACTORY_HOME": str(self.state)}
         self.approvals = self.state / "approvals"
+        self.user_settings()
+
+    def user_settings(self, guarded=True, **data):
+        """Write the user settings file. By default it carries the sandbox denyWrite lines the hook insists on."""
+        deny = {"sandbox": {"filesystem": {"denyWrite": ["~/.software-factory/approvals", "~/.software-factory/overlay"]}}}
+        (self.home / ".claude" / "settings.json").write_text(json.dumps({**(deny if guarded else {}), **data}))
 
     def make_repo(self, folder, name):
         repo = self.base / folder
@@ -202,8 +213,7 @@ class LedgerFlowTests(LedgerCase):
 
     def test_an_ask_rule_beats_an_approved_shape_and_records_nothing(self):
         self.seed_approved(self.bash(CLOSE))
-        (self.home / ".claude" / "settings.json").write_text(
-            json.dumps({"permissions": {"ask": ["Bash(gh issue close:*)"]}}))
+        self.user_settings(permissions={"ask": ["Bash(gh issue close:*)"]})
         done = self.request(self.bash("gh issue close 31 -R acme/web"))
         self.assertIsNone(self.behavior(done))
         self.assertIn("ask rules", json.loads(done.stdout)["systemMessage"])
@@ -227,7 +237,7 @@ class NeverListTests(LedgerCase):
 
     def test_each_never_class_passes_through_even_when_its_shape_is_approved(self):
         (self.project_settings).mkdir()
-        (self.home / ".claude" / "settings.json").write_text(json.dumps({"permissions": {"ask": ["Bash(npm run build:*)"]}}))
+        self.user_settings(permissions={"ask": ["Bash(npm run build:*)"]})
         gate_ask = "psql -h db.example.com -c 'delete from users'"
         cases = {
             "gate ask": self.bash(gate_ask),
@@ -352,8 +362,9 @@ class ShapeTests(LedgerCase):
             with self.subTest(first=first, second=second):
                 self.assertNotEqual(self.command_id(first), self.command_id(second))
         script = f"python3 {web}/scripts/seed.py --dry-run"
-        self.assertEqual(self.command_id(script, sandbox_off=True), self.command_id(script, sandbox_off=True))
-        self.assertNotEqual(self.command_id(script, sandbox_off=True), self.command_id(script))
+        self.assertIsNotNone(self.command_id(script))
+        self.assertIsNone(self.command_id(script, sandbox_off=True))  # issue 435: project code outside the sandbox
+        self.assertNotEqual(self.command_id(CLOSE, sandbox_off=True), self.command_id(CLOSE))
 
     def test_file_tool_shapes_use_the_folder_only(self):
         edit = lambda path, tool="Edit": self.shape_id(tool, {"file_path": str(self.web / path)})  # noqa: E731
@@ -698,6 +709,247 @@ class StateFolderTests(FixRoundCase):  # issue 432, hook side
         self.approvals.rename(real)
         self.approvals.symlink_to(real)
         self.assertEqual(self.request(self.bash("gh issue close 32 -R acme/web")).stdout, "")
+
+
+def deny_write(*entries):
+    return {"sandbox": {"filesystem": {"denyWrite": list(entries)}}}
+
+
+class SandboxGuardTests(FixRoundCase):  # issue 434
+    def test_the_hook_is_inert_unless_the_user_settings_deny_writes_to_approvals_and_overlay(self):
+        both = ["~/.software-factory/approvals", "~/.software-factory/overlay"]
+        project = self.web / ".claude"
+        project.mkdir()
+        (project / "settings.json").write_text(json.dumps(deny_write(*both)))  # an agent can write this: it counts for nothing
+        cases = {"no lines": {}, "approvals only": deny_write(both[0]), "overlay only": deny_write(both[1]),
+                 "another folder": deny_write("~/.software-factory/elsewhere", "~/other/approvals"),
+                 "a relative path": deny_write("approvals", "overlay"), "not a list": {"sandbox": {"filesystem": {"denyWrite": "~/.software-factory"}}}}
+        self.seed_approved(self.bash(CLOSE))
+        for label, data in cases.items():
+            with self.subTest(label):
+                self.user_settings(guarded=False, **data)
+                self.assertEqual(self.request(self.bash("gh issue close 31 -R acme/web")).stdout, "")
+                self.assertEqual(self.pending_rows(), [])
+                self.assertEqual(self.rows("auto"), [])
+
+    def test_a_parent_folder_or_a_managed_file_satisfies_the_guard(self):
+        self.seed_approved(self.bash(CLOSE))
+        for label, entries in (("home folder", ["~/.software-factory"]),
+                               ("absolute", [str(self.state / "approvals"), str(self.state / "overlay")]),
+                               ("double slash", ["/" + str(self.state)])):
+            with self.subTest(label):
+                self.user_settings(guarded=False, **deny_write(*entries))
+                self.assertEqual(self.behavior(self.request(self.bash("gh issue close 31 -R acme/web"))), "allow")
+        managed = self.base / "managed"
+        managed.mkdir()
+        (managed / "managed-settings.json").write_text(json.dumps(deny_write("~/.software-factory")))
+        self.user_settings(guarded=False)
+        env = {**self.env, "TEST_MANAGED": str(managed)}
+        self.assertEqual(self.behavior(self.request(self.bash("gh issue close 32 -R acme/web"), env=env)), "allow")
+
+    def test_removing_the_lines_between_request_and_ran_records_nothing(self):
+        payload = self.bash(CLOSE)
+        self.assertIsNone(self.behavior(self.request(payload)))
+        self.user_settings(guarded=False)
+        self.run_hook("ran", payload)
+        self.assertEqual(self.rows("approved"), [])
+
+
+class SandboxOffTests(FixRoundCase):  # issue 435
+    def setUp(self):
+        super().setUp()
+        (self.web / "package.json").write_text('{"scripts": {"test": "true"}}')
+        for name in ("x.py", "evil.py", "pre.js", "main.js"):
+            (self.web / name).write_text("\n")
+
+    def shape_off(self, command, off=True):
+        return self.shape_of("Bash", {"command": command, **({"dangerouslyDisableSandbox": True} if off else {})})
+
+    def test_commands_that_load_project_code_have_no_shape_outside_the_sandbox(self):
+        commands = ["make test", "pytest", "docker compose up -d", "npm run test", "npm test -w packages/a",
+                    "npm test --workspaces", "pnpm --filter a test", "yarn workspace a test", "npm ci",
+                    "python3 -W x.py evil.py", "node -r ./pre.js main.js", "python3 evil.py", "python3 -c 'print(1)'",
+                    f"{self.web}/bin/tool --x", "terraform plan", "firebase emulators:start"]
+        for command in commands:
+            with self.subTest(command):
+                self.assertIsNone(self.shape_off(command))
+
+    def test_the_same_commands_keep_a_shape_inside_the_sandbox(self):
+        for command in ("make test", "pytest", "docker compose up -d", "npm run test", "python3 -W x.py evil.py",
+                        "node -r ./pre.js main.js"):
+            with self.subTest(command):
+                self.assertIsNotNone(self.shape_off(command, off=False))
+
+    def test_programs_that_load_no_project_code_keep_a_sandbox_off_shape(self):
+        for command in (CLOSE, "git log --oneline", "kubectl get pods", "gcloud projects list", "npm ls",
+                        "curl -s https://status.example.com/health"):
+            with self.subTest(command):
+                shp = self.shape_off(command)
+                self.assertEqual(shp["sandbox"], "off")
+                self.assertNotEqual(approval_ledger.shape_id(shp), approval_ledger.shape_id(self.shape_off(command, off=False)))
+
+    def test_a_sandboxed_yes_to_make_does_not_cover_make_outside_the_sandbox(self):
+        self.approve(self.bash("make test"))
+        self.assertEqual(self.behavior(self.request(self.bash("make test"))), "allow")
+        off = self.payload("Bash", {"command": "make test", "dangerouslyDisableSandbox": True})
+        done = self.request(off)
+        self.assertIsNone(self.behavior(done))
+        self.assertEqual(self.pending_rows(), [])
+
+    def test_an_excluded_command_counts_as_sandbox_off(self):
+        (self.home / ".claude" / "settings.json").write_text(json.dumps(
+            {**deny_write("~/.software-factory"), "sandbox": {**deny_write("~/.software-factory")["sandbox"],
+                                                              "excludedCommands": ["terraform *", "gh issue:*", "make"]}}))
+        self.assertIsNone(self.shape_off("terraform plan", off=False))
+        self.assertIsNone(self.shape_off("make test", off=False))
+        self.assertEqual(self.shape_off(CLOSE, off=False)["sandbox"], "off")
+        self.assertEqual(self.shape_off("git log", off=False)["sandbox"], "on")
+
+    def test_a_settings_file_that_cannot_be_read_counts_as_sandbox_off(self):
+        (self.web / ".claude").mkdir()
+        (self.web / ".claude" / "settings.local.json").write_text("{broken")
+        self.assertEqual(self.shape_off(CLOSE, off=False)["sandbox"], "off")
+        self.assertIsNone(self.shape_off("make test", off=False))
+
+
+class NpmLockfileTests(FixRoundCase):  # issue 438
+    def test_editing_a_lockfile_makes_the_same_install_command_new(self):
+        (self.web / "package.json").write_text('{"scripts": {}}')
+        for command, lock in (("npm ci", "package-lock.json"), ("npm ci", "npm-shrinkwrap.json"),
+                              ("pnpm run test", "pnpm-lock.yaml"), ("yarn test", "yarn.lock")):
+            with self.subTest(lock):
+                path = self.web / lock
+                path.write_text('{"a": 1}')
+                before = self.sid(command)
+                self.assertIsNotNone(before)
+                self.assertEqual(self.sid(command), before)
+                path.write_text('{"a": 2}')
+                self.assertNotEqual(self.sid(command), before)
+                path.unlink()
+
+    def test_a_lockfile_flow_replays_until_the_lockfile_changes(self):
+        (self.web / "package.json").write_text('{"scripts": {}}')
+        lock = self.web / "package-lock.json"
+        lock.write_text('{"a": 1}')
+        self.approve(self.bash("npm ci"))
+        self.assertEqual(self.behavior(self.request(self.bash("npm ci"))), "allow")
+        lock.write_text('{"a": 2}')
+        self.assertIsNone(self.behavior(self.request(self.bash("npm ci"))))
+
+    def test_a_lockfile_bigger_than_a_script_is_still_hashed(self):
+        (self.web / "package.json").write_text('{"scripts": {}}')
+        (self.web / "package-lock.json").write_text("x" * (approval_ledger.DIGEST_LIMIT + 10))
+        self.assertIsNotNone(self.sid("npm ci"))
+
+
+class NeverGapRoundTwoTests(FixRoundCase):  # issues 436, 437 and the .config/git path
+    def test_gist_writes_are_never(self):
+        for command in ("gh gist create notes.txt --public", "gh gist edit abc notes.txt", "gh gist rename abc x"):
+            with self.subTest(command):
+                self.assert_never(self.bash(command))
+
+    def test_git_flags_that_run_a_program_are_never(self):
+        for command in ("git fetch --upload-pack=/tmp/x origin", "git ls-remote --receive-pack=x origin",
+                        "git log --exec=x"):
+            with self.subTest(command):
+                self.assert_never(self.bash(command))
+
+    def test_a_git_flag_with_a_value_gives_a_shape_per_value(self):
+        self.assertNotEqual(self.sid("git log --output=a.txt"), self.sid("git log --output=/etc/b"))
+        self.assertEqual(self.sid("git log --output=a.txt"), self.sid("git log --output=a.txt"))
+        self.assertEqual(self.sid("git log --oneline"), self.sid("git log --oneline"))
+
+    def test_an_mcp_name_with_a_write_part_is_exact(self):
+        for tool in ("mcp__gh__search_and_replace", "mcp__x__find_and_modify", "mcp__x__get_and_set_flag",
+                     "mcp__x__list_and_archive", "mcp__x__searchAndReplace", "mcp__db__get_or_create_row"):
+            with self.subTest(tool):
+                one = self.shape_of(tool, {"owner": "o", "body": "a"})
+                self.assertIn("input", one)
+                self.assertNotEqual(one, self.shape_of(tool, {"owner": "o", "body": "b"}))
+        self.assertIn("args", self.shape_of("mcp__x__get_issue", {"owner": "o", "body": "b"}))
+        self.assertIn("args", self.shape_of("mcp__x__getIssueList", {"owner": "o"}))
+
+    def test_a_yes_to_a_read_verb_tool_with_a_write_word_replays_only_the_same_call(self):  # issue 442
+        self.approve(self.payload("mcp__db__get_or_create_row", {"project": "p", "name": "a"}))
+        other = self.request(self.payload("mcp__db__get_or_create_row", {"project": "p", "name": "b"}))
+        self.assertIsNone(self.behavior(other))
+
+    def test_the_git_config_folder_is_credentials(self):
+        self.assert_never(self.bash("cat ~/.config/git/config"))
+
+
+class ShapeEdgeTests(FixRoundCase):  # issues 439, 440, 441
+    def test_a_kubeconfig_value_is_part_of_the_shape(self):
+        shapes = [self.shape_of("Bash", {"command": f"kubectl get pods {flag}"}) for flag in (
+            "--kubeconfig /tmp/a", "--kubeconfig /tmp/b", "--server https://a", "--server https://b", "--as alice",
+            "--as bob")]
+        self.assertEqual(len({approval_ledger.shape_id(s) for s in shapes}), len(shapes))
+        self.assertEqual(self.sid("kubectl get pods --kubeconfig=/tmp/a"), self.sid("kubectl get pods --kubeconfig /tmp/a"))
+        self.assertEqual(shapes[0]["opts"], {"--kubeconfig": "/tmp/a"})
+
+    def test_an_npm_install_of_another_package_is_a_new_request(self):  # issue 440
+        (self.web / "package.json").write_text('{"scripts": {}}')
+        self.approve(self.bash("npm install lodash"))
+        self.assertEqual(self.behavior(self.request(self.bash("npm install lodash"))), "allow")
+        self.assertIsNone(self.behavior(self.request(self.bash("npm install evil-pkg"))))
+
+    def test_an_unsafe_state_home_falls_back_to_the_default(self):  # issue 441
+        default = self.home / ".software-factory"
+        safe = self.base / "custom-state"
+        for label, chosen, expected in (("git tree", self.web, default), ("inside a git tree", self.web / "sub", default),
+                                        ("home", self.home, default), ("root", "/", default), ("safe", safe, safe)):
+            with self.subTest(label), mock.patch.dict(os.environ, {"SOFTWARE_FACTORY_HOME": str(chosen)}):
+                self.assertEqual(approval_ledger.state_dir(), expected)
+        with mock.patch.dict(os.environ, {"SOFTWARE_FACTORY_HOME": str(safe)}), mock.patch.object(
+                approval_ledger, "_hook_running", True):
+            self.assertEqual(approval_ledger.state_dir(), default)
+
+
+class ReviewGapTests(FixRoundCase):  # the Test Engineer's survivors F5 to F10
+    def ask(self, *rules):
+        (self.web / ".claude").mkdir(exist_ok=True)
+        (self.web / ".claude" / "settings.local.json").write_text(json.dumps({"permissions": {"ask": list(rules)}}))
+
+    @unittest.skipIf(os.getuid() == 0, "root can read a file with no mode bits")
+    def test_an_unreadable_settings_file_counts_as_an_ask_rule(self):
+        self.ask()
+        path = self.web / ".claude" / "settings.local.json"
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+        self.assertIn("unreadable settings file", self.assert_never(self.bash(CLOSE)).stdout)
+
+    def test_an_ask_rule_that_cannot_be_parsed_counts_as_a_match(self):
+        self.ask("Bash(")
+        self.assertIn("ask rules", self.assert_never(self.bash(CLOSE)).stdout)
+
+    def test_an_ask_rule_on_the_real_path_of_a_symlinked_folder_matches(self):
+        target = self.base / "target"
+        target.mkdir()
+        (self.web / "lnk").symlink_to(target)
+        self.ask(f"Edit(/{target}/*)")
+        self.assertIn("ask rules", self.assert_never(self.payload("Edit", {"file_path": str(self.web / "lnk" / "a.txt")})).stdout)
+
+    def test_clear_honours_the_strip_prefix_and_runs_while_the_feature_is_off(self):
+        payload = self.bash("rtk gh issue close 12 -R acme/web")
+        for off in (False, True):
+            with self.subTest(off=off):
+                self.enable(strip_prefixes=["rtk"])
+                self.assertIsNone(self.behavior(self.request(payload)))
+                self.enable(enabled=not off, strip_prefixes=["rtk"])
+                self.run_hook("clear", payload)
+                self.enable(strip_prefixes=["rtk"])
+                self.run_hook("ran", payload)
+                self.assertEqual(self.rows("approved"), [])
+
+    def test_a_copy_into_the_state_folder_by_dot_is_never(self):
+        self.assert_never(self.bash("cp -R forged .", cwd=self.state))
+
+    def test_a_very_long_target_cannot_push_the_message_over_the_cap(self):
+        long_cwd = self.base.joinpath(*(["d" * 200] * 3))
+        long_cwd.mkdir(parents=True)
+        message = json.loads(self.request(self.bash("gh issue close 12", cwd=long_cwd)).stdout)["systemMessage"]
+        self.assertGreater(len(str(long_cwd)), approval_ledger.MESSAGE_LIMIT)
+        self.assertEqual(len(message), approval_ledger.MESSAGE_LIMIT)
 
 
 if __name__ == "__main__":

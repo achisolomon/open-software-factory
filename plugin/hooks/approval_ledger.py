@@ -39,6 +39,8 @@ PENDING_TTL = 600  # seconds; an owner who answers later loses a recording, neve
 TEXT_LIMIT = 200
 MESSAGE_LIMIT = 600
 DIGEST_LIMIT = 1 << 20
+LOCK_LIMIT = 16 << 20  # lockfiles are often bigger than a script
+GUARDED_FOLDERS = ("approvals", "overlay")  # folders under the state home that the user settings must deny to the sandbox
 MCP_INPUT_LIMIT = 4096
 FACTORY_PREFIX = "software-factory:"
 MARKER = Path("docs") / "factory" / "status.md"
@@ -69,6 +71,8 @@ BASH_NEVER = [(re.compile(pattern), why) for pattern, why in [
     (GIT + r"branch\b[^\n]*\s-\w*D", LOCAL),
     (GH + r"pr\s+(?:merge|create|close)\b", EXTERNAL),
     (GH + r"(?:release|secret|variable|auth|ssh-key|gpg-key)\b", EXTERNAL),
+    (GH + r"gist\s+(?!view\b|list\b|clone\b)\w", EXTERNAL),
+    (r"\bgit\b[^\n]*--(?:upload-pack|receive-pack|exec)\b", MACHINE),
     (GH + r"repo\s+(?!view\b|list\b|clone\b)\w", EXTERNAL),
     (GH + r"[\w-]+\s+delete\b", EXTERNAL),
     (GH + r"api\b[^\n]*(?:\s-X|--method|\s-f\b|\s-F\b|--field|--raw-field|--input|graphql)", EXTERNAL),
@@ -91,7 +95,7 @@ CLOUD_NEVER_WORDS = {
 }
 CREDENTIALS = re.compile(
     r"(?:^|[/\s'\"=])\.env(?:[.\s'\"]|$)|/\.ssh/|/\.aws/|/\.netrc|/\.npmrc|/\.pypirc|/\.docker/config\.json"
-    r"|\.config/gcloud|/gcloud/|\.config/gh/|(?:^|[/\s'\"=])\.(?:kube|gnupg)/|id_(?:rsa|ed25519|ecdsa)|\.(?:pem|key|p12|keystore)\b"
+    r"|\.config/gcloud|/gcloud/|\.config/gh/|\.config/git/|(?:^|[/\s'\"=])\.(?:kube|gnupg)/|id_(?:rsa|ed25519|ecdsa)|\.(?:pem|key|p12|keystore)\b"
     r"|credential|secret|token|password|passwd|apikey|api_key|authorization|bearer|\bgh[po]_|\bxox[a-z]-|\bsk-", re.I)
 PROTECTED = re.compile(
     r"settings(?:\.local)?\.json|managed-settings|hooks\.json|\.mcp\.json|(?:^|[/\s'\"])(?:CLAUDE|AGENTS)\.md"
@@ -220,6 +224,48 @@ def read_settings(enabled_only=True):
     return data if data.get("enabled") is True or not enabled_only else None
 
 
+def deny_write_entries():
+    """The sandbox.filesystem.denyWrite strings of the user settings and the managed settings. Project settings are not
+    read: an agent can edit them, so a line there proves nothing."""
+    files = [home_dir() / ".claude" / "settings.json"]
+    for base in MANAGED_DIRS:
+        files += [base / "managed-settings.json", *sorted((base / "managed-settings.d").glob("*.json"))]
+    entries = []
+    for file in files:
+        try:
+            listed = json.loads(file.read_text())["sandbox"]["filesystem"]["denyWrite"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        entries += [e for e in listed if isinstance(e, str)] if isinstance(listed, list) else []
+    return entries
+
+
+def covers(entry, folder):
+    """True when a denyWrite entry (an absolute path or ~/...) is the folder or one of its parents."""
+    entry = str(home_dir()) + entry[1:] if entry.startswith("~/") else entry[1:] if entry.startswith("//") else entry
+    if not os.path.isabs(entry):
+        return False
+    prefix = os.path.realpath(entry).rstrip(os.sep)
+    real = os.path.realpath(folder)
+    return real == prefix or real.startswith(prefix + os.sep)
+
+
+def unguarded_folders():
+    """The ledger folders (approvals, overlay) that the user settings do not deny to a sandboxed Bash call. A sandboxed
+    agent that can write the ledger can forge an approval, so the hook does nothing until this list is empty."""
+    entries, state = deny_write_entries(), state_dir()
+    return [state / name for name in GUARDED_FOLDERS if not any(covers(entry, state / name) for entry in entries)]
+
+
+def deny_write_lines():
+    """The exact settings text that `on` prints: the guarded folders, written with ~ when they are under the home."""
+    home, shown = str(home_dir()), []
+    for name in GUARDED_FOLDERS:
+        folder = str(state_dir() / name)
+        shown.append("~" + folder[len(home):] if folder.startswith(home + os.sep) else folder)
+    return f'"sandbox": {{"filesystem": {{"denyWrite": {json.dumps(shown)}}}}}'
+
+
 def is_plugin_copy():
     here = os.path.abspath(__file__)
     root = os.environ.get("CLAUDE_PLUGIN_ROOT")
@@ -334,14 +380,14 @@ def origin_slug(folder):
     return "/".join(match.groups()).lower() if match else None
 
 
-def digest(path):
-    """SHA-256 of a file of at most DIGEST_LIMIT bytes. Missing, unreadable, a folder or too big: ineligible."""
+def digest(path, limit=DIGEST_LIMIT):
+    """SHA-256 of a file of at most limit bytes. Missing, unreadable, a folder or too big: ineligible."""
     try:
         with open(path, "rb") as handle:
-            data = handle.read(DIGEST_LIMIT + 1)
+            data = handle.read(limit + 1)
     except OSError:
         raise Ineligible("a file that cannot be hashed") from None
-    if len(data) > DIGEST_LIMIT:
+    if len(data) > limit:
         raise Ineligible("a file that is too big to hash")
     return hashlib.sha256(data).hexdigest()
 
@@ -378,9 +424,16 @@ GH_BODY = {"-f", "-F", "--field", "--raw-field", "--input", "--hostname"}
 NPM_VALUE = {"--prefix", "-C", "--dir", "--cwd", "-w", "--workspace"}
 NPM_FOLDER_FLAGS = ("--prefix", "-C", "--dir", "--cwd")
 DOCKER_VALUE = {"--context", "-c", "-H", "--host"}
+KUBECTL_VALUE = {"-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user", "-s", "--server", "--as",
+                 "--as-group"}  # each one names a different target or identity
+NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock")
+# Programs that load no project-writable code. Outside the sandbox only these may be replayed, and npm only for reads:
+# a sandboxed agent can rewrite a Makefile, a conftest or an imported module with no prompt (RT-008 #435).
+SANDBOX_OFF_OK = {"gh", "git", "kubectl", "gcloud", "curl"}
+NPM_READ_SUBS = {"ls", "list", "outdated", "view", "info"}
 TABLE = {  # program: (subcommand words, value flags, flags whose value names the folder)
     "gh": (2, GH_VALUE, ()), "git": (1, set(), ()), "terraform": (1, set(), ()), "docker": (1, DOCKER_VALUE, ()),
-    "kubectl": (2, {"-n", "--namespace", "--context"}, ()), "npm": (1, NPM_VALUE, NPM_FOLDER_FLAGS),
+    "kubectl": (2, KUBECTL_VALUE, ()), "npm": (1, NPM_VALUE, NPM_FOLDER_FLAGS),
     "pnpm": (1, NPM_VALUE, NPM_FOLDER_FLAGS), "yarn": (1, NPM_VALUE, NPM_FOLDER_FLAGS),
 }
 NPM_NAMES = {"npm", "pnpm", "yarn"}
@@ -402,7 +455,12 @@ CLOUD_VALUE = {"--project", "-P"}
 SCRIPT_RUNNERS = {"python", "python3", "node", "bash", "sh"}
 INLINE_CODE = {"-c", "-e", "-m", "-p", "-i", "--eval", "--command", "-"}
 MCP_READ_VERBS = ("get", "list", "read", "search", "find", "fetch", "describe", "view", "show", "count")
-MCP_WRITE_WORDS = re.compile(r"sql|query|exec|execute|run|eval|shell|command|script|write|create|update|delete")
+MCP_WRITE_WORDS = re.compile(
+    r"sql|query|exec|execute|run|eval|shell|command|script|write|create|update|delete|replace|modify|archive|rename"
+    r"|remove|insert|upsert|patch|trash|revoke|grant|assign|transfer|publish|deploy|apply|import|upload|install"
+    r"|restart|cancel|submit|commit|trigger|dispatch|approve|merge")
+MCP_WRITE_PARTS = {"set", "add", "put", "post", "move", "send", "push", "edit", "drop", "kill", "stop", "start", "open",
+                   "close", "lock", "mark", "copy", "fork", "sync", "call", "rm", "mv"}  # short, so whole name parts only
 MCP_TARGET_KEYS = ("owner", "repo", "org", "organization", "project", "project_id", "workspace", "account", "database",
                    "db", "server", "instance", "environment", "env", "team", "site", "bucket", "region", "host", "url")
 
@@ -445,6 +503,8 @@ def program_shape(name, words, cwd, env):
     flags, positionals, values = parse_args(args, value_flags)
     if "--" in flags and name != "git":
         raise Ineligible("--")
+    if name == "git" and values:
+        return exact_shape(words, cwd)  # --output=x and --upload-pack=x carry a value: only the identical command
     sub = positionals[:count]
     first = sub[:1]
     if name in EXACT_SUBS and first and first[0] not in EXACT_SUBS[name]:
@@ -525,18 +585,53 @@ def cloud_shape(name, words, cwd):
     return {"sub": sub, "flags": sorted(flags), "target": project or target}
 
 
+def excluded_command(command, cwd):
+    """True when a sandbox.excludedCommands pattern covers the command (it then runs outside the sandbox), or when a
+    settings file cannot be read (so it cannot be told). A plain pattern also covers the commands that extend it."""
+    files, _ = settings_sources(cwd)
+    for file in files:
+        try:
+            patterns = json.loads(file.read_text())["sandbox"]["excludedCommands"]
+        except (FileNotFoundError, NotADirectoryError, KeyError):
+            continue
+        except (OSError, ValueError, TypeError):
+            return True
+        if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
+            return True
+        for spec in patterns:
+            wider = spec.removesuffix("*").removesuffix(":").rstrip() + ":*"
+            if bash_rule_matches(spec, [command]) or bash_rule_matches(wider, [command]):
+                return True
+    return False
+
+
+def runs_no_project_code(name, words):
+    """True for a program that loads nothing a sandboxed agent could have rewritten (see SANDBOX_OFF_OK)."""
+    if "/" in words[0]:
+        return False
+    if name in NPM_NAMES:
+        return (parse_args(words[1:], NPM_VALUE)[1][:1] or [""])[0] in NPM_READ_SUBS
+    return name in SANDBOX_OFF_OK
+
+
 def bash_shape(tool_input, cwd, env, prefixes):
-    words = simple_words(strip_text(str(tool_input.get("command") or ""), prefixes))
+    command = strip_text(str(tool_input.get("command") or ""), prefixes)
+    words = simple_words(command)
     if not words:
         return None
     name = os.path.basename(words[0])
     program = os.path.realpath(os.path.join(cwd, words[0])) if "/" in words[0] else words[0]
-    shp = {"tool": "Bash", "program": program,
-           "sandbox": "off" if tool_input.get("dangerouslyDisableSandbox") is True else "on"}
+    off = tool_input.get("dangerouslyDisableSandbox") is True or excluded_command(command, cwd)
+    if off and not runs_no_project_code(name, words):
+        raise Ineligible("project code that runs outside the sandbox")
+    shp = {"tool": "Bash", "program": program, "sandbox": "off" if off else "on"}
     if name in TABLE:
         shp.update(program_shape(name, words, cwd, env))
-        if name in NPM_NAMES:  # pre and post scripts run too, so the whole package.json is hashed
-            shp["sha256"] = digest(os.path.join(npm_folder(words, cwd), "package.json"))
+        if name in NPM_NAMES:  # pre and post scripts run too, so the whole package.json and the lockfile are hashed
+            folder = npm_folder(words, cwd)
+            shp["sha256"] = digest(os.path.join(folder, "package.json"))
+            shp["locks"] = {lock: digest(os.path.join(folder, lock), LOCK_LIMIT) for lock in NPM_LOCKS
+                            if os.path.lexists(os.path.join(folder, lock))}
     elif name in SCRIPT_RUNNERS:
         shp.update(script_shape(words, cwd))
     elif name in CLOUD:
@@ -560,8 +655,10 @@ def file_folder(cwd, raw):
 
 def mcp_shape(tool_name, tool_input):
     """A read-verb tool is shaped by its target arguments only. Every other MCP tool is exact: the whole input."""
-    action = tool_name.rpartition("__")[2].lower()
-    if action.startswith(MCP_READ_VERBS) and not MCP_WRITE_WORDS.search(action):
+    name = tool_name.rpartition("__")[2]
+    action = name.lower()
+    parts = {part.lower() for part in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", name)}  # snake_case and camelCase
+    if action.startswith(MCP_READ_VERBS) and not MCP_WRITE_WORDS.search(action) and not parts & MCP_WRITE_PARTS:
         args = {}
         for key in MCP_TARGET_KEYS:
             if key in tool_input:
@@ -918,7 +1015,7 @@ def decide(payload):
     """The PermissionRequest output for one request, or None for silence. The only place that answers allow, and
     only after the never list said no and the shape matched an active approval."""
     settings = read_settings()
-    if not settings or not in_scope(payload, settings):
+    if not settings or not in_scope(payload, settings) or unguarded_folders():
         return None
     prefixes = tuple(settings.get("strip_prefixes") or ())
     why = never_reason(payload, prefixes)
@@ -966,7 +1063,7 @@ def record_ran(payload):
     if not os.path.lexists(path):
         return
     settings = read_settings()
-    if not settings or not in_scope(payload, settings):
+    if not settings or not in_scope(payload, settings) or unguarded_folders():
         return
     hit = consume_pending(path, request_key(payload, tuple(settings.get("strip_prefixes") or ())))
     if hit and shape_id(hit["shape"]) not in active_shapes(read_rows(ledger_path())):
@@ -1050,6 +1147,11 @@ def cmd_on(args):
     os.replace(temp, folder / "settings.json")
     print(f"approvals ledger on ({args.scope}, runner {args.runner})")
     print("Also add the PreToolUse hook `approval_ledger.py clear` (empty matcher) to the same settings file.")
+    if unguarded_folders():
+        print("The hook stays inert until your user settings (~/.claude/settings.json) deny sandbox writes to the ledger.")
+        print(f"Add this to that file (or add the two paths to your existing sandbox.filesystem.denyWrite):\n  {deny_write_lines()}")
+    else:
+        print("Sandbox write deny lines for the ledger: present.")
     print("Not seen: ask rules passed with --settings. A WebFetch yes covers the whole host.")
     return 0
 
@@ -1075,6 +1177,8 @@ def cmd_check(args):
     settings = read_settings() or {}
     prefixes = tuple(settings.get("strip_prefixes") or ())
     print(f"approval-ledger version {VERSION}", file=sys.stderr)
+    print("sandbox write deny lines for the ledger: " + ("missing, so the hook is inert (run `on` for the lines)"
+                                                         if unguarded_folders() else "present"), file=sys.stderr)
     why = never_reason(payload, prefixes)
     if why:
         print(f"never: {why}")

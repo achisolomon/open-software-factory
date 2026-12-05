@@ -11,9 +11,10 @@ CLOSE = support.CLOSE
 
 
 class CliCase(support.LedgerCase):
-    def cli(self, *args):
-        return subprocess.run([sys.executable, str(support.SCRIPT), *args], capture_output=True, text=True,
-                              env=self.env, cwd=self.web, timeout=30)
+    def cli(self, *args, env=None):
+        """The owner CLI with home_dir() pointed at the temp home, so it never reads the developer's real settings."""
+        return subprocess.run([sys.executable, "-c", support.RUNNER, str(support.SCRIPT), str(self.home), *args],
+                              capture_output=True, text=True, env=env or self.env, cwd=self.web, timeout=30)
 
     def approved_with_two_autos(self):
         self.enable()
@@ -107,9 +108,41 @@ class StateSafetyTests(CliCase):  # issue 432, owner commands
         self.assertIn("ledger.jsonl", done.stderr)
 
     def test_off_removes_only_the_settings_file(self):
-        self.cli("on")
+        self.approved_with_two_autos()
         self.cli("off")
-        self.assertEqual(sorted(p.name for p in self.approvals.iterdir()), [])
+        self.assertEqual(sorted(p.name for p in self.approvals.iterdir()), ["ledger.jsonl", "pending"])
+        self.assertEqual(self.cli("off").returncode, 0)
+
+
+class SandboxLinesTests(CliCase):  # issue 434: the owner commands name the lines the hook needs
+    LINES = '"sandbox": {"filesystem": {"denyWrite": ["~/.software-factory/approvals", "~/.software-factory/overlay"]}}'
+
+    def test_on_prints_the_exact_lines_when_they_are_missing(self):
+        self.user_settings(guarded=False)
+        done = self.cli("on", "--scope", "all", "--runner", "user")
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("stays inert", done.stdout)
+        self.assertIn(self.LINES, done.stdout)
+        self.assertEqual(self.request(self.bash(CLOSE)).stdout, "")
+
+    def test_on_names_no_lines_to_add_when_they_are_present(self):
+        done = self.cli("on", "--scope", "all", "--runner", "user")
+        self.assertIn("deny lines for the ledger: present", done.stdout)
+        self.assertNotIn("stays inert", done.stdout)
+        self.assertIn("systemMessage", self.request(self.bash(CLOSE)).stdout)
+
+    def test_check_reports_whether_the_lines_are_there(self):
+        present = self.cli("check", "--", "ls")
+        self.assertIn("deny lines for the ledger: present", present.stderr)
+        self.user_settings(guarded=False)
+        missing = self.cli("check", "--", "ls")
+        self.assertIn("deny lines for the ledger: missing", missing.stderr)
+        self.assertEqual(missing.stdout.strip(), "new")
+
+    def test_on_prints_absolute_paths_for_a_state_folder_outside_the_home(self):
+        outside = self.base / "custom-state"
+        done = self.cli("on", env={**self.env, "SOFTWARE_FACTORY_HOME": str(outside)})
+        self.assertIn(f'["{outside}/approvals", "{outside}/overlay"]', done.stdout)
 
 
 if __name__ == "__main__":
