@@ -123,7 +123,7 @@ ORIGIN_HEAD = "refs/remotes/origin/HEAD"
 ORIGIN_PREFIX = "refs/remotes/origin/"
 NO_DEFAULT_REF = "default branch unknown: run `git remote set-head origin -a`"
 RETRO_INPUTS_DIR = "docs/factory/retro-inputs"
-INPUT_NAME = re.compile(r"([a-z-]{1,40})-(\d{4}-\d{2}-\d{2})\.json")
+INPUT_NAME = re.compile(r"([a-z-]{1,40})-([0-9]{4}-[0-9]{2}-[0-9]{2})\.json")
 INPUT_KEY = re.compile(r"[a-z_]{1,40}")
 INPUT_MAX_BYTES = 16 * 1024
 INPUT_MAX_KEYS = 20
@@ -881,7 +881,7 @@ def git_out(project, *args):
     try:
         r = subprocess.run(["git", "-C", project, *args], capture_output=True, text=True, timeout=REMOTE_TIMEOUT,
                            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):  # the last: a committed file that is not UTF-8
         return None
     return r.stdout if r.returncode == 0 else None
 
