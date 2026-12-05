@@ -399,13 +399,23 @@ def inside(path, folder):
     return path == folder or path.startswith(folder + os.sep)
 
 
+def local_state_paths(real):
+    """The default local state file and the workspace state folder with everything under it (RT-014 #453)."""
+    yield Path(real, "terraform.tfstate")
+    state_folder = Path(real, "terraform.tfstate.d")
+    yield state_folder
+    for folder, names, files in os.walk(state_folder):  # a link to a folder shows up in names; it is not followed
+        for name in (*names, *files):
+            yield Path(folder, name)
+
+
 def check_terraform_dir(real):
     """The folder's `.terraform` must be a real folder inside it, and its backend state must not point outside it.
     The session writes these files without a prompt, so a link or a foreign path would move the target."""
     state_dir = Path(real, ".terraform")
-    for path in (state_dir, state_dir / "environment", state_dir / "terraform.tfstate"):
+    for path in (state_dir, state_dir / "environment", state_dir / "terraform.tfstate", *local_state_paths(real)):
         if path.is_symlink() or (path.exists() and not inside(os.path.realpath(path), real)):
-            raise Prod("`.terraform` or a file in it is a symlink or resolves outside the apply folder")
+            raise Prod("`.terraform`, local state or a file in it is a symlink or resolves outside the apply folder")
     try:
         state = json.loads((state_dir / "terraform.tfstate").read_text())
     except FileNotFoundError:
@@ -422,11 +432,13 @@ def check_terraform_dir(real):
 
 
 def check_folder_files(real, env, deadline):
-    """No untracked (or ignored) tfvars or override file at the top of the folder: terraform loads them silently."""
-    listing = git(real, ["ls-files", "--others", "--", "."], env, deadline)
-    for name in listing.splitlines():
+    """No untracked, ignored or staged tfvars or override file at the top of the folder: terraform loads them silently.
+    -z keeps non-ASCII names raw, so the patterns match them."""
+    unreviewed = git(real, ["ls-files", "-z", "--others", "--", "."], env, deadline) + "\0" + git(
+        real, ["diff", "--cached", "-z", "--name-only", "--relative", "--", "."], env, deadline)
+    for name in filter(None, unreviewed.split("\0")):
         if "/" not in name and any(fnmatch.fnmatchcase(name, pattern) for pattern in UNTRACKED_TF_FILES):
-            raise Prod(f"the untracked file `{name}` changes what terraform applies")
+            raise Prod(f"the untracked or staged file `{name}` changes what terraform applies")
 
 
 def apply_target(words, args, cwd, root, env, deadline):

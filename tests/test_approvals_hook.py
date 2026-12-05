@@ -550,6 +550,39 @@ class TerraformTests(ProjectFixture):
                 path.unlink()
                 self.assert_non_prod(APPLY)
 
+    def test_local_state_that_is_a_symlink_or_resolves_outside_asks_453(self):
+        folder = self.project / "infra" / "dev"
+        outside = self.project / "elsewhere-state"
+        outside.mkdir()
+        self.addCleanup(shutil.rmtree, outside)
+        (outside / "state.json").write_text("{}\n")
+        cases = {"state file": folder / "terraform.tfstate", "state folder": folder / "terraform.tfstate.d",
+                 "file under the state folder": folder / "terraform.tfstate.d" / "dev" / "terraform.tfstate",
+                 "folder under the state folder": folder / "terraform.tfstate.d" / "dev"}
+        for label, link in cases.items():
+            with self.subTest(label):
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(outside / "state.json" if "file" in label else outside)
+                self.assertIn("symlink", self.assert_prod(APPLY))
+                link.unlink()
+                if link.parent != folder:
+                    shutil.rmtree(folder / "terraform.tfstate.d")
+                self.assert_non_prod(APPLY)
+
+    def test_staged_and_non_ascii_override_files_ask_453(self):
+        folder = self.project / "infra" / "dev"
+        for name in ("staged_override.tf", "café.auto.tfvars"):
+            with self.subTest(name=name):
+                path = folder / name
+                path.write_text("x\n")
+                if name.startswith("staged"):
+                    subprocess.run(["git", "-C", str(folder), "add", name], check=True, capture_output=True)
+                self.assertIn(name, self.assert_prod(APPLY))
+                if name.startswith("staged"):
+                    subprocess.run(["git", "-C", str(folder), "rm", "-q", "--cached", name], check=True, capture_output=True)
+                path.unlink()
+                self.assert_non_prod(APPLY)
+
     def test_an_untracked_ordinary_file_does_not_ask_453(self):
         path = self.project / "infra" / "dev" / "notes.txt"
         path.write_text("x\n")
