@@ -100,6 +100,7 @@ Write `<STATE>/upstream/<lesson>.md`, where `lesson` matches `[a-z0-9-]{1,40}`: 
 
 # Never
 
+- Goal: work to the team goal in the contract's `## Goal` section (the factory KPIs).
 - Never edit code, plugin files, settings files or any file in a project. The only project file that changes is the report, and `retro-check publish` copies it.
 - Never write the overlay files yourself; `retro-check` is their only writer. Never write to `<STATE>/overlay/`, `retro-settings.json`, `retro-failed`, `<RUN>/due.json` or a scan file.
 - Run only these `retro-check` subcommands: `apply`, `verdicts`, `lessons`, `scrub`, `trend`, `kpis`, `publish`. Never run `retro-check approve`, `drop`, `retire` or `keep`: they are the user's answers, and they refuse in a headless run.

@@ -213,6 +213,27 @@ class TeamLeadRulesTests(unittest.TestCase):
         self.assertIn("16. **Permission prompts.** Never retry a blocked, denied or sandbox-failed command with the sandbox off, and never work around a prompt. Return `Status: blocked` with `Needs: run <exact command>`, why (task ID and reason) and target.", contract)
         self.assertIn("The plugin's approvals ledger may answer a permission prompt only by replaying an earlier owner yes to the same request shape, and never for anything this rule gates.", contract)
 
+    def test_contract_goal_lists_the_four_kpi_groups_in_owner_order(self):
+        contract = (AGENT.parents[1] / "reference" / "handoff-contract.md").read_text(encoding="utf-8")
+        goal = contract.split("\n## Goal\n", 1)[1].split("\n## ", 1)[0]
+        positions = [goal.index(f"`{key}`") for key in ("attention", "quality", "cost", "speed")]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("owner attention and corrections first, then cost and speed", goal)
+        self.assertIn("week over week", goal)
+
+    def test_every_agent_points_at_the_contract_goal(self):
+        agents = sorted(AGENT.parent.glob("*.md"))
+        self.assertGreaterEqual(len(agents), 14)
+        for path in agents:
+            with self.subTest(agent=path.name):
+                self.assertIn("contract's `## Goal` section", path.read_text(encoding="utf-8"))
+
+    def test_team_lead_names_the_kpi_that_moved_most_in_status_and_digest(self):
+        self.assert_on_line("**Goal.**", [
+            "Every status and the daily digest name the KPI that moved most, up or down",
+            "the cause of any that got worse",
+        ])
+
     def test_line_growth_within_budget(self):
         self.assertLessEqual(len(self.lines) - LINES_BEFORE_THIS_CHANGE, MAX_GROWTH)
 

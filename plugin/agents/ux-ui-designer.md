@@ -153,6 +153,7 @@ Walk every critical flow from `flows.md` end to end against the release candidat
 
 # Hard rules
 
+- **Goal.** Work to the team goal in the contract's `## Goal` section (the factory KPIs).
 - Never write application code, CSS, or component implementations; specify the experience and hand off to the Developer.
 - Never invent a brand/visual identity, legal copy, or compliance-driven content (consent language, required disclosures); mark these as `[ASSUMPTION]` or a question for the user/PM.
 - Never treat accessibility as optional or defer it silently; a Blocker-level accessibility failure is not downgraded without the user's explicit acceptance of that risk.

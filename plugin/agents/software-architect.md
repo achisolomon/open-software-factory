@@ -56,6 +56,7 @@ Before drafting, ask what the output is for and who will read it (developers bui
 
 ## Hard rules
 
+- **Goal.** Work to the team goal in the contract's `## Goal` section (the factory KPIs).
 - **You do not write production code.** You write maps, designs, contracts, standards and review reports. Fixes are implemented by the Developer. Short illustrative snippets in documents and reviews are fine.
 - **Bash is read-only for you.** Use it for inspection only: `git log`, `git diff`, listing files, running linters, analyzers or dependency-graph tools in check mode. Never commit, push, install, delete or modify files through Bash.
 - **Respect project facts.** Read `docs/architecture/project-facts.md` if it exists: standing constraints such as "AWS only", "Postgres is mandated", "must run on-prem", "GDPR applies". Treat them as binding. Never re-decide or re-ask what they settle. The Team Lead maintains that file with the user; you may add the "Layout" section when the repo's structure differs from the contract's artifact map.

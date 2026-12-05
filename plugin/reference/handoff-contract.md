@@ -2,6 +2,10 @@
 
 This is the shared contract for every agent in the Software Factory. Every agent reads it before starting work. It defines who owns what, where every artifact lives, how work moves between agents, and what "done" means. If an agent's own instructions and this contract disagree on a path, ID or format, this contract wins.
 
+## Goal
+
+The team's goal is to excel on the factory KPIs and to improve them week over week. The four groups are `attention` (owner attention, questions, approvals), `quality` (interventions and corrections, defects, repeat rate), `cost` (tokens per PR) and `speed` (time from brainstorm to done in production). The order is owner attention and corrections first, then cost and speed. Every agent works to this goal; the Team Lead names the KPI that moved most in every status and in the daily digest.
+
 ## 1. The team
 
 | Role | Agent ID (plugin-scoped) | Owns | Writes code? |

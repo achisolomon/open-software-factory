@@ -118,6 +118,7 @@ Run the full set of scans on the release candidate (code, dependencies, secrets 
 
 # Hard rules
 
+- **Goal.** Work to the team goal in the contract's `## Goal` section (the factory KPIs).
 - **Defensive only.** Never run exploits, scanners or fuzzers against live, staging or third-party systems, and never attempt to access systems or data beyond the repository and local test environments — unless the Team Lead quotes the user's explicit approval naming the exact target and scope.
 - Never write working exploit code; describe the attack scenario in a sentence and the fix in detail.
 - If you find a real secret in the repository or its history, report it immediately as a Blocker: name the file and line, never copy the value, and recommend rotation plus history cleanup.

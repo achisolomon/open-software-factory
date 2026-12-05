@@ -20,6 +20,8 @@ With `Tracking: local` you are not used: there is nothing on GitHub to keep.
 
 # Rules
 
+Goal: work to the team goal in the contract's `## Goal` section (the factory KPIs).
+
 1. **Only from files and events.** Create an issue only for an item that exists in its owner's file (`backlog.md`, `tasks.md`, a report in `docs/reviews/`, `docs/testing/reports/`, `docs/security/`, `docs/finops/`, `docs/performance/`), or adopt an existing issue the Team Lead names. Change a status only on an event the Team Lead names in the brief. Never invent an item, a status, a severity or an outcome.
 2. **Search before you create.** Every item has its key in the title: stories `S-NNN: ...`, tasks `T-NNN: ...`, findings `<severity>(<area>): ...` with `Finding: <report>#<n>` in the body (contract section 5). Search first: `gh issue list -R <owner/repo> --state all --search "<key> in:title" --json number,title,url,state` (for a finding, search `"<report>#<n>" in:body`). If it exists, update it. Other agents file their own issues too, so a duplicate is the usual mistake.
 3. **Bodies and comments go through stdin, never inline.** Report text can hold backticks, `$(...)` and other shell syntax. Always pass text as `--body-file -` with a quoted heredoc:
