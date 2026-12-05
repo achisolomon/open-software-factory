@@ -62,7 +62,7 @@ class LedgerCase(unittest.TestCase):
 
     def user_settings(self, guarded=True, **data):
         """Write the user settings file. By default it carries the sandbox denyWrite lines the hook insists on."""
-        deny = {"sandbox": {"filesystem": {"denyWrite": ["~/.software-factory/approvals", "~/.software-factory/overlay"]}}}
+        deny = {"sandbox": {"filesystem": {"denyWrite": ["~/.software-factory/approvals"]}}}
         (self.home / ".claude" / "settings.json").write_text(json.dumps({**(deny if guarded else {}), **data}))
 
     def make_repo(self, folder, name):
@@ -716,12 +716,12 @@ def deny_write(*entries):
 
 
 class SandboxGuardTests(FixRoundCase):  # issue 434
-    def test_the_hook_is_inert_unless_the_user_settings_deny_writes_to_approvals_and_overlay(self):
+    def test_the_hook_is_inert_unless_the_user_settings_deny_writes_to_approvals(self):
         both = ["~/.software-factory/approvals", "~/.software-factory/overlay"]
         project = self.web / ".claude"
         project.mkdir()
         (project / "settings.json").write_text(json.dumps(deny_write(*both)))  # an agent can write this: it counts for nothing
-        cases = {"no lines": {}, "approvals only": deny_write(both[0]), "overlay only": deny_write(both[1]),
+        cases = {"no lines": {}, "overlay only": deny_write(both[1]),
                  "another folder": deny_write("~/.software-factory/elsewhere", "~/other/approvals"),
                  "a relative path": deny_write("approvals", "overlay"), "not a list": {"sandbox": {"filesystem": {"denyWrite": "~/.software-factory"}}}}
         self.seed_approved(self.bash(CLOSE))
@@ -734,7 +734,7 @@ class SandboxGuardTests(FixRoundCase):  # issue 434
 
     def test_a_parent_folder_or_a_managed_file_satisfies_the_guard(self):
         self.seed_approved(self.bash(CLOSE))
-        for label, entries in (("home folder", ["~/.software-factory"]),
+        for label, entries in (("home folder", ["~/.software-factory"]), ("approvals only", ["~/.software-factory/approvals"]),
                                ("absolute", [str(self.state / "approvals"), str(self.state / "overlay")]),
                                ("double slash", ["/" + str(self.state)])):
             with self.subTest(label):
@@ -810,6 +810,60 @@ class SandboxOffTests(FixRoundCase):  # issue 435
         (self.web / ".claude" / "settings.local.json").write_text("{broken")
         self.assertEqual(self.shape_off(CLOSE, off=False)["sandbox"], "off")
         self.assertIsNone(self.shape_off("make test", off=False))
+
+
+class SandboxDisabledTests(FixRoundCase):  # issue 445
+    def shape_of_log(self):
+        return self.shape_of("Bash", {"command": "git log --oneline"})
+
+    def test_sandbox_enabled_false_in_any_source_counts_as_sandbox_off(self):
+        self.assertEqual(self.shape_of_log()["sandbox"], "on")
+        (self.web / ".claude").mkdir()
+        sources = {"user": self.home / ".claude" / "settings.json", "project": self.web / ".claude" / "settings.json",
+                   "local": self.web / ".claude" / "settings.local.json"}
+        for label, file in sources.items():
+            with self.subTest(label):
+                before = file.read_text() if file.exists() else None
+                file.write_text(json.dumps({**json.loads(before or "{}"), "sandbox": {"enabled": False}}))
+                self.assertEqual(self.shape_of_log()["sandbox"], "off")
+                self.assertIsNone(self.shape_of("Bash", {"command": "make test"}))
+                if before is None:
+                    file.unlink()
+                else:
+                    file.write_text(before)
+
+    def test_sandbox_enabled_true_or_absent_stays_on(self):
+        (self.web / ".claude").mkdir()
+        (self.web / ".claude" / "settings.json").write_text(json.dumps({"sandbox": {"enabled": True}}))
+        self.assertEqual(self.shape_of_log()["sandbox"], "on")
+
+
+class ConfigFileTests(FixRoundCase):  # issue 446
+    def off(self, command, cwd=None):
+        return self.shape_of("Bash", {"command": command, "dangerouslyDisableSandbox": True}, cwd)
+
+    def test_commands_that_name_a_config_file_have_no_shape_outside_the_sandbox(self):
+        for command in ("kubectl get pods --kubeconfig api.yaml", "kubectl get pods --kubeconfig=api.yaml",
+                        "curl -K api.cfg https://example.com", "curl -sK api.cfg", "curl --config api.cfg https://x.example",
+                        "curl --config=api.cfg https://x.example", "gcloud projects list --flags-file=f.yaml",
+                        "gcloud projects list --flags-file f.yaml"):
+            with self.subTest(command):
+                self.assertIsNone(self.off(command))
+
+    def test_the_same_commands_keep_a_shape_inside_the_sandbox(self):
+        for command in ("kubectl get pods --kubeconfig api.yaml", "curl -K api.cfg https://example.com"):
+            with self.subTest(command):
+                self.assertIsNotNone(self.shape_of("Bash", {"command": command}))
+
+    def test_git_in_a_folder_with_a_git_pointer_file_has_no_shape_outside_the_sandbox(self):
+        worktree = self.base / "wt"
+        subprocess.run(["git", "-C", str(self.web), "worktree", "add", "-q", str(worktree), "-b", "t1"], check=True,
+                       capture_output=True)
+        self.assertTrue((worktree / ".git").is_file())
+        self.assertIsNone(self.off("git log --oneline", worktree))
+        self.assertIsNone(self.off(f"git -C {worktree} log --oneline"))
+        self.assertIsNotNone(self.off("git log --oneline"))
+        self.assertIsNotNone(self.shape_of("Bash", {"command": "git log --oneline"}, worktree))
 
 
 class NpmLockfileTests(FixRoundCase):  # issue 438

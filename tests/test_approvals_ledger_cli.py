@@ -115,7 +115,7 @@ class StateSafetyTests(CliCase):  # issue 432, owner commands
 
 
 class SandboxLinesTests(CliCase):  # issue 434: the owner commands name the lines the hook needs
-    LINES = '"sandbox": {"filesystem": {"denyWrite": ["~/.software-factory/approvals", "~/.software-factory/overlay"]}}'
+    LINES = '"sandbox": {"filesystem": {"denyWrite": ["~/.software-factory/approvals"]}}'
 
     def test_on_prints_the_exact_lines_when_they_are_missing(self):
         self.user_settings(guarded=False)
@@ -142,7 +142,8 @@ class SandboxLinesTests(CliCase):  # issue 434: the owner commands name the line
     def test_on_prints_absolute_paths_for_a_state_folder_outside_the_home(self):
         outside = self.base / "custom-state"
         done = self.cli("on", env={**self.env, "SOFTWARE_FACTORY_HOME": str(outside)})
-        self.assertIn(f'["{outside}/approvals", "{outside}/overlay"]', done.stdout)
+        self.assertIn(f'["{outside}/approvals"]', done.stdout)
+        self.assertNotIn("overlay", done.stdout)
 
 
 if __name__ == "__main__":

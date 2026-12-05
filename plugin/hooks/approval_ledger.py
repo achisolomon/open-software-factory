@@ -40,7 +40,8 @@ TEXT_LIMIT = 200
 MESSAGE_LIMIT = 600
 DIGEST_LIMIT = 1 << 20
 LOCK_LIMIT = 16 << 20  # lockfiles are often bigger than a script
-GUARDED_FOLDERS = ("approvals", "overlay")  # folders under the state home that the user settings must deny to the sandbox
+GUARDED_FOLDERS = ("approvals",)  # folders under the state home that the user settings must deny to the sandbox; not
+# overlay: that deny would block `retro-check apply` in the daily retro
 MCP_INPUT_LIMIT = 4096
 FACTORY_PREFIX = "software-factory:"
 MARKER = Path("docs") / "factory" / "status.md"
@@ -605,9 +606,45 @@ def excluded_command(command, cwd):
     return False
 
 
-def runs_no_project_code(name, words):
+def sandbox_enabled(cwd):
+    """False when any settings source sets sandbox.enabled to false, or a source cannot be read (RT-008 #445)."""
+    files, _ = settings_sources(cwd)
+    for file in files:
+        try:
+            data = json.loads(file.read_text())
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError):
+            return False
+        sandbox = data.get("sandbox") if isinstance(data, dict) else None
+        if isinstance(sandbox, dict) and sandbox.get("enabled") is False:
+            return False
+    return True
+
+
+def git_dir_is_pointer(words, cwd):
+    """True when the repo that git would use has a `.git` file (a pointer to a git dir elsewhere) and not a folder."""
+    folder = next((words[i + 1] for i in range(1, len(words) - 1) if words[i] == "-C"), "")
+    start = Path(os.path.realpath(os.path.join(cwd, folder)))
+    entry = next((p / ".git" for p in (start, *start.parents) if os.path.lexists(p / ".git")), None)
+    return entry is not None and not entry.is_dir()
+
+
+def names_config_file(name, words, cwd):
+    """True when the command loads a config or credential file that no hash covers (RT-008 #446)."""
+    args = words[1:]
+    if name == "kubectl":
+        return any(a == "--kubeconfig" or a.startswith("--kubeconfig=") for a in args)
+    if name == "curl":
+        return any(a == "--config" or a.startswith("--config=") or re.match(r"-[^-]*K", a) for a in args)
+    if name == "gcloud":
+        return any(a == "--flags-file" or a.startswith("--flags-file=") for a in args)
+    return name == "git" and git_dir_is_pointer(words, cwd)
+
+
+def runs_no_project_code(name, words, cwd):
     """True for a program that loads nothing a sandboxed agent could have rewritten (see SANDBOX_OFF_OK)."""
-    if "/" in words[0]:
+    if "/" in words[0] or names_config_file(name, words, cwd):
         return False
     if name in NPM_NAMES:
         return (parse_args(words[1:], NPM_VALUE)[1][:1] or [""])[0] in NPM_READ_SUBS
@@ -621,8 +658,9 @@ def bash_shape(tool_input, cwd, env, prefixes):
         return None
     name = os.path.basename(words[0])
     program = os.path.realpath(os.path.join(cwd, words[0])) if "/" in words[0] else words[0]
-    off = tool_input.get("dangerouslyDisableSandbox") is True or excluded_command(command, cwd)
-    if off and not runs_no_project_code(name, words):
+    off = tool_input.get("dangerouslyDisableSandbox") is True or excluded_command(command, cwd) \
+        or not sandbox_enabled(cwd)
+    if off and not runs_no_project_code(name, words, cwd):
         raise Ineligible("project code that runs outside the sandbox")
     shp = {"tool": "Bash", "program": program, "sandbox": "off" if off else "on"}
     if name in TABLE:
@@ -1149,7 +1187,7 @@ def cmd_on(args):
     print("Also add the PreToolUse hook `approval_ledger.py clear` (empty matcher) to the same settings file.")
     if unguarded_folders():
         print("The hook stays inert until your user settings (~/.claude/settings.json) deny sandbox writes to the ledger.")
-        print(f"Add this to that file (or add the two paths to your existing sandbox.filesystem.denyWrite):\n  {deny_write_lines()}")
+        print(f"Add this to that file (or add the path to your existing sandbox.filesystem.denyWrite):\n  {deny_write_lines()}")
     else:
         print("Sandbox write deny lines for the ledger: present.")
     print("Not seen: ask rules passed with --settings. A WebFetch yes covers the whole host.")
