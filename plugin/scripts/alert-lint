@@ -128,7 +128,8 @@ DEFAULT_CONFIG = {
 SEVERITY_BY_PRIORITY = {"p1": "CRITICAL", "p2": "ERROR", "p3": "WARNING"}
 PRIORITY_RANK = {"p3": 0, "p2": 1, "p1": 2}  # the lowest level of a family first
 # AS-5d marker: one clause `<structured field> = "<value>"`, never a substring match on message text (Sec R-5).
-MARKER_CLAUSE = re.compile(r'((?:jsonPayload|metric\.labels)\.alert_level)\s*=\s*"([^"\\]+)"')
+MARKER_CLAUSE = re.compile(r'((?:jsonPayload|metric\.labels)\.alert_level)[ \t]*=[ \t]*"([^"\\]+)"')
+ASCII_SPACE = " \t\r\n"
 BAND_COMBINER = "AND_WITH_MATCHING_RESOURCE"  # plain AND is met by two different time series, so it does not band
 NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 FLOOR_COMPARISONS = {"COMPARISON_GT": False, "COMPARISON_GE": True}  # value: is the bound itself inside the band
@@ -631,8 +632,8 @@ def _tokens(text):
                 return None
             end += 1
         else:
-            space = text[index].isspace()
-            while end < size and text[end] != '"' and text[end].isspace() == space:
+            space = text[index] in ASCII_SPACE  # ASCII only: a no-break space is part of a word, as in the filter language
+            while end < size and text[end] != '"' and (text[end] in ASCII_SPACE) == space:
                 end += 1
         tokens.append(text[index:end])
         index = end
@@ -642,15 +643,15 @@ def _tokens(text):
 def _and_clauses(text):
     """The AND clauses of a filter that is a flat AND chain, split outside quoted strings; None for any other shape.
 
-    Parentheses, OR, NOT, a leading minus and an unclosed quote are not a flat chain: the operator precedence
-    of the filter language is then not ours to guess, so the filter is not read (fail closed).
+    Parentheses, OR, NOT, a minus or `--` comment, an unclosed quote and a Terraform template (`${`, `%{`, filled
+    in only at apply) are not a flat chain: the filter is then not ours to read (fail closed).
     """
-    tokens = _tokens(text)
+    tokens = None if "${" in text or "%{" in text else _tokens(text)
     if tokens is None:
         return None
     clauses, current = [], []
     for token in tokens:
-        if token[0] != '"' and (re.search(r"[()]", token) or token.startswith("-") or token.upper() in ("OR", "NOT")):
+        if token[0] != '"' and (re.search(r"[()]", token) or "--" in token or token.startswith("-") or token.upper() in ("OR", "NOT")):
             return None
         if token == "AND":
             clauses.append("".join(current).strip())
@@ -660,12 +661,18 @@ def _and_clauses(text):
     return clauses + ["".join(current).strip()]
 
 
+def _filter_text(cond):
+    """The filter as Terraform sends it: HCL escapes are undone in a quoted string, never in a heredoc."""
+    attr = cond.attrs.get("filter")
+    text = cond.lit("filter") or ""
+    return text if attr is None or attr[2] else re.sub(r'\\(["\\])', r"\1", text)
+
+
 def _marker(record):
     """(field, value) when every condition is a flat AND chain with the same one structured level field, else None."""
     found = set()
     for cond in record.conditions:
-        text = re.sub(r'\\(["\\])', r"\1", cond.lit("filter") or "")  # the filter as written, not as escaped in HCL
-        mine = {m.groups() for m in map(MARKER_CLAUSE.fullmatch, _and_clauses(text) or []) if m}
+        mine = {m.groups() for m in map(MARKER_CLAUSE.fullmatch, _and_clauses(_filter_text(cond)) or []) if m}
         if len(mine) != 1:
             return None
         found |= mine
@@ -757,7 +764,7 @@ def _banding_problems(levels):
     bands = [None if marker else _band(level) for level, marker in zip(levels, markers)]
     unbanded = [level.resource for level, marker, band in zip(levels, markers, bands) if not (marker or band)]
     if unbanded:
-        return [(levels[0], "no recognized banding (a structured marker field equality, or floor and ceiling conditions joined by AND) on %s" % ", ".join(unbanded))]
+        return [(levels[0], "no recognized banding (a structured marker field equality, or floor and ceiling conditions with combiner AND_WITH_MATCHING_RESOURCE) on %s" % ", ".join(unbanded))]
     if any(markers) and any(bands):
         return [(levels[0], "levels mix banding mechanisms, a family uses one")]
     if all(markers):

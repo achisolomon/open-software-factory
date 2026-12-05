@@ -397,7 +397,7 @@ class BandingTest(unittest.TestCase):
         text = fixture_text("good--AS-5d--three-levels").replace('"AND_WITH_MATCHING_RESOURCE"', '"AND"')
         result = self.lint_text(text)
         self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
-        self.assertIn("no recognized banding", result.stdout)
+        self.assertIn("combiner AND_WITH_MATCHING_RESOURCE", result.stdout)  # names the fix
 
     def test_a_band_whose_two_conditions_read_different_filters_fails(self):
         text = fixture_text("good--AS-5d--three-levels").replace("percent_used", "percent_free", 1)
@@ -463,6 +463,43 @@ class BandingTest(unittest.TestCase):
         # #628: with the quotes ignored this splits into three clauses.
         clauses = self.module._and_clauses('textPayload:"a AND b" AND x=1')
         self.assertEqual(clauses, ['textPayload:"a AND b"', "x=1"])
+
+    def test_a_heredoc_filter_is_read_as_written_so_escaped_quotes_are_not_a_marker(self):
+        # #636: HCL does not undo backslashes in a heredoc, so Cloud Logging sees one text match.
+        escaped = '<<-EOT\nc=3 AND jsonPayload.alert_level = \\"P2\\"\nEOT'
+        control = '<<-EOT\nc=3 AND jsonPayload.alert_level = "P2"\nEOT'
+        self.assertIsNone(self.module._marker(self.level(escaped)))
+        self.assertEqual(self.module._marker(self.level(control)), ("jsonPayload.alert_level", "P2"))
+
+    def test_a_filter_with_a_terraform_template_is_not_a_marker(self):
+        # #637: the template is filled in at apply, so the lint cannot read what Cloud Logging will get.
+        for name, text in (
+            ("template clause", r'"c=3 AND jsonPayload.alert_level = \"P2\" AND ${var.extra}"'),
+            ("templated value", r'"c=3 AND jsonPayload.alert_level = \"${local.x}\""'),
+            ("directive", r'"c=3 AND jsonPayload.alert_level = \"P2\" AND %{ if true }a=1%{ endif }"'),
+        ):
+            with self.subTest(shape=name):
+                self.assertIsNone(self.module._marker(self.level(text)))
+
+    def test_a_no_break_space_and_a_comment_marker_hide_nothing(self):
+        # Security r2 Nits 2 and 3: only ASCII white space separates words, and `--` starts a comment.
+        for name, text in (
+            ("no-break space", '"c=3 AND jsonPayload.alert_level = \\"P2\\""'),
+            ("comment", r'"c=3 AND jsonPayload.alert_level = \"P2\" AND x--"'),
+        ):
+            with self.subTest(shape=name):
+                self.assertIsNone(self.module._marker(self.level(text)))
+
+    def test_a_level_with_only_a_ceiling_is_not_banded_and_the_lint_does_not_crash(self):
+        # #641: the P3 floor becomes a second ceiling, so the level has no floor.
+        result = self.lint_text(fixture_text("good--AS-5d--three-levels").replace("COMPARISON_GE", "COMPARISON_LT", 1))
+        self.assertEqual((result.returncode, result.stderr, failing_ids(result.stdout)), (EXIT_FAILURES, "", {"AS-5d"}))
+        self.assertIn("no recognized banding", result.stdout)
+
+    def test_a_level_with_two_floors_is_not_banded_and_the_lint_does_not_crash(self):
+        result = self.lint_text(fixture_text("good--AS-5d--three-levels").replace("COMPARISON_LT", "COMPARISON_GT", 1))
+        self.assertEqual((result.returncode, result.stderr, failing_ids(result.stdout)), (EXIT_FAILURES, "", {"AS-5d"}))
+        self.assertIn("no recognized banding", result.stdout)
 
     def test_a_filter_that_is_not_a_flat_and_chain_has_no_clauses(self):
         for text in ('a OR b', 'a AND NOT b', 'a AND (b)', '-a AND b', 'a AND "unclosed', 'a AND "x\\"'):
