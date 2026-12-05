@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO, "plugin", "scripts", "alert-lint")
@@ -257,12 +258,11 @@ class CheckSemanticsTest(unittest.TestCase):
         self.assertIn("AS-5a", failing_ids(result.stdout))
 
     def test_an_early_alert_is_accepted_beside_an_act_now_sibling(self):
-        early = (
-            good_text().replace("shop_pages_down", "shop_pages_slow").replace('"act-now"', '"early"')
-            .replace('priority = "p2"', 'priority = "p3"').replace('"ERROR"', '"WARNING"')
-            .replace("[P2]", "[P3]").replace("p2_channels", "p3_channels")
-        )
-        result = self.lint_tree({"a.tf": good_text(), "b.tf": early})
+        # The early P3 band is 80 up to 95 and the act-now P1 starts at 95: the P2 policy of the fixture is left out.
+        _, p3, _, p1 = fixture_text("good--AS-5d--three-levels").split('resource "google_monitoring_alert_policy"')
+        early_up_to_95 = p3.replace("threshold_value = 90\n", "threshold_value = 95\n", 1)
+        text = ''.join('resource "google_monitoring_alert_policy"' + part for part in (early_up_to_95, p1))
+        result = self.lint_tree({"main.tf": text})
         self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
 
     def test_a_dev_and_a_prod_copy_of_one_family_do_not_collide(self):
@@ -338,6 +338,199 @@ class CheckSemanticsTest(unittest.TestCase):
             lines = module.lint(tmp, module.load_config(os.path.join(tmp, "absent.json")))
         self.assertEqual([line for line in lines if " TF-1 " in line and line.startswith("other/")], [])
         self.assertEqual(len([line for line in lines if " TF-1 " in line and line.startswith("gcp/")]), 1)
+
+
+def fixture_text(name):
+    with open(os.path.join(FIXTURES, name, "main.tf"), encoding="utf-8") as handle:
+        return handle.read()
+
+
+class BandingTest(unittest.TestCase):
+    """AS-5d: only the highest level of a family can be open (T-020)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = load_module()
+
+    def lint_text(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            return run_lint("--root", write_tree(tmp, {"main.tf": text}))
+
+    def test_in_the_overlap_fixture_the_failure_names_the_p2_and_p1_policies_not_the_p3_one(self):
+        result = self.lint_text(fixture_text("bad-AS-5d--three-levels-overlap"))
+        self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
+        self.assertIn("disk_p2", result.stdout)
+        self.assertIn("disk_p1", result.stdout)
+        self.assertNotIn("disk_p3", result.stdout)
+
+    def test_a_marker_value_shared_by_two_levels_that_are_not_neighbours_names_both(self):
+        result = self.lint_text(fixture_text("bad-AS-5d--marker-nonneighbour"))
+        self.assertIn("disk_p3 and google_monitoring_alert_policy.disk_p1 share the marker value P3", result.stdout)
+
+    def test_a_threshold_that_is_a_variable_is_not_banded_and_fails_closed(self):
+        text = fixture_text("good--AS-5d--three-levels").replace("threshold_value = 95\n", "threshold_value = var.p1_floor\n")
+        result = self.lint_text(text)
+        self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
+        self.assertIn("no recognized banding", result.stdout)
+
+    def test_a_ceiling_and_a_floor_that_are_both_inclusive_overlap_at_the_edge(self):
+        text = fixture_text("good--AS-5d--three-levels").replace("COMPARISON_LT", "COMPARISON_LE")
+        self.assertEqual(failing_ids(self.lint_text(text).stdout), {"AS-5d"})
+
+    def test_a_level_that_reads_another_metric_is_not_banded_with_the_rest(self):
+        text = fixture_text("good--AS-5d--three-levels").replace("percent_used", "percent_free", 2)
+        result = self.lint_text(text)
+        self.assertIn("different metrics", result.stdout)
+
+    def test_a_level_with_two_floors_is_not_banded(self):
+        text = fixture_text("good--AS-5d--three-levels").replace("COMPARISON_LT", "COMPARISON_GE", 1)
+        result = self.lint_text(text)
+        self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
+        self.assertIn("disk_p3", result.stdout)
+
+    def test_two_conditions_joined_by_or_are_not_a_band(self):
+        text = fixture_text("good--AS-5d--three-levels").replace('"AND_WITH_MATCHING_RESOURCE"', '"OR"', 1)
+        self.assertEqual(failing_ids(self.lint_text(text).stdout), {"AS-5d"})
+
+    def test_a_band_with_plain_and_fails_because_two_time_series_can_meet_it(self):
+        # #631: the same text with AND_WITH_MATCHING_RESOURCE is good--AS-5d--three-levels, which passes.
+        text = fixture_text("good--AS-5d--three-levels").replace('"AND_WITH_MATCHING_RESOURCE"', '"AND"')
+        result = self.lint_text(text)
+        self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
+        self.assertIn("combiner AND_WITH_MATCHING_RESOURCE", result.stdout)  # names the fix
+
+    def test_a_band_whose_two_conditions_read_different_filters_fails(self):
+        text = fixture_text("good--AS-5d--three-levels").replace("percent_used", "percent_free", 1)
+        self.assertEqual(failing_ids(self.lint_text(text).stdout), {"AS-5d"})
+
+    def test_an_exclusive_ceiling_and_an_exclusive_floor_at_one_number_leave_a_gap(self):
+        text = fixture_text("good--AS-5d--three-levels").replace("COMPARISON_GE", "COMPARISON_GT")
+        result = self.lint_text(text)
+        self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
+        self.assertIn("leave a gap", result.stdout)
+
+    def test_a_gt_floor_with_a_le_ceiling_at_each_shared_edge_passes(self):
+        text = fixture_text("good--AS-5d--three-levels").replace("COMPARISON_GE", "COMPARISON_GT").replace("COMPARISON_LT", "COMPARISON_LE")
+        result = self.lint_text(text)
+        self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
+
+    def test_a_top_level_with_a_ceiling_fails_because_nothing_fires_above_it(self):
+        # P3 80 to 90 and P2 90 to 95 with no P1: the top level (P2) has a ceiling.
+        text = fixture_text("good--AS-5d--three-levels")
+        result = self.lint_text(text[:text.index('resource "google_monitoring_alert_policy" "disk_p1"')])
+        self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
+        self.assertIn("nothing fires above it", result.stdout)
+        self.assertIn("disk_p2", result.stdout)
+
+    def test_a_band_whose_floor_is_not_below_its_ceiling_is_empty_and_fails(self):
+        text = fixture_text("good--AS-5d--three-levels").replace("threshold_value = 90\n", "threshold_value = 80\n", 1)
+        self.assertIn("empty band", self.lint_text(text).stdout)
+
+    def test_different_marker_fields_in_one_family_fail(self):
+        # #629: P1 reads a metric label while P3 and P2 read the log field.
+        text = fixture_text("good--AS-5d--three-levels-marker")
+        head, p1 = text.rsplit('resource "google_monitoring_alert_policy"', 1)
+        result = self.lint_text(head + 'resource "google_monitoring_alert_policy"' + p1.replace("jsonPayload.alert_level", "metric.labels.alert_level"))
+        self.assertEqual(failing_ids(result.stdout), {"AS-5d"})
+        self.assertIn("use different marker fields", result.stdout)
+
+    def level(self, *filters):
+        """A policy record with one log-match condition per filter text (each an HCL string literal)."""
+        conditions = "".join('  conditions {\n    condition_matched_log {\n      filter = %s\n    }\n  }\n' % text for text in filters)
+        block = self.module.parse_hcl('resource "google_monitoring_alert_policy" "p" {\n%s}\n' % conditions).kids("resource")[0]
+        return self.module.gcp_alert("a.tf", block)
+
+    def test_a_marker_group_a_not_group_and_a_second_unmarked_condition_are_not_markers(self):
+        # #632 and #625: three shapes that used to count as a marker.
+        marker = r'jsonPayload.alert_level = \"P2\"'
+        grouped = r'"textPayload:\"x\" OR (a=1 AND %s AND b=2)"' % marker
+        negated = r'"c=3 AND NOT (a=1 AND %s AND b=2)"' % marker
+        plain = r'"c=3 AND %s"' % marker
+        for name, record in (
+            ("OR then a group", self.level(grouped)),
+            ("NOT group", self.level(negated)),
+            ("one condition unmarked", self.level(plain, r'"textPayload:\"P2\""')),
+            ("values differ", self.level(plain, r'"c=3 AND jsonPayload.alert_level = \"P1\""')),
+        ):
+            with self.subTest(shape=name):
+                self.assertIsNone(self.module._marker(record))
+
+    def test_every_condition_with_the_same_marker_is_a_marker(self):
+        both = self.level(r'"c=3 AND jsonPayload.alert_level = \"P2\""', r'"d=4 AND jsonPayload.alert_level = \"P2\""')
+        self.assertEqual(self.module._marker(both), ("jsonPayload.alert_level", "P2"))
+
+    def test_and_inside_a_quoted_string_does_not_split_a_clause(self):
+        # #628: with the quotes ignored this splits into three clauses.
+        clauses = self.module._and_clauses('textPayload:"a AND b" AND x=1')
+        self.assertEqual(clauses, ['textPayload:"a AND b"', "x=1"])
+
+    def test_a_heredoc_filter_is_read_as_written_so_escaped_quotes_are_not_a_marker(self):
+        # #636: HCL does not undo backslashes in a heredoc, so Cloud Logging sees one text match.
+        escaped = '<<-EOT\nc=3 AND jsonPayload.alert_level = \\"P2\\"\nEOT'
+        control = '<<-EOT\nc=3 AND jsonPayload.alert_level = "P2"\nEOT'
+        self.assertIsNone(self.module._marker(self.level(escaped)))
+        self.assertEqual(self.module._marker(self.level(control)), ("jsonPayload.alert_level", "P2"))
+
+    def test_a_filter_with_a_terraform_template_is_not_a_marker(self):
+        # #637: the template is filled in at apply, so the lint cannot read what Cloud Logging will get.
+        for name, text in (
+            ("template clause", r'"c=3 AND jsonPayload.alert_level = \"P2\" AND ${var.extra}"'),
+            ("templated value", r'"c=3 AND jsonPayload.alert_level = \"${local.x}\""'),
+            ("directive", r'"c=3 AND jsonPayload.alert_level = \"P2\" AND %{ if true }a=1%{ endif }"'),
+        ):
+            with self.subTest(shape=name):
+                self.assertIsNone(self.module._marker(self.level(text)))
+
+    def test_a_no_break_space_and_a_comment_marker_hide_nothing(self):
+        # Security r2 Nits 2 and 3: only ASCII white space separates words, and `--` starts a comment.
+        for name, text in (
+            ("no-break space", '"c=3 AND jsonPayload.alert_level = \\"P2\\""'),
+            ("comment", r'"c=3 AND jsonPayload.alert_level = \"P2\" AND x--"'),
+        ):
+            with self.subTest(shape=name):
+                self.assertIsNone(self.module._marker(self.level(text)))
+
+    def test_a_level_with_only_a_ceiling_is_not_banded_and_the_lint_does_not_crash(self):
+        # #641: the P3 floor becomes a second ceiling, so the level has no floor.
+        result = self.lint_text(fixture_text("good--AS-5d--three-levels").replace("COMPARISON_GE", "COMPARISON_LT", 1))
+        self.assertEqual((result.returncode, result.stderr, failing_ids(result.stdout)), (EXIT_FAILURES, "", {"AS-5d"}))
+        self.assertIn("no recognized banding", result.stdout)
+
+    def test_a_level_with_two_floors_is_not_banded_and_the_lint_does_not_crash(self):
+        result = self.lint_text(fixture_text("good--AS-5d--three-levels").replace("COMPARISON_LT", "COMPARISON_GT", 1))
+        self.assertEqual((result.returncode, result.stderr, failing_ids(result.stdout)), (EXIT_FAILURES, "", {"AS-5d"}))
+        self.assertIn("no recognized banding", result.stdout)
+
+    def test_a_filter_that_is_not_a_flat_and_chain_has_no_clauses(self):
+        for text in ('a OR b', 'a AND NOT b', 'a AND (b)', '-a AND b', 'a AND "unclosed', 'a AND "x\\"'):
+            with self.subTest(filter=text):
+                self.assertIsNone(self.module._and_clauses(text))
+
+    def test_an_unclosed_quote_filter_of_20000_characters_is_read_in_linear_time(self):
+        # #626: the old tokenizer rescanned from every quote.
+        for text in ('"' + "x" * 20000, 'x "' * 6667, '"\\' * 10000 + "z"):
+            with self.subTest(length=len(text)):
+                started = time.monotonic()
+                self.assertIsNone(self.module._and_clauses(text))
+                self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_a_marker_is_one_structured_field_equality(self):
+        record = self.level(r'"resource.type=\"gce_instance\" AND jsonPayload.alert_level = \"P2\""')
+        self.assertEqual(self.module._marker(record), ("jsonPayload.alert_level", "P2"))
+
+    def test_a_marker_text_inside_a_quoted_string_is_not_a_marker(self):
+        hostile = r'"textPayload:\"x AND jsonPayload.alert_level = \\\"P2\\\"\""'
+        self.assertIsNone(self.module._marker(self.level(hostile)))
+
+    def test_a_substring_a_regex_or_an_or_clause_is_not_a_marker(self):
+        for text in (
+            r'"jsonPayload.alert_level : \"P2\""',
+            r'"jsonPayload.alert_level =~ \"P2\""',
+            r'"jsonPayload.alert_level = \"P2\" OR jsonPayload.alert_level = \"P1\""',
+            r'"textPayload = \"P2\""',
+        ):
+            with self.subTest(filter=text):
+                self.assertIsNone(self.module._marker(self.level(text)))
 
 
 class VersionTest(unittest.TestCase):
@@ -773,6 +966,57 @@ class ExtraCheckTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(module.main(["--root", self.root]), EXIT_ERROR)
 
+    def test_a_kill_refused_for_a_leader_under_another_user_id_still_exits_2_without_a_traceback(self):
+        # Security T-019 r3 Nit 2: killpg and kill both raise PermissionError while the leader lives on.
+        self.tree({"check.sh": "#!/bin/sh\nexec sleep 30\n"})
+        module = load_module()
+        started = []
+
+        class Unkillable(subprocess.Popen):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                started.append(self.pid)
+
+            def kill(self):
+                raise PermissionError
+
+        def refuse(*_):
+            raise PermissionError
+
+        real_killpg = os.killpg
+
+        def reap():  # the refused children are still running
+            for pid in started:
+                real_killpg(pid, 9)
+                os.waitpid(pid, 0)
+
+        self.addCleanup(reap)
+        module.EXTRA_CHECK_TIMEOUT = module.REAP_TIMEOUT = 0.3
+        stderr = io.StringIO()
+        started_at = time.monotonic()
+        with mock.patch.object(subprocess, "Popen", Unkillable), mock.patch.object(os, "killpg", refuse), \
+                contextlib.redirect_stderr(stderr):
+            code = module.main(["--root", self.root])
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("timed out", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertLess(time.monotonic() - started_at, 5)
+
+    def test_a_check_that_ignores_sigterm_is_killed_with_sigkill(self):
+        # #617: the group kill must be SIGKILL; a SIGTERM leaves this leader running.
+        self.tree({"check.sh": '#!/bin/sh\necho $$ > "$2/check.pid"\ntrap "" TERM\nwhile :; do sleep 1; done\n'})
+        module = load_module()
+        module.EXTRA_CHECK_TIMEOUT = 1.5  # long enough for the shell to write its pid
+        module.REAP_TIMEOUT = 0.3
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = module.main(["--root", self.root])
+        with open(os.path.join(self.root, "check.pid"), encoding="utf-8") as handle:
+            pid = int(handle.read())
+        self.addCleanup(lambda: subprocess.run(["kill", "-9", str(pid)], capture_output=True))
+        self.assertEqual(code, EXIT_ERROR)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
     def test_a_timeout_stops_the_whole_process_group(self):
         module = load_module()
         module.EXTRA_CHECK_TIMEOUT = 0.3
@@ -940,13 +1184,34 @@ class ShrinkRuleTest(unittest.TestCase):
         self.assertEqual(result.returncode, EXIT_FAILURES)
         self.assertIn("only shrinks", result.stdout)
 
-    def test_no_lint_at_the_base_skips_the_check_with_a_note(self):
+    def test_no_lint_at_the_base_and_one_added_at_head_skips_the_check_with_a_note(self):
+        repo = Repo(self)
+        repo.commit({"main.tf": good_text()})
+        repo.commit({"main.tf": severity_bad(), ALLOWLIST: entry("AS-1b") + "\n", LINT_COPY: script_text()})
+        result = repo.lint("--base-ref", "HEAD~1")
+        self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
+        self.assertIn("note: first vendoring, shrink check skipped", result.stderr)
+
+    def test_a_symlink_named_like_the_lint_at_head_does_not_count_as_adding_it(self):
+        repo = Repo(self)
+        repo.commit({"main.tf": good_text()})
+        os.makedirs(os.path.join(repo.path, "scripts", "factory"))
+        os.symlink("../../main.tf", os.path.join(repo.path, LINT_COPY))
+        repo.git("add", "-A")
+        repo.git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "link")
+        result = repo.lint("--base-ref", "HEAD~1")
+        self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""))
+        self.assertIn("the head does not add it", result.stderr)
+
+    def test_no_lint_at_the_base_and_none_added_at_head_exits_2(self):
+        # Security T-019 r2 Nit 5: the skip is for the pull request that vendors the lint, not for any ref without it.
         repo = Repo(self)
         repo.commit({"main.tf": good_text()})
         repo.commit({"main.tf": severity_bad(), ALLOWLIST: entry("AS-1b") + "\n"})
         result = repo.lint("--base-ref", "HEAD~1")
-        self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
-        self.assertIn("note: first vendoring, shrink check skipped", result.stderr)
+        self.assertEqual((result.returncode, result.stdout), (EXIT_ERROR, ""))
+        self.assertIn("the head does not add it", result.stderr)
+        self.assertEqual(len(result.stderr.strip().splitlines()), 1)
 
     def test_a_lint_run_from_a_copy_outside_the_repo_still_enforces_the_shrink_rule(self):
         # CI writes the base script to a temp dir and runs it from there; it must still find the base lint in the repo.
