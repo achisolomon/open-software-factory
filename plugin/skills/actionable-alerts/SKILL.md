@@ -46,4 +46,4 @@ An alert says what is broken for the customer, why it matters, what to do now an
 
 ## Lint
 
-Run `${CLAUDE_PLUGIN_ROOT}/scripts/alert-lint --root .` (the script is [alert-lint](../../scripts/alert-lint)). A project that vendors it runs `scripts/factory/alert-lint --root .` in CI. It exits 0 when clean, 1 on failures, 2 on a usage or config error. In CI it reads its config, allowlist and extra checks from the base ref.
+Run `${CLAUDE_PLUGIN_ROOT}/scripts/alert-lint --root .` (the script is [alert-lint](../../scripts/alert-lint)). It exits 0 when clean, 1 on failures, 2 on a usage or config error. CI runs the copy from the base ref, never the PR tree: `git show origin/main:scripts/factory/alert-lint > "$RUNNER_TEMP/alert-lint"`, then `python3 "$RUNNER_TEMP/alert-lint" --root . --base-ref origin/main`, with no `--config`. It then reads its config, allowlist and extra checks from the base ref. The CI job is described in `agents/devops-engineer.md`.

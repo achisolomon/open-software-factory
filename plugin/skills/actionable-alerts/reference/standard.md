@@ -13,7 +13,7 @@ Cloud-neutral rules for alerts that someone can act on. Each rule has an id (AS-
 ## Rules with check ids
 
 ### AS-1 Priority and severity
-P1 act now (mobile push plus email). P2 act today (email). P3 act this week (issue, no email). Anything else is a dashboard tile.
+P1 act now (mobile push plus email). P2 act today (email). P3 act this week (issue or digest, no alert email). Anything else is a dashboard tile.
 - AS-1a: severity is set.
 - AS-1b: severity agrees with the priority label.
 - AS-1c: channels match the priority (the project config holds the pattern).
@@ -45,7 +45,7 @@ Every build-up risk has an early warning (P3) and an act-now alert (P1 or P2) in
 The lint reads four `user_labels` keys on each policy, with these values (lowercase, written exactly so):
 - `priority`: `p1`, `p2` or `p3`.
 - `tier`: `early` (the P3 early warning) or `act-now` (the P1 or P2 alert). Any other value, such as `warning`, fails AS-5a.
-- `family`: one symptom on one resource, matching `^[a-z0-9][a-z0-9-]{0,39}\z` (for example `disk-shop`). The P3 filer and the root-cause record accept only this form; any other value lands in the "could not read" issue. `\z` is the end of the value (in Python before 3.14 use `\Z`; never `$`).
+- `family`: one symptom on one resource, matching `^[a-z0-9][a-z0-9-]{0,39}\z` (for example `disk-shop`). The P3 filer and the root-cause record accept only this form. The filer sends any other value to the "could not read" issue; the root-cause record stops with `needs-input`. `\z` is the end of the value (in Python before 3.14 use `\Z`; never `$`).
 - `signal`: `event` or `state`. Set it on a single act-now alert of a family (AS-5c).
 
 ### AS-6 Noise guards

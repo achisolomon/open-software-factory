@@ -277,8 +277,13 @@ class SkillEntryTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?m)^[1-5]\. ", section(self.body, "The five rules"))), 5)
         self.assertIn("## Decision flow", self.body)
         self.assertIn("Run `${CLAUDE_PLUGIN_ROOT}/scripts/alert-lint --root .`", self.body)
-        self.assertIn("A project that vendors it runs `scripts/factory/alert-lint --root .` in CI.", self.body)
+        self.assertIn("CI runs the copy from the base ref, never the PR tree: "
+                      "`git show origin/main:scripts/factory/alert-lint > \"$RUNNER_TEMP/alert-lint\"`, then "
+                      "`python3 \"$RUNNER_TEMP/alert-lint\" --root . --base-ref origin/main`, with no `--config`.", self.body)
+        self.assertNotIn("A project that vendors it runs", self.body)
         self.assertIn("reads its config, allowlist and extra checks from the base ref", self.body)
+        self.assertIn("The CI job is described in `agents/devops-engineer.md`.", self.body)
+        self.assertTrue((SKILL_DIR.parent.parent / "agents" / "devops-engineer.md").is_file())
 
     def test_the_lint_script_the_command_names_exists(self):
         self.assertTrue((SKILL_DIR.parent.parent / "scripts" / "alert-lint").is_file())
