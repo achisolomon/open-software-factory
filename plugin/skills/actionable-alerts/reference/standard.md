@@ -1,0 +1,101 @@
+# Alert standard
+
+Cloud-neutral rules for alerts that someone can act on. Each rule has an id (AS-1 to AS-13) and, where a lint can test it, check ids (for example AS-2a). Cloud-specific checks (GCP-n, TF-n) sit in the appendix at the end.
+
+## The five rules
+
+1. The text says what is not working and what the customer experiences, in words a non-technical person reads. The impact and the business severity are clear.
+2. Priority comes from the symptom and its business impact. Product sets it.
+3. Every alert is actionable: it says what to do. If there is nothing to do, it is not an alert. Make it a dashboard tile.
+4. The details and links to investigate are inside the alert.
+5. Thresholds are not noisy. There are two kinds: an early warning (for example disk at 80 percent) that says the problem and what happens if it is not handled, and an act-now alert (for example disk at 95 percent) that says the problem and the corrective actions.
+
+## Rules with check ids
+
+### AS-1 Priority and severity
+P1 act now (mobile push plus email). P2 act today (email). P3 act this week (issue, no email). Anything else is a dashboard tile.
+- AS-1a: severity is set.
+- AS-1b: severity agrees with the priority label.
+- AS-1c: channels match the priority (the project config holds the pattern).
+
+### AS-2 Subject
+The subject is `[P<N>] <customer symptom in plain words> (<env>)`. Never the metric name.
+- AS-2a: a subject is set.
+- AS-2b: it starts with the `[P<N>] ` prefix.
+- AS-2c: it ends with the environment suffix (the project config holds the suffixes).
+- AS-2d: it is at most 120 characters.
+
+### AS-3 Body
+Exactly these headings, in this order: Customer impact, What happens if not handled, Priority, Do now, Investigate. Do now is a numbered list and its last step says how to confirm the fix. Investigate holds the query, the metric and the runbook.
+- AS-3a: the five headings are present, in order, each with text.
+- AS-3b: Do now is numbered.
+- AS-3c: no TODO, TBD or placeholder text.
+
+### AS-4 Links
+One to three links (the platform limit). One opens the investigation directly, one goes to the runbook.
+- AS-4a: the alert has one to three links.
+
+### AS-5 Tiers, families and levels
+Every build-up risk has an early warning (P3) and an act-now alert (P1 or P2) in one family. An event with no build-up is one act-now alert with `signal = "event"`. A family has one to three levels and only the highest true level is open (see Levels per family).
+- AS-5a: the tier is set.
+- AS-5b: a family has an act-now sibling.
+- AS-5c: a single act-now alert carries `signal`.
+- AS-5d: a family has 1 to 3 levels with distinct priorities, and every pair of its levels is banded by one mechanism from Levels per family, so at most one level is open.
+
+### AS-6 Noise guards
+No zero threshold on a traffic metric. A ratio has a minimum volume. A probe fires on 2 failed runs in a row. A retried failure logs WARNING; only the final failure logs ERROR.
+- AS-6a: no zero threshold on a traffic metric unless `signal = "event"`.
+
+### AS-7 One mail per incident
+Prompts are OPENED only. A P1 may add CLOSED, but never on a log-match alert.
+- AS-7a: prompts are `["OPENED"]`; a P1 may add CLOSED.
+
+### AS-8 Dev never notifies
+Dev incidents open in the console and are read there. A prod alert never names a dev channel.
+- AS-8a: an alert under the dev paths uses a dev channel, and a prod alert never names one.
+
+### AS-9 Fire once on dev before prod
+Every family is fired once on dev, and the rendered incident is read, before the prod apply.
+
+### AS-10 Kill rule and weekly review
+An alert that fires twice with no action is downgraded or deleted within a week. A weekly review lists the incidents and the open P3 issues, and each one gets a root cause.
+
+### AS-11 Budgets
+A budget alert never starts below 0.8 of the amount, and a P3 budget carries the 1.0 current-spend rule.
+- AS-11a: no budget threshold below 0.8.
+- AS-11b: a P3 budget carries the 1.0 current-spend rule.
+
+### AS-12 Ownership of the words
+Product writes the subject, Customer impact and Priority. The SRE writes the threshold, the levels and bands, the tier, the guards, the family and What happens if not handled. DevOps, with the SRE, writes Do now, Investigate, the links and the runbook. The owner decides disputes and the decision is cited by date.
+
+### AS-13 A lint enforces the mechanical rules
+A CI lint checks every check id above and in the appendix. Its allowlist only shrinks: a new entry fails.
+
+## Levels per family
+
+A family is one symptom on one resource (for example disk use on one volume). It has 1 to 3 levels, each with a different priority. Example: disk 80% P3, 90% P2, 95% P1. Only the highest open level counts: the bands of a family never overlap, so when disk use reaches 92% only the P2 incident is open.
+
+- Each level has a floor. Every level but the top one has a ceiling equal to the next level's floor. The top level has no ceiling.
+- The P3 level routes to an issue. That issue stays open when a higher level opens.
+- Write the levels table (level, priority, floor, ceiling, mechanism) in the alert table.
+- Fire test: drive the value through every level in turn. At each step only that level's incident is open.
+
+Banding mechanisms, in order of preference. Use the first one that fits:
+
+1. Code-computed level marker. The service computes the level once and emits it as a structured field (for example `jsonPayload.alert_level = "P2"`, or a metric label). Each level's alert matches exactly one value, by field equality, never message text. Put no request data in the field. A text-payload match is not a marker and fails AS-5d.
+2. Floor and ceiling band. Each level's condition is `value >= floor AND value < ceiling`, the ceiling being the next level's floor.
+3. Query lower unless higher. One query per level: `<lower expression> unless <higher expression>`.
+4. Budget thresholds. One budget holds every level as a threshold rule (for example 0.8, 0.9, 1.0). Each message names the crossed threshold and the router acts only on the highest one.
+
+## Appendix: GCP and Terraform checks
+
+Cloud-specific. A second platform adds its own appendix and keeps AS-1 to AS-13.
+
+- GCP-1: no CLOSED prompt on a log-match alert (the API answers 400).
+- GCP-2: a log-match alert sets `notification_rate_limit`.
+- GCP-3: a threshold on a user log metric sets `auto_close` (or `signal = "state"`).
+- GCP-4: at most one PromQL condition per alert.
+- GCP-5: a budget with threshold rules keeps an email option.
+- GCP-6: a budget display name is at most 60 characters.
+- GCP-7: a link `display_name` is at most 63 characters.
+- TF-1: no `for_each` on an alert policy.
