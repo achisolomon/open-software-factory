@@ -7,8 +7,9 @@ Usage:
 Each PATH is resolved (symlinks followed) and must lie strictly inside $FACTORY_TMP or $TMPDIR, also resolved.
 Anything else (the root itself, a path outside, a symlink that escapes, both variables unset) is refused with
 exit 2 and nothing at all is deleted. A registered git worktree is removed with `git worktree remove` and
-pruned (REPO is the main repository; without --worktree-of it is found from the worktree itself). A worktree
-with uncommitted changes is kept and named, and the exit code is 3, unless --discard-changes is given (only
+pruned (REPO is the main repository; without --worktree-of it is found from the worktree itself). A path is
+kept and named, and the exit code is 3, when it is a worktree with uncommitted changes, holds one anywhere
+below it, or has git state that cannot be read (timeout included), unless --discard-changes is given (only
 for a throwaway worktree made in this run). Other paths are deleted. A missing path is reported and skipped.
 Stdlib only, Python 3.9+.
 """
@@ -49,26 +50,35 @@ def common_git_dir(path):
     return out.stdout.strip() or None if out.returncode == 0 else None
 
 
+def explain(reason):
+    """The reason as printed: the first word of an uncommitted keep reads as the full phrase."""
+    if reason.startswith(worktree_safety.UNCOMMITTED):
+        return "uncommitted changes" + reason[len(worktree_safety.UNCOMMITTED):]
+    return reason
+
+
 def remove(raw, repo, discard_changes):
-    """Remove one path. Returns True when a dirty worktree was kept."""
+    """Remove one path. Returns True when it was kept because deleting it could lose work."""
     path = Path(os.path.realpath(raw))
     if not path.exists() and not os.path.lexists(raw):
         print(f"scratch-clean: {raw} does not exist, skipped")
         return False
-    common = str(Path(repo).resolve() / ".git") if repo else common_git_dir(path)
+    is_worktree = (path / ".git").is_file()
+    common = (str(Path(repo).resolve() / ".git") if repo else common_git_dir(path)) if is_worktree else None
     if common and path.is_dir():
         removed, reason = worktree_safety.remove_worktree(path, common, discard_changes)
-        if not removed and reason in (worktree_safety.UNCOMMITTED, worktree_safety.TIMEOUT):
-            detail = "uncommitted changes" if reason == worktree_safety.UNCOMMITTED else reason
-            print(f"scratch-clean: kept {raw}, {detail}")
-            return True
-        if not removed:
-            print(f"scratch-clean: git could not remove {raw}: {reason}", file=sys.stderr)
-            return False
     elif os.path.islink(raw) or path.is_file():
         os.unlink(raw)
+        removed, reason = True, ""
     else:
-        shutil.rmtree(path)
+        # A plain folder, or a worktree whose git state cannot be read: keep it when any git folder in it is dirty.
+        reason = None if discard_changes else worktree_safety.kept_reason(path)
+        removed = not reason
+        if removed:
+            shutil.rmtree(path)
+    if not removed:
+        print(f"scratch-clean: kept {raw}, {explain(reason)}")
+        return True
     print(f"scratch-clean: removed {raw}")
     return False
 
