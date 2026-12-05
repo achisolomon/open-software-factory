@@ -1,14 +1,14 @@
 # Alerts: order export
 
-| ID | Family | Level | Band | Subject | Priority | Decision | Status |
-|---|---|---|---|---|---|---|---|
-| AL-01 | Export job | 1 | marker=P2 | [P2] Shop owners do not get their nightly order export (prod) | P2 | new | proposed |
-| AL-02 | Public API | 1 | marker=P1 | [P1] Shop owners and the accounting app cannot read orders (prod) | P1 | new | proposed |
-| AL-03 | Payment confirmation | 1 | marker=P2 | [P2] Card orders stay unpaid in the export (prod) | P2 | new | proposed |
-| AL-04 | Bucket quota | 1 | >= 70 GB and < 85 GB | [P3] Export storage is filling up (prod) | P3 | new | proposed |
-| AL-04 | Bucket quota | 2 | >= 85 GB and < 95 GB | [P2] Export storage will be full within days (prod) | P2 | new | proposed |
-| AL-04 | Bucket quota | 3 | >= 95 GB | [P1] Exports stop being saved, storage is full (prod) | P1 | new | proposed |
-| AL-05 | Old export files | 1 | n/a | Late deletion of old export files | none | tile | proposed |
+| ID | Family | Level | Band | Subject | Priority | Decision | Status | Reason |
+|---|---|---|---|---|---|---|---|---|
+| AL-01 | Export job | 1 | jsonPayload.alert_level = "P2" | [P2] Shop owners do not get their nightly order export (prod) | P2 | new | proposed | A late export blocks owners' bookkeeping, so act today. |
+| AL-02 | Public API | 1 | jsonPayload.alert_level = "P1" | [P1] Shop owners and the accounting app cannot read orders (prod) | P1 | new | proposed | No orders can be read, so owners lose sales now. |
+| AL-03 | Payment confirmation | 1 | marker=P2 | [P2] Card orders stay unpaid in the export (prod) | P2 | new | proposed | Unpaid orders mislead the books, so act today. |
+| AL-04 | Bucket quota | 1 | `bucket/used_bytes` >= 70 GB and < 85 GB | [P3] Export storage is filling up (prod) | P3 | new | proposed | Growth is slow, so act this week. |
+| AL-04 | Bucket quota | 2 | floor/ceiling: used >= 85 GB and < 95 GB | [P2] Export storage will be full within days (prod) | P2 | new | proposed | Full storage stops exports, so act today. |
+| AL-04 | Bucket quota | 3 | >= 95 GB | [P1] Exports stop being saved, storage is full (prod) | P1 | new | proposed | Exports are lost right now, so act now. |
+| AL-05 | Old export files | 1 | n/a | Late deletion of old export files | none | tile | proposed | Nobody reads files older than 7 days and no step exists, so a tile is enough. |
 
 ## [P2] Shop owners do not get their nightly order export (prod)
 

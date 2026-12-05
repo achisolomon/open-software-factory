@@ -10,6 +10,18 @@ Cloud-neutral rules for alerts that someone can act on. Each rule has an id (AS-
 4. The details and links to investigate are inside the alert.
 5. Thresholds are not noisy. There are two kinds: an early warning (for example disk at 80 percent) that says the problem and what happens if it is not handled, and an act-now alert (for example disk at 95 percent) that says the problem and the corrective actions.
 
+## Decision values
+
+The Decision of an alert row in an audit or a design review is one of these:
+- `keep`: it fired, someone acted, and a customer was affected. Change nothing.
+- `tile`: it has no customer impact or no action to take, so the count stays on a dashboard. This is the default for noise. Write the reason down.
+- `merge`: it duplicates a customer-symptom alert that already exists. Fold it into that alert.
+- `retune`: a real customer symptom exists on this signal, but the threshold or guard is wrong. Write the new condition.
+- `delete`: the signal has no value anywhere, not even on a dashboard.
+- `new`: a customer symptom has no alert yet.
+
+Never invent a replacement alert for noise: noise becomes a `tile`.
+
 ## Rules with check ids
 
 ### AS-1 Priority and severity
