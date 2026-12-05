@@ -1,0 +1,56 @@
+resource "google_monitoring_alert_policy" "shop_errors_logged" {
+  display_name = "[P2] Visitors see errors on the shop pages (prod)"
+  combiner     = "OR"
+  severity     = "ERROR"
+
+  user_labels = {
+    priority = "p2"
+    tier     = "act-now"
+    family   = "shop-errors"
+    signal   = "event"
+  }
+
+  notification_channels = local.p2_channels
+
+  alert_strategy {
+    notification_prompts = ["OPENED"]
+
+    notification_rate_limit {
+      period = "3600s"
+    }
+  }
+
+  conditions {
+    display_name = "Page errors"
+    condition_matched_log {
+      filter = "resource.type=\"cloud_run_revision\" AND severity>=ERROR"
+    }
+  }
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = <<-EOT
+      Customer impact
+      Visitors of shop.example see an error instead of the page. Orders can be lost.
+
+      What happens if not handled
+      Every visitor keeps seeing the error until the next release or restart.
+
+      Priority
+      P2: act today. Product set it, because each hour without pages loses sales.
+
+      Do now
+      1. Open the failing log entry linked in this alert.
+      2. Check the last release; if it is the cause, roll it back.
+      3. Confirm the fix: no new error entries for 10 minutes.
+
+      Investigate
+      Error log view, then the service logs for the failed URL.
+    EOT
+
+    links {
+      display_name = "Error logs"
+      url          = "https://shop.example/dashboards/errors"
+    }
+  }
+}
