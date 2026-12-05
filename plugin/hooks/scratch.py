@@ -4,7 +4,10 @@ when the session ends.
   python3 scratch.py start   SessionStart: export FACTORY_TMP=<project>/.software-factory-tmp/<session_id> to Bash,
                              keep .software-factory-tmp out of git, and delete folders crashed sessions left behind.
                              It creates no folder: a session that never needs scratch leaves the project untouched.
-  python3 scratch.py end     SessionEnd: delete this session's folder (and .software-factory-tmp once it is empty).
+  python3 scratch.py end     SessionEnd: delete this session's folder (and .software-factory-tmp once it is empty),
+                             except a worktree with uncommitted changes, which is kept and named in one line.
+
+A linked .software-factory-tmp or session folder is never entered. Folders are judged by the newest mtime inside.
 
 Never blocks the session: any error is swallowed.
 """
@@ -16,9 +19,9 @@ import shlex
 import shutil
 import subprocess
 import sys
-import time
 
-STALE_SECONDS = 24 * 3600  # a folder untouched this long belongs to a session that ended without SessionEnd
+from worktree_safety import explain, printable, real_folder, remove_session_folder, sweep_stale
+
 IGNORE = ".software-factory-tmp/"
 
 
@@ -29,15 +32,9 @@ def scratch_paths(payload):
     return project, base, (base / session if session else None)
 
 
-def remove(folder, project):
-    shutil.rmtree(folder, ignore_errors=True)
-    # a worktree made inside the folder leaves a registration behind
-    subprocess.run(["git", "-C", str(project), "worktree", "prune"], capture_output=True, timeout=5)
-
-
 def remove_if_empty(base):
     # .gitignore is what 0.7.3 and 0.7.4 wrote there; nothing else is left once the session folders are gone
-    if base.is_dir() and {p.name for p in base.iterdir()} <= {".gitignore"}:
+    if real_folder(base) and {p.name for p in base.iterdir()} <= {".gitignore"}:
         shutil.rmtree(base, ignore_errors=True)
 
 
@@ -59,12 +56,8 @@ def start(payload):
     project, base, folder = scratch_paths(payload)
     if folder is None:
         return
-    if base.is_dir():
-        now = time.time()
-        for old in base.iterdir():
-            if old.is_dir() and old != folder and now - old.stat().st_mtime > STALE_SECONDS:
-                remove(old, project)
-        remove_if_empty(base)
+    sweep_stale(base, project, folder)
+    remove_if_empty(base)
     ignore_in_git(project)
     env_file = os.environ.get("CLAUDE_ENV_FILE")
     if env_file:
@@ -78,8 +71,9 @@ def start(payload):
 
 def end(payload):
     project, base, folder = scratch_paths(payload)
-    if folder is not None and folder.is_dir():
-        remove(folder, project)
+    if folder is not None and real_folder(base) and real_folder(folder):
+        for path, reason in remove_session_folder(folder, project):
+            print(printable(f"scratch: kept {path}, {explain(reason)}"))
     remove_if_empty(base)
 
 

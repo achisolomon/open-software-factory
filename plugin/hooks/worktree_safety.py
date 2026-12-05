@@ -13,9 +13,12 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shutil
+import stat
 import subprocess
 import time
 
+STALE_SECONDS = 24 * 3600  # a session folder untouched this long belongs to a session that ended without SessionEnd
 GIT_TIMEOUT_SECONDS = 30
 TIMEOUT_EXIT = 124
 WALK_ENTRY_LIMIT = 100_000
@@ -35,10 +38,11 @@ STATUS_ARGS = ("status", "--porcelain=v1", "-z", "--untracked-files=normal", "--
 FILTER_KEY = re.compile(r"filter\.(.+)\.(?:clean|smudge|process|required)\Z")
 FILTER_SETTINGS = ("clean", "smudge", "process")
 GIT_DIR_NAME = ".git"
+WORKTREE_FIELD = "worktree "  # a field of `git worktree list --porcelain -z`
+CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 UNCOMMITTED = "uncommitted"
 TIMEOUT = "timeout"
-STATUS_FAILED = "git status failed"
 SCAN_INCOMPLETE = "scan incomplete"
 WALK_LIMIT = "too many entries to scan"
 
@@ -114,26 +118,53 @@ def worktree_dirty(path) -> str | None:
     return UNCOMMITTED if result.stdout else None
 
 
-def git_roots(path) -> tuple[list[Path], str | None]:
-    """Every folder at or below path that holds a .git entry, never following links, within a budget.
+def bounded_walk(path, visit) -> str | None:
+    """Call visit(top, dirs, files) for every folder at or below path, never following links, within a budget.
 
-    Returns the roots found and, when the scan stopped early (WALK_LIMIT, TIMEOUT) or could not read a
-    folder (SCAN_INCOMPLETE), the reason. The name is compared in lower case for case-insensitive volumes.
+    Returns the reason the walk stopped early (WALK_LIMIT, TIMEOUT) or could not read a folder
+    (SCAN_INCOMPLETE), else None. visit may prune dirs in place.
     """
-    roots: list[Path] = []
     unreadable: list[OSError] = []
     deadline = time.monotonic() + WALK_SECONDS
     seen = 0
     for top, dirs, files in os.walk(path, onerror=unreadable.append):
         seen += len(dirs) + len(files)
         if seen > WALK_ENTRY_LIMIT:
-            return roots, WALK_LIMIT
+            return WALK_LIMIT
         if time.monotonic() > deadline:
-            return roots, TIMEOUT
+            return TIMEOUT
+        visit(top, dirs, files)
+    return SCAN_INCOMPLETE if unreadable else None
+
+
+def git_roots(path) -> tuple[list[Path], str | None]:
+    """Every folder at or below path that holds a .git entry, and the reason the scan stopped early, if it did.
+    The name is compared in lower case for case-insensitive volumes."""
+    roots: list[Path] = []
+
+    def visit(top, dirs, files):
         if any(name.lower() == GIT_DIR_NAME for name in (*dirs, *files)):
             roots.append(Path(top))
         dirs[:] = [name for name in dirs if name.lower() != GIT_DIR_NAME]
-    return roots, SCAN_INCOMPLETE if unreadable else None
+
+    return roots, bounded_walk(path, visit)
+
+
+def newest_mtime(folder) -> tuple[float, str | None]:
+    """The newest mtime of the folder and of everything in it (a link counts as itself), and the reason the
+    scan stopped early, if it did. An entry that vanishes mid-scan counts as touched now."""
+    newest = os.lstat(folder).st_mtime
+
+    def visit(top, dirs, files):
+        nonlocal newest
+        for name in (*dirs, *files):
+            try:
+                newest = max(newest, os.lstat(os.path.join(top, name)).st_mtime)
+            except OSError:
+                newest = time.time()
+
+    problem = bounded_walk(folder, visit)
+    return newest, problem
 
 
 def kept_reason(path) -> str | None:
@@ -166,5 +197,103 @@ def remove_worktree(path, common_dir, discard_changes: bool = False) -> tuple[bo
     result = git([*overrides, git_dir, "worktree", "remove", *force, str(path)], cwd=common)
     git([git_dir, "worktree", "prune"], cwd=common)
     if result.returncode != 0 and Path(path).exists():
-        return False, result.stderr.strip().splitlines()[0] if result.stderr.strip() else "git could not remove it"
+        return False, failure_reason(result, "worktree remove")
     return True, "removed"
+
+
+def explain(reason: str) -> str:
+    """The reason as printed: the first word of an uncommitted keep reads as the full phrase."""
+    if reason.startswith(UNCOMMITTED):
+        return "uncommitted changes" + reason[len(UNCOMMITTED):]
+    return reason
+
+
+def printable(text) -> str:
+    """The text with control characters (below 0x20, and 0x7f) written as \\xNN, so a crafted name cannot
+    forge or hide a printed line."""
+    return CONTROL_CHARS.sub(lambda m: f"\\x{ord(m.group()):02x}", str(text))
+
+
+def real_folder(path) -> bool:
+    """True when path itself is a directory and not a link (a link in a parent is the caller's own path)."""
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def remove_tree(folder, project) -> None:
+    """Delete a folder and prune the worktree registrations it held."""
+    shutil.rmtree(folder, ignore_errors=True)
+    git(["worktree", "prune"], cwd=str(project))
+
+
+def sweep_stale(base, project, keep) -> list[tuple[Path, str]]:
+    """Delete session folders under base untouched for STALE_SECONDS, except keep. Returns (folder, reason)
+    for each stale folder left alone: one holding uncommitted work, or one whose age could not be read.
+
+    Age is the newest mtime inside the folder, never following links. Nothing is touched when base is a
+    link; a link child is never entered.
+    """
+    kept: list[tuple[Path, str]] = []
+    if not real_folder(base):
+        return kept
+    now = time.time()
+    with os.scandir(base) as entries:
+        folders = [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)]
+    for folder in folders:
+        if folder == Path(keep):
+            continue
+        newest, reason = newest_mtime(folder)
+        if not reason and now - newest <= STALE_SECONDS:
+            continue
+        reason = reason or kept_reason(folder)
+        if reason:
+            kept.append((folder, reason))
+        else:
+            remove_tree(folder, project)
+    return kept
+
+
+def remove_except(folder: Path, keep) -> None:
+    """Delete everything in folder except the keep paths and the folders on the way to them."""
+    with os.scandir(folder) as entries:
+        children = list(entries)
+    for entry in children:
+        path = Path(entry.path)
+        if path in keep:
+            continue
+        if not entry.is_dir(follow_symlinks=False):
+            os.unlink(path)
+        elif any(path in kept.parents for kept in keep):
+            remove_except(path, keep)
+        else:
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def remove_session_folder(folder, project) -> list[tuple[Path, str]]:
+    """Delete a session's scratch folder, except registered worktrees of the project's repository inside it
+    that cannot be removed safely (uncommitted changes, an unreadable state, too large to scan). Returns
+    (path, reason) for each one kept. Only worktrees strictly inside this folder are touched. When git
+    cannot answer in time nothing is deleted."""
+    top = Path(os.path.realpath(folder))
+    listing = git(["worktree", "list", "--porcelain", "-z"], cwd=str(project))
+    common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=str(project))
+    if TIMEOUT_EXIT in (listing.returncode, common.returncode):
+        return [(top, TIMEOUT)]
+    registered = []
+    if listing.returncode == 0 and common.returncode == 0:
+        registered = [Path(os.path.realpath(field[len(WORKTREE_FIELD):])) for field in listing.stdout.split("\0")
+                      if field.startswith(WORKTREE_FIELD)]
+    kept = []
+    for worktree in sorted((w for w in registered if top in w.parents), key=lambda w: len(w.parts), reverse=True):
+        removed, reason = remove_worktree(worktree, common.stdout.strip())
+        if not removed:
+            kept.append((worktree, reason))
+    remove_except(top, {path for path, _ in kept})
+    git(["worktree", "prune"], cwd=str(project))
+    try:
+        top.rmdir()
+    except OSError:
+        pass  # something was kept inside
+    return kept

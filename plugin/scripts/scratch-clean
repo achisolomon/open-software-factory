@@ -52,11 +52,9 @@ def common_git_dir(path):
     return out.stdout.strip() or None if out.returncode == 0 else None
 
 
-def explain(reason):
-    """The reason as printed: the first word of an uncommitted keep reads as the full phrase."""
-    if reason.startswith(worktree_safety.UNCOMMITTED):
-        return "uncommitted changes" + reason[len(worktree_safety.UNCOMMITTED):]
-    return reason
+def say(message, stream=None):
+    """Print one line; control characters in a name or reason are escaped so none can forge another line."""
+    print(worktree_safety.printable(message), file=stream or sys.stdout)
 
 
 def remove(raw, repo, discard_changes):
@@ -64,7 +62,7 @@ def remove(raw, repo, discard_changes):
     (locked), or the folder could not be fully scanned."""
     path = Path(os.path.realpath(raw))
     if not path.exists() and not os.path.lexists(raw):
-        print(f"scratch-clean: {raw} does not exist, skipped")
+        say(f"scratch-clean: {raw} does not exist, skipped")
         return False
     is_worktree = (path / ".git").is_file()
     common = (str(Path(repo).resolve() / ".git") if repo else common_git_dir(path)) if is_worktree else None
@@ -81,9 +79,9 @@ def remove(raw, repo, discard_changes):
         if removed:
             shutil.rmtree(path)
     if not removed:
-        print(f"scratch-clean: kept {raw}, {explain(reason)}")
+        say(f"scratch-clean: kept {raw}, {worktree_safety.explain(reason)}")
         return True
-    print(f"scratch-clean: removed {raw}")
+    say(f"scratch-clean: removed {raw}")
     return False
 
 
@@ -97,7 +95,7 @@ def main(argv):
     problems = [p for p in (refusal(raw, roots) for raw in args.paths) if p]
     if problems:
         for problem in problems:
-            print(f"scratch-clean: refused, {problem}", file=sys.stderr)
+            say(f"scratch-clean: refused, {problem}", sys.stderr)
         return EXIT_REFUSED
     kept = [remove(raw, args.worktree_of, args.discard_changes) for raw in args.paths]
     return EXIT_KEPT if any(kept) else 0
