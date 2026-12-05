@@ -264,6 +264,10 @@ def metric_value(metrics, name):
     """A metric per session: a headline key, or 'section.key' such as 'sandbox_off.rtk gh'. None if unknown."""
     sessions = max(1, metrics.get("sessions") or 0)
     headline = metrics.get("headline") or {}
+    if str(name).startswith("role_inputs."):  # 'role_inputs.<role>.<key>': one weekly count, not divided by sessions
+        _, role, key = (str(name).split(".", 2) + ["", ""])[:3]
+        value = ((metrics.get("role_inputs") or {}).get(role) or {}).get(key)
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
     if name in headline:
         value = headline[name]
     else:

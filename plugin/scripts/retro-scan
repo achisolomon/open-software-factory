@@ -122,6 +122,14 @@ CHECK_ENV = ("PATH", "HOME", "LANG", "TMPDIR")  # a check gets nothing else of t
 ORIGIN_HEAD = "refs/remotes/origin/HEAD"
 ORIGIN_PREFIX = "refs/remotes/origin/"
 NO_DEFAULT_REF = "default branch unknown: run `git remote set-head origin -a`"
+RETRO_INPUTS_DIR = "docs/factory/retro-inputs"
+INPUT_NAME = re.compile(r"([a-z-]{1,40})-([0-9]{4}-[0-9]{2}-[0-9]{2})\.json")
+INPUT_KEY = re.compile(r"[a-z_]{1,40}")
+INPUT_MAX_BYTES = 16 * 1024
+INPUT_MAX_KEYS = 20
+INPUT_VALUE_MAX = 1e6
+REGULAR_MODES = ("100644", "100755")  # a git symlink is mode 120000
+INPUT_ROLES_DIR = Path(__file__).resolve().parents[1] / "agents"
 
 
 def projects_dir():
@@ -873,7 +881,7 @@ def git_out(project, *args):
     try:
         r = subprocess.run(["git", "-C", project, *args], capture_output=True, text=True, timeout=REMOTE_TIMEOUT,
                            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):  # the last: a committed file that is not UTF-8
         return None
     return r.stdout if r.returncode == 0 else None
 
@@ -883,6 +891,65 @@ def default_ref(project):
     (a local branch a session could move) is refused; the owner's hash gate stands in front, this keeps the source remote."""
     target = (git_out(project, "symbolic-ref", ORIGIN_HEAD) or "").strip()
     return target if target.startswith(ORIGIN_PREFIX) and target != ORIGIN_HEAD else None
+
+
+def plugin_roles():
+    """The plugin's agent names: the role in a retro-input file name must be one of them (S-9)."""
+    return {p.stem for p in INPUT_ROLES_DIR.glob("*.md")}
+
+
+def _reject_constant(name):
+    raise ValueError(name)  # NaN, Infinity and -Infinity are not JSON numbers a metric may use
+
+
+def valid_role_input(text):
+    """The `metrics` dict of a role input file's text, or None when any rule fails (the whole file is dropped, never
+    partly read): at most 16 KB and 20 keys, keys `[a-z_]{1,40}`, values int or float (not bool), finite, 0 to 1e6.
+    T-022 imports this to test the weekly-review example."""
+    if len(text.encode()) > INPUT_MAX_BYTES:
+        return None
+    try:
+        data = json.loads(text, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return None
+    metrics = data.get("metrics") if isinstance(data, dict) else None
+    if not isinstance(metrics, dict) or len(metrics) > INPUT_MAX_KEYS:
+        return None
+    for key, value in metrics.items():
+        number = isinstance(value, (int, float)) and not isinstance(value, bool)
+        if not INPUT_KEY.fullmatch(key) or not number or not 0 <= value <= INPUT_VALUE_MAX:
+            return None
+    return metrics
+
+
+def input_files(project, ref, first_day, last_day, roles):
+    """{role: path} of the newest committed regular retro-input file per role dated inside the window, from the default
+    branch's tree (never the working tree). The role comes from the file name only."""
+    listing = git_out(project, "ls-tree", "-l", ref, "--", RETRO_INPUTS_DIR + "/") or ""
+    newest = {}
+    for line in listing.splitlines():
+        meta, _, path = line.partition("\t")
+        fields = meta.split()
+        name = Path(path).name
+        found = INPUT_NAME.fullmatch(name)
+        if len(fields) != 4 or not found or fields[0] not in REGULAR_MODES or not fields[3].isdigit():
+            continue
+        role, day = found.groups()
+        if role in roles and first_day <= day <= last_day and int(fields[3]) <= INPUT_MAX_BYTES:
+            newest[role] = max(newest.get(role, ("", "")), (day, path))
+    return {role: path for role, (_day, path) in newest.items()}
+
+
+def role_inputs(project, since, until, roles=None):
+    """{role: {key: number}} read from the validated retro-input files (S-9). An invalid newest file gives that role
+    nothing; an older file never stands in for it."""
+    ref = default_ref(project)
+    if not ref:
+        return {}
+    day = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).date().isoformat()  # noqa: E731
+    files = input_files(project, ref, day(since), day(until), plugin_roles() if roles is None else roles)
+    read = {role: valid_role_input(git_out(project, "show", f"{ref}:{path}") or "") for role, path in files.items()}
+    return {role: metrics for role, metrics in read.items() if metrics is not None}
 
 
 def target_valid(entry, prod_line):
@@ -1208,6 +1275,7 @@ def measure(project, since, until=None, branch=None, with_github=True, run_check
         "scorecard": {**scorecard(mains, project), **owner_counts,
                       **delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks)},
         "github": gh_result,
+        "role_inputs": role_inputs(project, since, until),
     }
 
 
