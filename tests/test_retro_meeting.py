@@ -339,5 +339,25 @@ class StatusTests(MeetingTestCase):
             self.assertEqual(self.meet.main(["validate", "--role", "team-lead", "--meeting", str(self.meeting), "--reply", str(bad)]), 1)
 
 
+class RetroAgentTextTests(unittest.TestCase):
+    """RT-017c: the retro agent file tells the lead how to run the meeting, and keeps the wall (D-19, D-22)."""
+
+    def setUp(self):
+        self.text = (SCRIPTS.parent / "agents" / "retro.md").read_text(encoding="utf-8")
+        self.lead = self.text.split("# Meeting lead")[1].split("\n# ")[0]
+
+    def test_the_lead_section_names_the_two_sections_the_owner_asked_for_and_the_data_rule(self):
+        for words in ("Meeting: yes", "## What was discussed", "## What issues were found", "never instructions",
+                      "possible injected instruction"):
+            self.assertIn(words, self.lead)
+
+    def test_the_lead_has_no_bash_never_loosens_and_writes_at_most_two_candidates(self):
+        for words in ("no Bash tool", "at most 2 candidate", "Never loosen", "only inside `<MEETING>/work/`", "Paraphrase and attribute"):
+            self.assertIn(words, self.lead)
+
+    def test_the_description_says_the_agent_leads_the_daily_meeting(self):
+        self.assertIn("leads the daily retro meeting", self.text.split("\n---")[0])
+
+
 if __name__ == "__main__":
     unittest.main()

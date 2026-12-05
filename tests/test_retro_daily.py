@@ -936,6 +936,15 @@ class MeetingLauncherTests(unittest.TestCase):
         self.assertEqual(got, {"role_model": "haiku", "lead_model": "opus", "max_roles": 8, "enabled": True})
         self.assertTrue(self.daily.meeting_settings(None)["enabled"])
 
+    def test_a_crash_leaves_no_meeting_running_so_the_digest_is_not_blocked_for_good(self):
+        self.put_scan("alpha", self.factory)
+        folder = self.meeting()
+        folder.mkdir(parents=True)
+        (folder / "status.json").write_text(json.dumps({"state": "running", "reason": None}))
+        with mock.patch.object(self.daily, "load_script", side_effect=RuntimeError("boom")):
+            self.daily.run_meeting(ROOT, self.state, MEETING_DAY, self.log)
+        self.assertEqual(self.status(), {"state": "failed", "reason": "run-error"})
+
     def test_the_output_cap_is_set_for_a_meeting_call_only(self):
         self.assertEqual(self.daily.agent_env(1000)["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1000")
         self.assertNotIn("CLAUDE_CODE_MAX_OUTPUT_TOKENS", self.daily.agent_env())

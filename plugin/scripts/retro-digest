@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Daily retro digest: one HTML mail with the KPI scorecard by group, a trend chart per group, and the full report.
+"""Daily retro digest: one HTML mail with the KPI scorecard by group, the retro meeting minutes (what was discussed, the
+issues found, how the agents will improve; or the fixed words of a failed, partial, not held or off meeting), a trend
+chart per group, and the full report. It refuses to build while the meeting's status.json says `running`.
 
   retro-digest build [--day D]            write <state>/digest/<D>/digest.html from the KPI store (kpi_store.py) and the
                                           day's reports
@@ -41,6 +43,9 @@ SMTP_HOST, SMTP_PORT, SMTP_TIMEOUT = "smtp.gmail.com", 465, 60
 CHART_POINTS = 14
 CHART_HEIGHT_PX = 40
 NOT_MEASURED = retro_kpi.NOT_MEASURED
+MEETING_DIR, REPORT_ONLY_DIR = "_meeting", "_meeting-report-only"  # keep in step with retro-meeting
+MEETING_STATES = ("running", "done", "partial", "failed", "not-held", "off")
+REASON_WORD = re.compile(r"[a-z-]{1,20}")  # a status reason is a fixed word; anything else is not shown
 SETUP = """Owner setup for the daily digest, once. Each step is yours; no agent runs them.
 1. Run `retro-digest preview`, open the HTML it prints and say yes (or what to change).
 2. In the Google account that sends: turn on 2-step verification and create an app password named for the factory.
@@ -51,6 +56,10 @@ SETUP = """Owner setup for the daily digest, once. Each step is yours; no agent 
    "email": {"enabled": true, "from": "<sender>", "to": ["<recipient 1>", "<recipient 2>"]}
 5. Run `retro-digest send --now` once in a Terminal window and choose "Always Allow" if the Keychain asks, so the
    unattended run is not blocked by a dialog."""
+
+
+class DigestError(Exception):
+    pass
 
 
 def log(state, message):
@@ -82,7 +91,8 @@ def report_texts(state, day):
     """The cross-project report if the day has one, else each project's own report."""
     folder = state / overlay.RUNS_DIR / day
     paths = sorted(folder.glob("cross-project/*.md")) or sorted(
-        p for p in folder.glob("*/work/*.md") if not p.name.endswith("-roles.md"))
+        p for p in folder.glob("*/work/*.md")
+        if not p.name.endswith("-roles.md") and not p.parent.parent.name.startswith("_"))  # "_" folders are meetings
     texts = []
     for path in paths:
         try:
@@ -127,8 +137,86 @@ def bars(values):
     return f'<table cellspacing="0" cellpadding="0"><tr style="height:{CHART_HEIGHT_PX}px">{"".join(cells)}</tr></table>'
 
 
-def html_body(snaps, texts):
-    """The digest HTML: scorecard, one chart block per group, the full report."""
+def read_meeting_folder(folder):
+    """{state, reason, minutes} of one meeting folder, or None when there is no folder. A damaged or missing status
+    reads as `running`; a `done` or `partial` meeting with no minutes reads as failed (D-23)."""
+    if not folder.is_dir():
+        return None
+    try:
+        status = json.loads((folder / "status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        status = {}
+    status = status if isinstance(status, dict) else {}
+    state = status.get("state") if status.get("state") in MEETING_STATES else "running"
+    reason = status.get("reason") if isinstance(status.get("reason"), str) and REASON_WORD.fullmatch(status["reason"]) else None
+    try:
+        minutes = (folder / "minutes.md").read_text(encoding="utf-8")
+    except OSError:
+        minutes = None
+    if state in ("done", "partial") and minutes is None:
+        state, reason = "failed", "no-minutes"
+    return {"state": state, "reason": reason, "minutes": minutes}
+
+
+def read_meeting(state, day):
+    """(factory meeting, report-only meeting or None) of a day. No meeting folder is "not held". A meeting still
+    `running` has no final minutes, so the digest is not built (D-23)."""
+    folder = state / overlay.RUNS_DIR / day
+    main = read_meeting_folder(folder / MEETING_DIR) or {"state": "not-held", "reason": None, "minutes": None}
+    other = read_meeting_folder(folder / REPORT_ONLY_DIR)
+    if "running" in (main["state"], (other or {}).get("state")):
+        raise DigestError(f"the meeting of {day} is not final yet")
+    return main, other
+
+
+def meeting_notice(meeting):
+    """The fixed words for a meeting with no minutes to show, else None."""
+    reason = f": {meeting['reason']}" if meeting["reason"] else ""
+    return {"failed": f"Meeting failed{reason}", "not-held": f"Meeting not held{reason}", "off": "Meeting off"}.get(meeting["state"])
+
+
+def minutes_html(text):
+    """The minutes as escaped paragraphs, headings and tables: no tag, link or image comes through (D-15)."""
+    cell = 'style="padding:3px 10px;border-bottom:1px solid #ddd"'
+    out = []
+    for line in text.splitlines():
+        if line.startswith("# ") or not line.strip() or set(line) <= set("|-: "):
+            continue
+        if line.startswith("## "):
+            out.append(f"<h4>{html.escape(line[3:])}</h4>")
+        elif line.startswith("|"):
+            cells = "".join(f"<td {cell}>{html.escape(c.strip())}</td>" for c in line.strip().strip("|").split("|"))
+            out.append(f'<table cellspacing="0"><tr>{cells}</tr></table>')
+        else:
+            out.append(f"<p>{html.escape(line)}</p>")
+    return "".join(out)
+
+
+def meeting_html(main, other):
+    """The meeting block, one rendering for every state (D-23)."""
+    parts = ["<h2>Retro meeting</h2>"]
+    for meeting, title in ((main, None), (other, "Other repos (report only)")):
+        if meeting is None:
+            continue
+        parts.append(f"<h3 style=\"font-size:1em\">{title}</h3>" if title else "")
+        notice = meeting_notice(meeting)
+        parts.append(f"<p><b>{html.escape(notice)}</b></p>" if notice else minutes_html(meeting["minutes"]))
+        if meeting["state"] == "partial":
+            parts.append("<p><i>Partial meeting: the roles not heard are listed above.</i></p>")
+    return "".join(parts)
+
+
+def meeting_text(main, other):
+    lines = ["Retro meeting"]
+    for meeting, title in ((main, None), (other, "Other repos (report only)")):
+        if meeting is not None:
+            lines += ([title] if title else []) + [meeting_notice(meeting) or meeting["minutes"].strip()]
+            lines += ["Partial meeting: the roles not heard are listed above."] * (meeting["state"] == "partial")
+    return "\n".join(lines)
+
+
+def html_body(snaps, texts, meeting):
+    """The digest HTML: scorecard, the meeting block, one chart block per group, the full report."""
     snap, last = snaps[-1], (snaps[-2] if len(snaps) > 1 else None)
     cell = 'style="padding:3px 10px;border-bottom:1px solid #ddd"'
     parts = [f"<html><body style=\"font-family:sans-serif\"><h1>Retro digest {html.escape(snap['day'])}</h1>",
@@ -141,6 +229,7 @@ def html_body(snaps, texts):
             parts.append(f"<tr><td {cell}>{html.escape(label)}</td><td {cell}>{now}{note}</td><td {cell}>{before}</td>"
                          f"<td {cell}>{change}</td></tr>")
         parts.append("</table>")
+    parts.append(meeting_html(*meeting))
     parts.append(f"<h2>Trend, last {CHART_POINTS} digests</h2>")
     for group, title, kpis in retro_kpi.KPI_GROUPS:
         parts.append(f"<h3>{title}</h3><table cellspacing=\"0\">")
@@ -153,20 +242,21 @@ def html_body(snaps, texts):
     return "".join(parts) + "</body></html>"
 
 
-def text_body(snaps, texts):
+def text_body(snaps, texts, meeting):
     snap, last = snaps[-1], (snaps[-2] if len(snaps) > 1 else None)
     lines = [f"Retro digest {snap['day']}", ""]
     for title, rows in kpi_rows(snap, last):
         lines.append(title)
         lines += [f"  {label}: {now} | {before} | {change}" + (f" ({why})" if why else "") for label, now, before, change, why in rows]
-    return "\n".join(lines + ["", *texts])
+    return "\n".join(lines + ["", meeting_text(*meeting), "", *texts])
 
 
 def render(state, day):
-    """(snapshot, html, plain text) of the day. Writes nothing."""
+    """(snapshot, html, plain text) of the day. Writes nothing. Raises DigestError while the meeting is not final."""
+    meeting = read_meeting(state, day)
     earlier, snap = load_periods(state, day)
     texts = report_texts(state, day)
-    return snap, html_body(earlier + [snap], texts), text_body(earlier + [snap], texts)
+    return snap, html_body(earlier + [snap], texts, meeting), text_body(earlier + [snap], texts, meeting)
 
 
 def cmd_build(state, day):
@@ -225,7 +315,11 @@ def cmd_send(state, now):
     folder = state / "digest" / day
     if (folder / "sent.json").exists():
         return 0
-    snap, page, plain = render(state, day)
+    try:
+        snap, page, plain = render(state, day)
+    except DigestError as err:
+        log(state, f"send refused: {err}")
+        return 1
     hits = scrub_hits(page, plain)
     if hits:
         log(state, "send blocked by the scrub: " + ", ".join(f"{k} x{n}" for k, n in sorted(hits.items())))
@@ -262,7 +356,11 @@ def main(argv=None):
     if not day or not DAY.fullmatch(day):
         print("retro-digest: no retro data to build from", file=sys.stderr)
         return 1
-    print(cmd_build(state, day) if a.cmd == "build" else cmd_preview(state, day, a.out))
+    try:
+        print(cmd_build(state, day) if a.cmd == "build" else cmd_preview(state, day, a.out))
+    except DigestError as err:
+        print(f"retro-digest: {err}", file=sys.stderr)
+        return 1
     return 0
 
 

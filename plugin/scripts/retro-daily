@@ -37,6 +37,7 @@ MEETING_TIMEOUT, ROLE_TIMEOUT, LEAD_TIMEOUT = 1500, 240, 600  # seconds: the who
 ROLE_OUTPUT_TOKENS, LEAD_OUTPUT_TOKENS, REPORT_ONLY_OUTPUT_TOKENS = 1000, 4000, 2000
 MEETING_DEFAULTS = {"role_model": "haiku", "lead_model": "sonnet", "max_roles": 8}
 MODEL_NAME = re.compile(r"[a-z0-9.-]{1,40}")
+MEETING_FOLDERS = ("_meeting", "_meeting-report-only")  # under <state>/retros/<day>/; keep in step with retro-meeting
 WORK_DIR = "work"  # the agent's only run subfolder; keep in step with retro-check
 DISALLOWED = ("WebFetch", "WebSearch", "Agent", "mcp__*")
 SECRET_FOLDERS = (".ssh", ".aws", ".config/gcloud")  # never readable, even if a scoped rule would cover them
@@ -582,7 +583,19 @@ def run_meeting(root, state, day, log):
         return word
     except Exception as err:  # noqa: BLE001 - one failed meeting must not stop the digest
         log_line(log, f"{type(err).__name__} while running the meeting")
+        stop_running_meetings(state, day)
         return "meeting-failed run-error"
+
+
+def stop_running_meetings(state, day):
+    """After a crash a meeting left `running` would block the digest for good: its status becomes failed: run-error."""
+    for name in MEETING_FOLDERS:
+        status = state / "retros" / day / name / "status.json"
+        try:
+            if json.loads(status.read_text(encoding="utf-8")).get("state") == "running":
+                status.write_text(json.dumps({"state": "failed", "reason": "run-error"}) + "\n", encoding="utf-8")
+        except (OSError, ValueError, AttributeError):
+            continue
 
 
 def claim_meeting(state, day, name):

@@ -204,5 +204,125 @@ class DailyLauncherTests(unittest.TestCase):
         self.assertNotRegex(digest.SETUP, r"[\w.+-]+@[\w-]+\.")
 
 
+MINUTES = """# Retro meeting 2026-12-04
+Heard: team-lead, software-developer. Not heard: none. Projects discussed: 2.
+## What was discussed
+The developer saw fewer questions. Attention fell most.
+
+Last commitments: kept 1, missed 0, no data 0.
+
+| Agent | Commitment | KPI | Then | Now | Outcome |
+|---|---|---|---|---|---|
+| software-developer | Name the facts file | questions | 4 | 2 | kept |
+## What issues were found
+1. Briefs miss the facts file.
+## How the agents will improve for the next iteration
+| Agent | Improvement | KPI | Expected move | Carrier (overlay id, brain note, owner) | Status |
+|---|---|---|---|---|---|
+| software-developer | Name the facts file in every brief. | questions | down | brain | commitment only |
+"""
+
+
+class MeetingBlockTests(DigestTestCase):
+    def setUp(self):
+        super().setUp()
+        self.put_earlier_digest()
+        self.put_scan("a", scan("/p/a", 10.0))
+
+    def put_meeting(self, state, reason=None, minutes=MINUTES, folder="_meeting"):
+        path = self.state / "retros" / DAY / folder
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "status.json").write_text(json.dumps({"state": state, "reason": reason}))
+        if minutes is not None:
+            (path / "minutes.md").write_text(minutes)
+
+    def test_a_done_meeting_shows_the_three_sections_right_after_the_scorecard_and_before_any_chart(self):
+        self.put_meeting("done")
+        page = self.page()
+        for heading in ("What was discussed", "What issues were found", "How the agents will improve for the next iteration"):
+            self.assertIn(f"<h4>{heading}</h4>", page)
+        order = [page.index(x) for x in ("<h2>Scorecard</h2>", "<h2>Retro meeting</h2>", "<h4>What was discussed</h4>",
+                                          "<h4>What issues were found</h4>", "<h4>How the agents", "<h2>Trend", "<h2>Full report</h2>")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("Name the facts file in every brief.", page)
+
+    def test_every_state_renders_its_own_words(self):
+        cases = {("failed", "scrub", None): "Meeting failed: scrub", ("not-held", "no-projects", None): "Meeting not held: no-projects",
+                 ("off", "disabled", None): "Meeting off", ("failed", "lead-failed", None): "Meeting failed: lead-failed"}
+        for (state, reason, minutes), words in cases.items():
+            with self.subTest(state=state, reason=reason):
+                self.put_meeting(state, reason, minutes)
+                page = self.page()
+                self.assertIn(words, page)
+                self.assertNotIn("What was discussed", page)
+
+    def test_a_partial_meeting_shows_its_minutes_and_a_partial_note(self):
+        self.put_meeting("partial", minutes=MINUTES.replace("Not heard: none", "Not heard: software-architect (timeout)"))
+        page = self.page()
+        self.assertIn("software-architect (timeout)", page)
+        self.assertIn("Partial meeting", page)
+
+    def test_a_day_with_no_meeting_folder_says_not_held_and_the_digest_is_still_built(self):
+        self.assertIn("Meeting not held", self.page())
+
+    def test_a_meeting_still_running_is_refused_by_build_preview_and_send(self):
+        self.put_meeting("running", minutes=None)
+        self.settings(ENABLED)
+        self.assertEqual(self.digest.main(["build", "--day", DAY]), 1)
+        self.assertEqual(self.digest.main(["preview", "--day", DAY, "--out", str(self.state / "p.html")]), 1)
+        self.assertEqual(self.digest.main(["send", "--now"]), 1)
+        self.assertFalse((self.state / "digest" / DAY / "digest.html").exists())
+        self.assertFalse((self.state / "p.html").exists())
+        self.smtp_class.assert_not_called()
+        self.assertIn("not final", self.log_text())
+
+    def test_a_status_file_that_is_missing_or_damaged_counts_as_running(self):
+        self.put_meeting("done")
+        (self.state / "retros" / DAY / "_meeting" / "status.json").write_text("{broken")
+        self.assertEqual(self.digest.main(["build", "--day", DAY]), 1)
+
+    def test_a_done_meeting_with_no_minutes_shows_as_failed(self):
+        self.put_meeting("done", minutes=None)
+        self.assertIn("Meeting failed: no-minutes", self.page())
+
+    def test_the_minutes_are_escaped_and_a_status_reason_that_is_not_a_fixed_word_is_not_shown(self):
+        self.put_meeting("done", minutes=MINUTES.replace("Briefs miss", "<script>x</script> <a href=\"u\">l</a> Briefs miss"))
+        page = self.page()
+        self.assertNotIn("<script", page.lower())
+        self.assertIn("&lt;script&gt;", page)
+        self.put_meeting("failed", reason="SECRET text here!", minutes=None)
+        page = self.page()
+        self.assertIn("Meeting failed</b>", page)
+        self.assertNotIn("SECRET", page)
+
+    def test_the_html_with_minutes_holds_no_svg_image_script_url_link_or_address(self):
+        self.put_meeting("done")
+        page = self.page().lower()
+        for forbidden in ("<svg", "<img", "<script", "<a ", "url(", "http://", "https://", "@"):
+            self.assertNotIn(forbidden, page)
+
+    def test_the_meeting_work_file_is_not_repeated_in_the_full_report(self):
+        self.put_meeting("done")
+        work = self.state / "retros" / DAY / "_meeting" / "work"
+        work.mkdir()
+        (work / "meeting.md").write_text("LEAD-DRAFT-ONLY")
+        self.assertNotIn("LEAD-DRAFT-ONLY", self.page())
+
+    def test_the_report_only_meeting_gets_its_own_short_block_under_the_factory_block(self):
+        self.put_meeting("done")
+        self.put_meeting("done", folder="_meeting-report-only", minutes="## What was discussed\nA plain repo had noisy hooks.\n")
+        page = self.page()
+        self.assertLess(page.index("Name the facts file in every brief."), page.index("Other repos (report only)"))
+        self.assertIn("A plain repo had noisy hooks.", page)
+        self.put_meeting("failed", "scrub", None, folder="_meeting-report-only")
+        self.assertIn("Meeting failed: scrub", self.page())
+
+    def test_the_plain_text_part_carries_the_minutes_too(self):
+        self.put_meeting("done")
+        _snap, _page, plain = self.digest.render(self.state, DAY)
+        self.assertIn("Retro meeting", plain)
+        self.assertIn("Briefs miss the facts file.", plain)
+
+
 if __name__ == "__main__":
     unittest.main()
