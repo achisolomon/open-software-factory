@@ -569,6 +569,39 @@ class TerraformTests(ProjectFixture):
                     shutil.rmtree(folder / "terraform.tfstate.d")
                 self.assert_non_prod(APPLY)
 
+    def test_a_link_of_any_name_in_the_apply_folder_asks_453(self):
+        folder = self.project / "infra" / "dev"
+        (folder / "sub" / "deep").mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, folder / "sub")
+        (self.project / "target.json").write_text("{}\n")
+        self.addCleanup((self.project / "target.json").unlink)
+        for link in (folder / "terraform.tfstate.backup", folder / ".terraform.tfstate.lock.info",
+                     folder / "sub" / "deep" / "notes.txt", folder / "broken"):
+            with self.subTest(link=link.name):
+                link.symlink_to(self.project / ("missing" if link.name == "broken" else "target.json"))
+                self.assertIn("symlink", self.assert_prod(APPLY))
+                self.assertIsNone(self.approvals_says(APPLY))
+                link.unlink()
+                self.assert_non_prod(APPLY)
+
+    def test_a_link_inside_dot_terraform_asks_453(self):
+        state = self.project / "infra" / "dev" / ".terraform" / "providers"
+        state.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, state.parent)
+        (state / "plugin").symlink_to(self.project / "infra")
+        self.assertIn("symlink", self.assert_prod(APPLY))
+
+    def test_an_apply_folder_past_the_entry_or_time_bound_asks_453(self):
+        folder = self.project / "infra" / "dev"
+        for index in range(3):
+            (folder / f"file{index}.txt").write_text("x\n")
+            self.addCleanup((folder / f"file{index}.txt").unlink)
+        with mock.patch.object(approvals, "LINK_WALK_ENTRIES", 2):
+            self.assertIn("too big", self.assert_prod(APPLY))
+        with mock.patch.object(approvals, "LINK_WALK_SECONDS", -1):
+            self.assertIn("too big", self.assert_prod(APPLY))
+        self.assert_non_prod(APPLY)
+
     def test_staged_and_non_ascii_override_files_ask_453(self):
         folder = self.project / "infra" / "dev"
         for name in ("staged_override.tf", "café.auto.tfvars"):

@@ -628,9 +628,12 @@ def sandbox_enabled(cwd):
     return on
 
 
-def looks_bare(folder):
-    """True when the folder has the files git looks for in a bare repo: HEAD, objects/ and refs/."""
-    return (folder / "HEAD").is_file() and (folder / "objects").is_dir() and (folder / "refs").is_dir()
+def could_be_git_dir(folder):
+    """True when git might take the folder itself as a git dir (RT-008 #462): any HEAD entry (a broken link counts),
+    a `commondir` entry, or a `refs` entry that is not a plain folder. Fail closed: no check of objects/."""
+    refs = folder / "refs"
+    return os.path.lexists(folder / "HEAD") or os.path.lexists(folder / "commondir") or (
+        os.path.lexists(refs) and not stat.S_ISDIR(os.lstat(refs).st_mode))
 
 
 def git_dir_is_plain(words, cwd):
@@ -643,7 +646,7 @@ def git_dir_is_plain(words, cwd):
     start = Path(os.path.realpath(os.path.join(cwd, *folders)))
     entry = None
     for folder in (start, *start.parents):
-        if looks_bare(folder):  # git takes a bare repo as its git dir (RT-008 #462)
+        if could_be_git_dir(folder):
             return False
         if os.path.lexists(folder / ".git"):
             entry = folder / ".git"

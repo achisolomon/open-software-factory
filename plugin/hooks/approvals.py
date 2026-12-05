@@ -28,7 +28,9 @@ DEADLINE_SECONDS = 5  # one wall-clock budget for every git and gh call; the hoo
 TF_PROGRAMS = ("terraform", "tofu")
 PROGRAMS = ("gh", *TF_PROGRAMS)
 APPLY_FLAGS = {"-input=false", "-no-color", "-compact-warnings", "-auto-approve"}  # no flag changes the target
-LOCAL_BACKEND_PATHS = ("path", "workspace_dir")  # backend config keys that name a folder or file on disk
+LINK_WALK_ENTRIES = 5000  # the symlink walk of the apply folder gives up (asks) past these bounds
+LINK_WALK_SECONDS = 2
+LOCAL_BACKEND_PATHS =("path", "workspace_dir")  # backend config keys that name a folder or file on disk
 UNTRACKED_TF_FILES = ("*.auto.tfvars", "*.auto.tfvars.json", "*_override.tf", "*_override.tf.json", "override.tf",
                       "override.tf.json")
 FACTS_PATH = "docs/architecture/project-facts.md"
@@ -399,23 +401,28 @@ def inside(path, folder):
     return path == folder or path.startswith(folder + os.sep)
 
 
-def local_state_paths(real):
-    """The default local state file and the workspace state folder with everything under it (RT-014 #453)."""
-    yield Path(real, "terraform.tfstate")
-    state_folder = Path(real, "terraform.tfstate.d")
-    yield state_folder
-    for folder, names, files in os.walk(state_folder):  # a link to a folder shows up in names; it is not followed
+def refuse_walk_error(error):
+    raise Prod("a folder under the apply folder cannot be listed")
+
+
+def check_no_links(real):
+    """No symlink of any name anywhere under the apply folder, `.terraform` included (RT-014 #453). The session writes
+    state, lock and marker files without a prompt, so any link could move the target. A walk over LINK_WALK_ENTRIES
+    entries or LINK_WALK_SECONDS asks."""
+    end, seen = time.monotonic() + LINK_WALK_SECONDS, 0
+    for folder, names, files in os.walk(real, onerror=refuse_walk_error):  # links are listed, never followed
         for name in (*names, *files):
-            yield Path(folder, name)
+            seen += 1
+            if seen > LINK_WALK_ENTRIES or time.monotonic() > end:
+                raise Prod("the apply folder is too big to check for symlinks")
+            if os.path.islink(os.path.join(folder, name)):
+                raise Prod(f"the apply folder holds a symlink (`{name}`)")
 
 
 def check_terraform_dir(real):
-    """The folder's `.terraform` must be a real folder inside it, and its backend state must not point outside it.
-    The session writes these files without a prompt, so a link or a foreign path would move the target."""
+    """The folder holds no symlink, and the backend state in `.terraform` must not point outside it."""
+    check_no_links(real)
     state_dir = Path(real, ".terraform")
-    for path in (state_dir, state_dir / "environment", state_dir / "terraform.tfstate", *local_state_paths(real)):
-        if path.is_symlink() or (path.exists() and not inside(os.path.realpath(path), real)):
-            raise Prod("`.terraform`, local state or a file in it is a symlink or resolves outside the apply folder")
     try:
         state = json.loads((state_dir / "terraform.tfstate").read_text())
     except FileNotFoundError:

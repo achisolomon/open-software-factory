@@ -737,6 +737,9 @@ class SandboxGuardTests(FixRoundCase):  # issue 434
 
     def test_covers_ignores_a_relative_entry_and_strips_one_slash_of_a_double_slash_entry(self):
         folder = str(self.state / "approvals")
+        previous = os.getcwd()
+        os.chdir(self.state)  # a relative entry would resolve to the folder itself if the isabs guard were gone
+        self.addCleanup(os.chdir, previous)
         for label, entry, expected in (("relative", "approvals", False), ("relative dotted", "./approvals", False),
                                        ("double slash", "/" + folder, True), ("double slash elsewhere", "//other", False)):
             with self.subTest(label):
@@ -980,6 +983,30 @@ class ConfigFileTests(FixRoundCase):  # issue 446
                 command = f"git -C {folder} log --oneline" if label == "-C folder" else "git log --oneline"
                 self.assertIsNone(self.off(command, None if label == "-C folder" else folder))
         self.assertIsNotNone(self.off("git log --oneline", self.web))
+
+    def test_git_in_a_folder_with_any_head_entry_commondir_or_odd_refs_has_no_shape_outside_the_sandbox(self):  # 462
+        cases = {"broken HEAD link": lambda f: (f / "HEAD").symlink_to(self.base / "nowhere"),
+                 "HEAD file": lambda f: (f / "HEAD").write_text("x\n"),
+                 "HEAD folder": lambda f: (f / "HEAD").mkdir(),
+                 "HEAD and commondir": lambda f: ((f / "HEAD").write_text("x\n"), (f / "commondir").write_text("..\n")),
+                 "commondir alone": lambda f: (f / "commondir").write_text("..\n"),
+                 "refs as a file": lambda f: (f / "refs").write_text("x\n"),
+                 "refs as a link": lambda f: (f / "refs").symlink_to(self.web)}
+        for label, make in cases.items():
+            with self.subTest(label):
+                folder = self.web / "sub"
+                folder.mkdir()
+                make(folder)
+                self.assertIsNone(self.off("git log --oneline", folder))
+                self.assertIsNone(self.off(f"git -C {folder} log --oneline"))
+                (folder / "deeper").mkdir()
+                self.assertIsNone(self.off("git log --oneline", folder / "deeper"))
+                shutil.rmtree(folder)
+        self.assertIsNotNone(self.off("git log --oneline", self.web))
+
+    def test_a_plain_refs_folder_alone_keeps_a_sandbox_off_shape(self):
+        (self.web / "sub" / "refs").mkdir(parents=True)
+        self.assertIsNotNone(self.off("git log --oneline", self.web / "sub"))
 
     def test_a_plain_git_folder_keeps_a_sandbox_off_shape_from_a_subfolder(self):
         (self.web / "sub").mkdir()
