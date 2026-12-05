@@ -81,5 +81,36 @@ class CheckTests(CliCase):
         self.assertIn(f"version {support.approval_ledger.VERSION}", self.cli("check", "--", "ls").stderr)
 
 
+class StateSafetyTests(CliCase):  # issue 432, owner commands
+    def link_approvals(self):
+        real = self.base / "elsewhere"
+        real.mkdir()
+        (real / "settings.json").write_text("keep")
+        self.approvals.parent.mkdir(parents=True, exist_ok=True)
+        self.approvals.symlink_to(real)
+        return real
+
+    def test_on_and_off_refuse_a_symlinked_approvals_folder_and_touch_nothing(self):
+        real = self.link_approvals()
+        for command in (("on", "--scope", "all"), ("off",), ("list",)):
+            with self.subTest(command):
+                done = self.cli(*command)
+                self.assertEqual(done.returncode, 1)
+                self.assertIn("refusing", done.stderr)
+        self.assertEqual((real / "settings.json").read_text(), "keep")
+
+    def test_a_group_writable_ledger_is_refused_by_list(self):
+        self.approved_with_two_autos()
+        (self.approvals / "ledger.jsonl").chmod(0o664)
+        done = self.cli("list")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("ledger.jsonl", done.stderr)
+
+    def test_off_removes_only_the_settings_file(self):
+        self.cli("on")
+        self.cli("off")
+        self.assertEqual(sorted(p.name for p in self.approvals.iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

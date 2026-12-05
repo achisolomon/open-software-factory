@@ -826,6 +826,7 @@ class HooksJsonTests(unittest.TestCase):
             ("PreToolUse", "Bash", "retro_approve_guard.py"),
             ("PreToolUse", "AskUserQuestion", "ask_guard.py"),
             ("PreToolUse", "Write|Edit|NotebookEdit", "project_bounds.py"),
+            ("PreToolUse", "", "approval_ledger.py clear"),
             ("PermissionRequest", None, "approval_ledger.py request"),
             ("PostToolUse", None, "approval_ledger.py ran"),
             ("PostToolUseFailure", None, "approval_ledger.py ran"),

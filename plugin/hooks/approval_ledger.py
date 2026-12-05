@@ -6,34 +6,43 @@ Hook modes (stdin is the hook payload):
            that routes it to the Team Lead. Anything else passes through to the owner, with a context message.
   ran      PostToolUse and PostToolUseFailure. A tool that ran after a pass-through is an owner yes: its shape is
            recorded as approved. A denied or abandoned prompt never runs, so it is never recorded.
+  clear    PreToolUse (all tools). Drops a pending row for the same input, so a refused request cannot become a yes
+           when the same input later runs by another route (an auto-mode classifier, another hook).
 
 Owner commands (same file, so the user-level copy in ~/.claude is one file): list, revoke, log, on, off, check.
 
 The feature is off until `on` writes <state>/approvals/settings.json. Any fault prints nothing, so the owner gets the
-stock prompt. This file needs nothing from the plugin: gate.py is used when it can be found (a second layer on top
-of the never list below), and nothing else is imported. It never writes a settings file or updatedPermissions.
+stock prompt. When in doubt the ledger does not match. This file needs nothing from the plugin: gate.py is used as a
+second layer on top of the never list below, and a Bash request is never allowed when it cannot be loaded. It never
+writes a settings file or updatedPermissions.
 """
 
 import argparse
 import fcntl
 import fnmatch
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
 from urllib.parse import urlsplit
 
 VERSION = "1"
-PENDING_TTL = 3600  # seconds; a prompt the owner never answered is forgotten after an hour
+PENDING_TTL = 600  # seconds; an owner who answers later loses a recording, never gains an approval
 TEXT_LIMIT = 200
 MESSAGE_LIMIT = 600
+DIGEST_LIMIT = 1 << 20
+MCP_INPUT_LIMIT = 4096
 FACTORY_PREFIX = "software-factory:"
 MARKER = Path("docs") / "factory" / "status.md"
+MANAGED_DIRS = [Path("/Library/Application Support/ClaudeCode"), Path("/etc/claude-code")]
 
 ROUTE_MESSAGE = ("Software Factory approvals: not yet approved by the owner. Return Status: blocked to the Team Lead "
                  "with Needs: run {what}, why and target.")
@@ -41,6 +50,8 @@ ORIGIN = re.compile(r"(?:^|[@/])github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
 WRAPPERS = {"sudo", "doas", "env", "command", "builtin", "exec", "time", "nohup", "nice", "ionice", "timeout",
             "stdbuf", "caffeinate", "xargs", "parallel", "npx", "bunx", "coproc", "watch", "if", "then", "do", "while"}
+
+_hook_running = False  # True inside the three hook modes: they never honor SOFTWARE_FACTORY_HOME
 
 # ---- never list (D-8): checked before the ledger on every request ------------------------------------------------
 
@@ -51,7 +62,7 @@ EXTERNAL = "irreversible or external (contract rule 9.7)"
 LOCAL = "a local destructive action (contract rule 9.12)"
 MACHINE = "a command that touches credentials, identity, messages or the machine"
 BASH_NEVER = [(re.compile(pattern), why) for pattern, why in [
-    (GIT + r"(?:push|tag|rebase|filter-branch|filter-repo|update-ref|replace)\b", EXTERNAL),
+    (GIT + r"(?:push|tag|rebase|filter-branch|filter-repo|update-ref|replace|send-email|imap-send)\b", EXTERNAL),
     (GIT + r"commit\b[^\n]*--amend", EXTERNAL),
     (GIT + r"reflog\s+expire", EXTERNAL),
     (GIT + r"(?:clean|reset\b[^\n]*--hard|stash\s+(?:drop|clear)|worktree\s+remove\b[^\n]*--force)", LOCAL),
@@ -61,57 +72,113 @@ BASH_NEVER = [(re.compile(pattern), why) for pattern, why in [
     (GH + r"repo\s+(?!view\b|list\b|clone\b)\w", EXTERNAL),
     (GH + r"[\w-]+\s+delete\b", EXTERNAL),
     (GH + r"api\b[^\n]*(?:\s-X|--method|\s-f\b|\s-F\b|--field|--raw-field|--input|graphql)", EXTERNAL),
-    (r"\b(?:terraform|tofu)\b[^\n]*\b(?:apply|destroy)\b", EXTERNAL),
+    (r"\b(?:terraform|tofu)\b[^\n]*\b(?:apply|destroy|state\s+(?:push|rm|mv))\b", EXTERNAL),
     (r"\bkubectl\b[^\n]*\bapply\b|\bhelm\b[^\n]*\bupgrade\b", EXTERNAL),
     (r"\b(?:firebase|gcloud|cf|vercel|netlify|wrangler|flyctl|fly)\b[^\n]*\b(?:deploy|publish)\b|--prod\b", EXTERNAL),
-    (r"\bgcloud\s+(?:auth|secrets|iam|billing)\b|\bsupabase\b[^\n]*\bdelete\b", EXTERNAL),
+    (r"\bgcloud\b[^\n]*\b(?:auth|secrets|iam|billing|ssh|scp)\b|\bsupabase\b[^\n]*\bdelete\b", EXTERNAL),
     (r"\b(?:npm|pnpm|yarn)\b[^\n]*\bpublish\b|\bdocker\b[^\n]*\bpush\b", EXTERNAL),
     (CMD + r"rm\b[^\n;&|]*\s-\w*[rR]|" + CMD + r"rm\b[^\n;&|]*--recursive", LOCAL),
     (CMD + r"(?:sudo|security|ssh|scp|ssh-keygen|crontab|launchctl|osascript|open|mail|sendmail|stripe|printenv)\b",
      MACHINE),
     (CMD + r"env\s*(?:$|[;&|)])", MACHINE),
-    (CMD + r"(?:curl|wget)\b[^\n;&|]*\s(?:-d|--data\S*|-F|--form\S*|-X|-T|--upload-file|-u|--post-\S*)(?:[\s=]|$)",
-     "a request that sends data (contract rule 9.7)"),
+    (CMD + r"(?:curl|wget)\b[^\n;&|]*\s(?:-[dFXTu]\S*|--data\S*|--form\S*|--request\S*|--upload-file\S*|--post-\S*"
+           r"|--json\S*|--user\S*)(?:[\s=]|$)", "a request that sends data (contract rule 9.7)"),
 ]]
+# Words after the program name that make a gcloud or firebase request never, as a word or a - or : part of one.
+CLOUD_NEVER_WORDS = {
+    "gcloud": {"auth", "secrets", "iam", "billing", "ssh", "scp", "deploy", "publish", "delete"},
+    "firebase": {"deploy", "publish", "delete", "remove", "set"},
+}
 CREDENTIALS = re.compile(
     r"(?:^|[/\s'\"=])\.env(?:[.\s'\"]|$)|/\.ssh/|/\.aws/|/\.netrc|/\.npmrc|/\.pypirc|/\.docker/config\.json"
-    r"|\.config/gcloud|/gcloud/|id_(?:rsa|ed25519|ecdsa)|\.(?:pem|key|p12|keystore)\b"
-    r"|credential|secret|token|password|passwd|apikey|api_key", re.I)
+    r"|\.config/gcloud|/gcloud/|\.config/gh/|(?:^|[/\s'\"=])\.(?:kube|gnupg)/|id_(?:rsa|ed25519|ecdsa)|\.(?:pem|key|p12|keystore)\b"
+    r"|credential|secret|token|password|passwd|apikey|api_key|authorization|bearer|\bgh[po]_|\bxox[a-z]-|\bsk-", re.I)
 PROTECTED = re.compile(
     r"settings(?:\.local)?\.json|managed-settings|hooks\.json|\.mcp\.json|(?:^|[/\s'\"])(?:CLAUDE|AGENTS)\.md"
     r"|(?:^|[/\s'\"])\.git(?:/|\s|$)|\.github/workflows/|\.claude/(?!worktrees(?:/|\b))"
     r"|\.software-factory/(?:approvals|overlay)")
 MCP_SENDS = re.compile(r"send|reply|forward|draft|post|publish|share|invite|delete|remove|merge|push|release|deploy"
-                       r"|pay|charge|refund|transfer|purchase|create_event|update_event", re.I)
+                       r"|pay|charge|refund|transfer|purchase|create_event|update_event"
+                       r"|trash|erase|drop|truncate|destroy|wipe|execute|exec|eval|run", re.I)
 NEVER_TOOLS = {"AskUserQuestion", "ExitPlanMode"}
 NEVER_MODES = {"plan", "dontAsk", "bypassPermissions"}
 RULE_GROUPS = {"Write": "Edit", "NotebookEdit": "Edit", "Glob": "Read", "Grep": "Read"}
 FILE_TOOLS = {"Edit": "file_path", "Write": "file_path", "NotebookEdit": "notebook_path", "Read": "file_path"}
 PATH_TOOLS = {"Glob": "path", "Grep": "path"}
+EDIT_TOOLS = {"Edit", "Write", "NotebookEdit"}
+# Files and folders whose edit runs code later (Team Lead Q1): an edit always prompts and is never recorded.
+BUILD_FILES = {"package.json", "Makefile", "makefile", "GNUmakefile", "justfile", "Taskfile.yml", "Rakefile", ".envrc",
+               "Dockerfile", "docker-compose.yml", "docker-compose.yaml", "pyproject.toml", "setup.py", "setup.cfg",
+               "tox.ini", "noxfile.py", "conftest.py", "Cargo.toml", "build.rs", "build.gradle", "build.gradle.kts",
+               "pom.xml", ".pre-commit-config.yaml", ".gitmodules"}
+BUILD_FOLDERS = {".husky", ".githooks", ".devcontainer", ".vscode", "scripts"}
 
 # ---- state ---------------------------------------------------------------------------------------------------------
 
 
+class Unsafe(Exception):
+    """A state folder or file is a link, is not yours, or is writable by others: the ledger is not trusted."""
+
+
+def home_dir():
+    """The account database home, not $HOME (a project env block can change $HOME)."""
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
 def state_dir():
-    """$SOFTWARE_FACTORY_HOME or ~/.software-factory; home, the root or a git work tree is refused (a project's env
-    block must not aim the ledger at a folder it controls)."""
-    default = Path.home() / ".software-factory"
+    """Hook modes: always <account home>/.software-factory. Owner commands: $SOFTWARE_FACTORY_HOME when it is not
+    home, the root or inside a git work tree, else the same default."""
+    default = home_dir() / ".software-factory"
     chosen = os.environ.get("SOFTWARE_FACTORY_HOME")
-    if not chosen:
+    if _hook_running or not chosen:
         return default
     real = Path(os.path.realpath(chosen))
-    unsafe = real in (Path(os.path.realpath(Path.home())), Path(real.anchor)) or any(
+    homes = {Path(os.path.realpath(home_dir())), Path(os.path.realpath(Path.home()))}
+    unsafe = real in homes or real == Path(real.anchor) or any(
         (folder / ".git").exists() for folder in (real, *real.parents))
     return default if unsafe else Path(chosen)
 
 
+def check_entry(path, want_dir):
+    """True when path exists and is a plain folder or file of the current user with no group or other write bit,
+    False when it is missing. Anything else (a link, another owner, a loose mode) raises Unsafe."""
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    is_kind = stat.S_ISDIR if want_dir else stat.S_ISREG
+    if not is_kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise Unsafe(f"refusing {path}: it must be a plain {'folder' if want_dir else 'file'} owned by you with no "
+                     "group or other write bit")
+    return True
+
+
 def approvals_dir():
-    return state_dir() / "approvals"
+    state = state_dir()
+    check_entry(state, True)
+    check_entry(state / "approvals", True)
+    return state / "approvals"
+
+
+def ensure_dirs(folder):
+    """Create folder and the folders between it and the state folder, each private to the user."""
+    state = state_dir()
+    for part in reversed([p for p in (folder, *folder.parents) if p == state or state in p.parents]):
+        if not check_entry(part, True):
+            part.mkdir(mode=0o700)
+
+
+def read_safe(path):
+    check_entry(path, False)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd) as handle:
+        return handle.read()
 
 
 def append_json(path, row):
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    ensure_dirs(path.parent)
+    check_entry(path, False)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         handle.write(json.dumps(row, sort_keys=True) + "\n")
@@ -119,7 +186,7 @@ def append_json(path, row):
 
 def read_rows(path):
     try:
-        lines = path.read_text().splitlines()
+        lines = read_safe(path).splitlines()
     except OSError:
         return []
     rows = []
@@ -138,15 +205,19 @@ def ledger_path():
 
 
 def pending_path(session_id):
-    return approvals_dir() / "pending" / (re.sub(r"[^\w.-]", "_", str(session_id or "none")) + ".jsonl")
+    folder = approvals_dir() / "pending"
+    check_entry(folder, True)
+    return folder / (re.sub(r"[^\w.-]", "_", str(session_id or "none")) + ".jsonl")
 
 
-def read_settings():
+def read_settings(enabled_only=True):
     try:
-        data = json.loads((approvals_dir() / "settings.json").read_text())
+        data = json.loads(read_safe(approvals_dir() / "settings.json"))
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) and data.get("enabled") is True else None
+    if not isinstance(data, dict):
+        return None
+    return data if data.get("enabled") is True or not enabled_only else None
 
 
 def is_plugin_copy():
@@ -263,6 +334,18 @@ def origin_slug(folder):
     return "/".join(match.groups()).lower() if match else None
 
 
+def digest(path):
+    """SHA-256 of a file of at most DIGEST_LIMIT bytes. Missing, unreadable, a folder or too big: ineligible."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(DIGEST_LIMIT + 1)
+    except OSError:
+        raise Ineligible("a file that cannot be hashed") from None
+    if len(data) > DIGEST_LIMIT:
+        raise Ineligible("a file that is too big to hash")
+    return hashlib.sha256(data).hexdigest()
+
+
 def parse_args(args, value_flags):
     """(flag names, positionals, {flag: value}). Values of flags in value_flags are taken; `--x=v` gives `--x`.
     A short value flag with its value glued on (-Rfoo) is ineligible: the value could not be told from a bundle."""
@@ -293,19 +376,35 @@ GH_VALUE = {"-R", "--repo", "-X", "--method", "-H", "--header", "-q", "--jq", "-
             "--field", "--raw-field", "--input", "--hostname", "-L", "--limit"}
 GH_BODY = {"-f", "-F", "--field", "--raw-field", "--input", "--hostname"}
 NPM_VALUE = {"--prefix", "-C", "--dir", "--cwd", "-w", "--workspace"}
+NPM_FOLDER_FLAGS = ("--prefix", "-C", "--dir", "--cwd")
+DOCKER_VALUE = {"--context", "-c", "-H", "--host"}
 TABLE = {  # program: (subcommand words, value flags, flags whose value names the folder)
-    "gh": (2, GH_VALUE, ()), "git": (1, set(), ()), "terraform": (1, set(), ()), "docker": (1, set(), ()),
-    "kubectl": (2, {"-n", "--namespace", "--context"}, ()), "npm": (1, NPM_VALUE, ("--prefix", "-C", "--dir", "--cwd")),
-    "pnpm": (1, NPM_VALUE, ("--prefix", "-C", "--dir", "--cwd")),
-    "yarn": (1, NPM_VALUE, ("--prefix", "-C", "--dir", "--cwd")),
+    "gh": (2, GH_VALUE, ()), "git": (1, set(), ()), "terraform": (1, set(), ()), "docker": (1, DOCKER_VALUE, ()),
+    "kubectl": (2, {"-n", "--namespace", "--context"}, ()), "npm": (1, NPM_VALUE, NPM_FOLDER_FLAGS),
+    "pnpm": (1, NPM_VALUE, NPM_FOLDER_FLAGS), "yarn": (1, NPM_VALUE, NPM_FOLDER_FLAGS),
 }
+NPM_NAMES = {"npm", "pnpm", "yarn"}
 ROOTED = {"npm", "pnpm", "yarn", "git", "terraform"}  # a path argument must stay inside the target folder
 EXACT_SUBS = {"npm": {"run", "run-script", "test", "ci", "ls", "list", "outdated"}}  # other npm subs keep arguments
 EXACT_SUBS["pnpm"] = EXACT_SUBS["yarn"] = EXACT_SUBS["npm"]
-KEEP_ARGS = {"docker": {"run", "exec", "cp"}, "kubectl": {"exec", "run", "cp", "debug", "attach"}}
-CLOUD = {"gcloud": ("--project", "gcloud-config:{}"), "firebase": ("--project", "firebase-default:{}")}
+# A first word that hides a second one (or a target): the whole word list is the shape.
+KEEP_ARGS = {"docker": {"run", "exec", "cp", "rm", "rmi", "kill", "stop", "prune", "remove", "down"},
+             "kubectl": {"exec", "run", "cp", "debug", "attach"},
+             "git": {"remote", "config", "checkout", "restore", "rm", "reset", "stash", "worktree", "submodule",
+                     "branch"}}
+TWO_WORD_SUBS = {"docker": {"volume", "network", "container", "image", "system", "builder", "context", "compose",
+                            "plugin", "secret", "config", "node", "service", "stack", "swarm", "trust", "manifest",
+                            "buildx"},
+                 "terraform": {"state", "workspace"}}
+DOCKER_DESTRUCTIVE = {"rm", "rmi", "kill", "stop", "prune", "remove", "down"}
+CLOUD = {"gcloud": "gcloud-config:{}", "firebase": "firebase-default:{}"}
+CLOUD_VALUE = {"--project", "-P"}
 SCRIPT_RUNNERS = {"python", "python3", "node", "bash", "sh"}
 INLINE_CODE = {"-c", "-e", "-m", "-p", "-i", "--eval", "--command", "-"}
+MCP_READ_VERBS = ("get", "list", "read", "search", "find", "fetch", "describe", "view", "show", "count")
+MCP_WRITE_WORDS = re.compile(r"sql|query|exec|execute|run|eval|shell|command|script|write|create|update|delete")
+MCP_TARGET_KEYS = ("owner", "repo", "org", "organization", "project", "project_id", "workspace", "account", "database",
+                   "db", "server", "instance", "environment", "env", "team", "site", "bucket", "region", "host", "url")
 
 
 def git_split(args):
@@ -333,6 +432,10 @@ def check_paths(positionals, cwd, root):
             raise Ineligible("a path outside the target")
 
 
+def exact_shape(words, cwd):
+    return {"sub": words[1:], "flags": [], "target": repo_target(cwd)}
+
+
 def program_shape(name, words, cwd, env):
     """sub, flags and target for a program in TABLE (gh, git, npm and the like)."""
     count, value_flags, folder_flags = TABLE[name]
@@ -343,12 +446,17 @@ def program_shape(name, words, cwd, env):
     if "--" in flags and name != "git":
         raise Ineligible("--")
     sub = positionals[:count]
-    if name in EXACT_SUBS and sub[:1] and sub[0] not in EXACT_SUBS[name]:
-        return {"sub": words[1:], "flags": [], "target": repo_target(cwd)}
-    if name in KEEP_ARGS and sub[:1] and sub[0] in KEEP_ARGS[name]:
-        return {"sub": words[1:], "flags": [], "target": repo_target(cwd)}
-    if name == "npm" or name in ("pnpm", "yarn"):
+    first = sub[:1]
+    if name in EXACT_SUBS and first and first[0] not in EXACT_SUBS[name]:
+        return exact_shape(words, cwd)
+    if name in KEEP_ARGS and first and first[0] in KEEP_ARGS[name]:
+        return exact_shape(words, cwd)
+    if name == "gh" and (first == ["repo"] or any("://" in p or "github.com" in p for p in positionals)):
+        return exact_shape(words, cwd)  # a repo or URL argument names the target: exact, so another one never matches
+    if name in NPM_NAMES:
         sub = positionals[:2] if positionals[:1] in (["run"], ["run-script"]) else positionals[:1]
+    if name in TWO_WORD_SUBS and first and first[0] in TWO_WORD_SUBS[name]:
+        sub = positionals[:2]
     if name == "gh":
         return gh_shape(sub, flags, positionals, values, cwd, env)
     base = os.path.realpath(os.path.join(cwd, next((values[f] for f in folder_flags if f in values), folder or "")))
@@ -359,7 +467,10 @@ def program_shape(name, words, cwd, env):
     if name in ROOTED:
         check_paths(positionals[len(sub):], cwd, base)
     target = repo_target(base) if name in ("git", "docker", "kubectl") else base
-    return {"sub": sub, "flags": sorted(flags), "target": target}
+    result = {"sub": sub, "flags": sorted(flags), "target": target}
+    if name in ("docker", "kubectl"):
+        result["opts"] = dict(sorted(values.items()))  # --context, --host and -n name a different target
+    return result
 
 
 def gh_shape(sub, flags, positionals, values, cwd, env):
@@ -369,21 +480,49 @@ def gh_shape(sub, flags, positionals, values, cwd, env):
             raise Ineligible("a gh api call that is not a plain GET")
         endpoint = re.sub(r"\d+", "{n}", positionals[1] if len(positionals) > 1 else "")
         sub = ["api", "GET", endpoint]
-    repo = values.get("-R") or values.get("--repo") or env.get("GH_REPO")
-    if not repo:
-        url = next((ORIGIN.search(p) for p in positionals if "github.com" in p), None)
-        repo = "/".join(url.groups()) if url else origin_slug(cwd)
+    repo = values.get("-R") or values.get("--repo") or env.get("GH_REPO") or origin_slug(cwd)
     return {"sub": sub, "flags": sorted(flags), "target": (repo or repo_target(cwd)).lower()}
 
 
 def script_shape(words, cwd):
-    """python, node, bash and sh: the script's real path and its arguments, exact. Inline code is exact too."""
+    """python, node, bash and sh: the script's real path, its content hash and its arguments. Inline code is exact."""
     args = words[1:]
     if any(a in INLINE_CODE for a in args) or not any(not a.startswith("-") for a in args):
         return {"sub": args, "flags": [], "target": repo_target(cwd)}
     script = next(a for a in args if not a.startswith("-"))
-    rest = args[:args.index(script)] + [os.path.realpath(os.path.join(cwd, script))] + args[args.index(script) + 1:]
-    return {"sub": rest, "flags": [], "target": repo_target(cwd)}
+    path = os.path.realpath(os.path.join(cwd, script))
+    rest = args[:args.index(script)] + [path] + args[args.index(script) + 1:]
+    return {"sub": rest, "flags": [], "target": repo_target(cwd), "sha256": digest(path)}
+
+
+def npm_folder(words, cwd):
+    _, _, values = parse_args(words[1:], NPM_VALUE)
+    return os.path.realpath(os.path.join(cwd, next((values[f] for f in NPM_FOLDER_FLAGS if f in values), "")))
+
+
+def cloud_shape(name, words, cwd):
+    """gcloud and firebase: every non-flag word is the sub. A flag followed by a bare word could hide a subcommand
+    word (--quiet iam ...), so that request is exact. Only --project and -P are taken as the target."""
+    args, sub, flags, project, i = words[1:], [], [], None, 0
+    default = os.environ.get("CLOUDSDK_CONFIG", "default") if name == "gcloud" else repo_target(cwd)
+    target = CLOUD[name].format(default)
+    while i < len(args):
+        arg, i = args[i], i + 1
+        if not arg.startswith("-"):
+            sub.append(arg)
+            continue
+        flag, equals, value = arg.partition("=")
+        if flag in CLOUD_VALUE:
+            if not equals:
+                if i >= len(args):
+                    raise Ineligible("a flag without its value")
+                value, i = args[i], i + 1
+            project = project or value
+            continue
+        flags.append(flag)
+        if not equals and i < len(args) and not args[i].startswith("-"):
+            return {"sub": args, "flags": [], "target": target}
+    return {"sub": sub, "flags": sorted(flags), "target": project or target}
 
 
 def bash_shape(tool_input, cwd, env, prefixes):
@@ -396,22 +535,44 @@ def bash_shape(tool_input, cwd, env, prefixes):
            "sandbox": "off" if tool_input.get("dangerouslyDisableSandbox") is True else "on"}
     if name in TABLE:
         shp.update(program_shape(name, words, cwd, env))
+        if name in NPM_NAMES:  # pre and post scripts run too, so the whole package.json is hashed
+            shp["sha256"] = digest(os.path.join(npm_folder(words, cwd), "package.json"))
     elif name in SCRIPT_RUNNERS:
         shp.update(script_shape(words, cwd))
     elif name in CLOUD:
-        flag, template = CLOUD[name]
-        _, positionals, values = parse_args(words[1:], {flag})
-        lead = []
-        for word in words[1:]:
-            if word.startswith("-"):
-                break
-            lead.append(word)
-        flags = sorted(f for f in (a.partition("=")[0] for a in words[1:] if a.startswith("-")))
-        default = os.environ.get("CLOUDSDK_CONFIG", "default") if name == "gcloud" else repo_target(cwd)
-        shp.update({"sub": lead[:4], "flags": flags, "target": values.get(flag) or template.format(default)})
+        shp.update(cloud_shape(name, words, cwd))
     else:
         shp.update({"sub": words[1:], "flags": [], "target": repo_target(cwd)})
+        if "/" in words[0]:
+            shp["sha256"] = digest(program)
     return shp
+
+
+def file_folder(cwd, raw):
+    """The real folder of a file path. A symlinked file, or a link in the folder part that leads elsewhere, is
+    ineligible."""
+    full = os.path.join(cwd, raw)
+    real = os.path.realpath(full)
+    if os.path.islink(full) or os.path.dirname(real) != os.path.realpath(os.path.dirname(full)):
+        raise Ineligible("a symlinked path")
+    return os.path.dirname(real)
+
+
+def mcp_shape(tool_name, tool_input):
+    """A read-verb tool is shaped by its target arguments only. Every other MCP tool is exact: the whole input."""
+    action = tool_name.rpartition("__")[2].lower()
+    if action.startswith(MCP_READ_VERBS) and not MCP_WRITE_WORDS.search(action):
+        args = {}
+        for key in MCP_TARGET_KEYS:
+            if key in tool_input:
+                if not isinstance(tool_input[key], (str, int, float, bool, type(None))):
+                    raise Ineligible("a target argument that is not a scalar")
+                args[key] = tool_input[key]
+        return {"tool": tool_name, "args": args}
+    blob = json.dumps(tool_input, sort_keys=True, default=str)
+    if len(blob) > MCP_INPUT_LIMIT:
+        raise Ineligible("an MCP input that is too big")
+    return {"tool": tool_name, "input": blob}
 
 
 def shape(tool_name, tool_input, cwd, env, prefixes=()):
@@ -420,14 +581,16 @@ def shape(tool_name, tool_input, cwd, env, prefixes=()):
         if tool_name == "Bash":
             return bash_shape(tool_input, cwd, env, prefixes)
         if tool_name in FILE_TOOLS:
-            path = os.path.join(cwd, str(tool_input.get(FILE_TOOLS[tool_name]) or ""))
-            return {"tool": tool_name, "folder": os.path.realpath(os.path.dirname(path))}
+            return {"tool": tool_name, "folder": file_folder(cwd, str(tool_input.get(FILE_TOOLS[tool_name]) or ""))}
         if tool_name in PATH_TOOLS:
-            return {"tool": tool_name, "folder": os.path.realpath(os.path.join(cwd, str(tool_input.get("path") or "")))}
+            full = os.path.join(cwd, str(tool_input.get("path") or ""))
+            if os.path.islink(full):
+                raise Ineligible("a symlinked folder")
+            return {"tool": tool_name, "folder": os.path.realpath(full)}
         if tool_name == "WebFetch":
             return {"tool": tool_name, "host": urlsplit(str(tool_input.get("url") or "")).netloc.lower()}
-        if tool_name.startswith("mcp__") and tool_input.get("owner") and tool_input.get("repo"):
-            return {"tool": tool_name, "repo": f"{tool_input['owner']}/{tool_input['repo']}".lower()}
+        if tool_name.startswith("mcp__"):
+            return mcp_shape(tool_name, tool_input)
         return {"tool": tool_name}
     except Ineligible:
         return None
@@ -437,38 +600,93 @@ def describe(shp):
     if shp.get("tool") != "Bash":
         return " ".join([shp["tool"], *(str(v) for k, v in shp.items() if k != "tool")])
     text = " ".join([os.path.basename(shp["program"]), *shp.get("sub", []), *shp.get("flags", [])])
-    return f"{text} @ {shp['target']}" + (" (sandbox off)" if shp.get("sandbox") == "off" else "")
+    return f"{text} @ {shp['target']}" + (" (sandbox off)" if shp.get("sandbox") == "off" else "") \
+        + (" (content of the entry file only)" if shp.get("sha256") else "")
 
 
 # ---- never list --------------------------------------------------------------------------------------------------
 
 
+class GateUnavailable(Exception):
+    """gate.py cannot be found, imported or run: a Bash request is then never auto-allowed."""
+
+
 def load_gate():
-    """gate.py as a module: next to this file, under CLAUDE_PLUGIN_ROOT, else the newest plugin cache copy."""
+    """gate.py as a module (named _sf_gate): next to this file, under CLAUDE_PLUGIN_ROOT, else the newest plugin cache
+    copy. The first file found is the one used; if it fails, there is no fall back to an older copy."""
     root = os.environ.get("CLAUDE_PLUGIN_ROOT")
     cached = sorted((Path.home() / ".claude" / "plugins" / "cache").glob("*/software-factory/*/hooks/gate.py"),
                     key=lambda p: p.stat().st_mtime)
     for candidate in [Path(__file__).resolve().parent / "gate.py", *([Path(root) / "hooks" / "gate.py"] if root else []),
                       *reversed(cached)]:
         if candidate.is_file():
-            sys.path.insert(0, str(candidate.parent))
-            try:
-                import gate
-                return gate
-            except Exception:
-                return None
-    return None
+            return import_gate(candidate)
+    raise GateUnavailable("no gate.py found")
+
+
+def import_gate(candidate):
+    folder = str(candidate.parent)  # gate imports factory_scope from its own folder
+    sys.path.insert(0, folder)
+    try:
+        spec = importlib.util.spec_from_file_location("_sf_gate", candidate)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception as error:
+        raise GateUnavailable(f"gate.py failed to load: {error}") from error
+    finally:
+        sys.path.remove(folder)
 
 
 def gate_reason(payload, command, cwd):
-    """The gate's first finding for this command, or None (also None when gate.py cannot be found)."""
-    gate = load_gate()
-    if gate is None:
-        return None
-    state = {"env_loaded": False, "remote": False, "text": command, "payload": {**payload, "agent_id": "ledger"}}
-    agent = str(payload.get("agent_type") or "").replace(FACTORY_PREFIX, "") if is_factory_agent(payload) else ""
-    findings = gate.scan(command, (cwd, agent, state))  # agent_id set: approvals.classify never calls out to gh
+    """The gate's first finding for this command, or None. A gate that is missing, will not import or raises is a
+    never reason: without it too many shapes collide."""
+    try:
+        gate = load_gate()
+        state = {"env_loaded": False, "remote": False, "text": command, "payload": {**payload, "agent_id": "ledger"}}
+        agent = str(payload.get("agent_type") or "").replace(FACTORY_PREFIX, "") if is_factory_agent(payload) else ""
+        findings = gate.scan(command, (cwd, agent, state))  # agent_id set: approvals.classify never calls out to gh
+    except Exception:
+        return "the gate is unavailable"
     return f"{findings[0][2] or 'a gate finding'}" if findings else None
+
+
+def normalized(command):
+    """The command as its words, quotes removed and the program of each simple command reduced to its basename, so
+    `"rm" -rf` and `/bin/rm -rf` read like `rm -rf`. None when the lexer cannot read it."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    out, at_program = [], True
+    for token in tokens:
+        if at_program and "/" in token and not token.startswith("-"):
+            token = os.path.basename(token)
+        at_program = bool(re.fullmatch(r"[;&|()<>]+", token)) or token in WRAPPERS or token == "rtk"
+        out.append(shlex.quote(token) if re.search(r"\s", token) else token)
+    return " ".join(out)
+
+
+def cloud_reason(words):
+    for i, word in enumerate(words):
+        banned = CLOUD_NEVER_WORDS.get(os.path.basename(word))
+        if banned and any(banned & set(re.split(r"[-:=/.]", later.lower())) for later in words[i + 1:]):
+            return EXTERNAL
+    return None
+
+
+def bash_never_reason(command):
+    words = normalized(command)
+    for text in (command, words or ""):
+        for pattern, why in BASH_NEVER:
+            if pattern.search(text):
+                return why
+    try:
+        return cloud_reason(shlex.split(words or ""))
+    except ValueError:
+        return None
 
 
 def request_text(tool_name, tool_input, cwd):
@@ -481,7 +699,84 @@ def request_text(tool_name, tool_input, cwd):
     return " ".join(fields)
 
 
-def rule_matches(rule, payload, texts, path):
+def resolved_words(command, cwd):
+    """Each non-flag word of a command as an absolute real path (~ expanded), to catch `cp -R approvals` run from
+    inside the state folder."""
+    try:
+        words = shlex.split(command)[1:]
+    except ValueError:
+        return []
+    return [os.path.realpath(os.path.join(cwd, os.path.expanduser(w))) for w in words if not w.startswith("-")]
+
+
+def build_file_reason(real):
+    parts = Path(real).parts
+    if os.path.basename(real) in BUILD_FILES or BUILD_FOLDERS & set(parts[:-1]):
+        return "a build, hook or script file that runs code later"
+    return None
+
+
+# ---- ask rules (D-8 item 7) ---------------------------------------------------------------------------------------
+
+
+def settings_sources(cwd):
+    """(settings files, project roots): user, managed, and .claude/settings*.json of every folder from cwd up, of the
+    main checkout and of CLAUDE_PROJECT_DIR. A --settings file or another inline source cannot be seen."""
+    roots = []
+    for start in (Path(cwd), Path(os.path.realpath(cwd))):
+        roots += [p for p in (start, *start.parents) if p not in roots]
+    main = repo_target(cwd)
+    extra = [main] if not main.startswith("dir:") else []
+    extra += [os.environ["CLAUDE_PROJECT_DIR"]] if os.environ.get("CLAUDE_PROJECT_DIR") else []
+    roots += [Path(p) for p in extra if Path(p) not in roots]
+    files = [home / ".claude" / "settings.json" for home in (home_dir(), Path.home())]
+    for base in MANAGED_DIRS:
+        files += [base / "managed-settings.json", *sorted((base / "managed-settings.d").glob("*.json"))]
+    for root in roots:
+        files += [root / ".claude" / "settings.json", root / ".claude" / "settings.local.json"]
+    return list(dict.fromkeys(files)), roots
+
+
+def bash_rule_matches(spec, texts):
+    prefix_rule = spec.endswith(":*")
+    if prefix_rule and any(t.startswith(spec[:-2]) for t in texts):
+        return True
+    if not prefix_rule and any(fnmatch.fnmatchcase(t, spec) if "*" in spec else t == spec for t in texts):
+        return True
+    body = spec[:-2] if prefix_rule else spec.rstrip("*") if spec.endswith("*") else spec
+    prefix_rule = prefix_rule or body != spec
+    try:
+        rule_words = shlex.split(body)
+        command_words = [shlex.split(t) for t in texts]
+    except ValueError:
+        return True
+    rule_words[:1] = [os.path.basename(w) for w in rule_words[:1]]
+    for words in command_words:
+        words[:1] = [os.path.basename(w) for w in words[:1]]
+        if (words[:len(rule_words)] if prefix_rule else words) == rule_words:
+            return True
+        if "*" in body and fnmatch.fnmatchcase(" ".join(words), spec):
+            return True
+    return False
+
+
+def file_rule_matches(spec, candidates, roots):
+    """An Edit or Read rule against the request path, as given and as resolved. `./x` and `x` are relative to a
+    project root, `//x` is absolute, `~/x` is home, `/x` is relative to a project root (gitignore style)."""
+    if spec.startswith("//"):
+        patterns = [spec[1:]]
+    elif spec.startswith("~/"):
+        patterns = [os.path.expanduser(spec)]
+    else:
+        relative = spec[2:] if spec.startswith("./") else spec.lstrip("/")
+        patterns = [relative, *(os.path.join(str(root), relative) for root in roots), "*" + spec.lstrip("/*")]
+        patterns += [spec] if spec.startswith("/") else []
+    patterns = [p.replace("**", "*") for p in patterns]
+    names = [*candidates, *(os.path.relpath(c, str(root)) for c in candidates for root in roots)]
+    return any(fnmatch.fnmatchcase(name, pattern) for name in names for pattern in patterns)
+
+
+def rule_matches(rule, payload, texts, candidates, roots):
     """True when one `ask` rule covers the request. A rule that cannot be read counts as a match."""
     parsed = re.fullmatch(r"([^()]+?)(?:\((.*)\))?", str(rule).strip(), re.S)
     if not parsed:
@@ -493,32 +788,40 @@ def rule_matches(rule, payload, texts, path):
     if spec is None:
         return True
     if name == "Bash":
-        if spec.endswith(":*"):
-            return any(t.startswith(spec[:-2]) for t in texts)
-        return any(fnmatch.fnmatchcase(t, spec) if "*" in spec else t == spec for t in texts)
-    if path is None:
+        return bash_rule_matches(spec, texts)
+    if name == "WebFetch" and spec.startswith("domain:"):
+        host = (urlsplit(str((payload.get("tool_input") or {}).get("url") or "")).hostname or "").lower()
+        domain = spec[len("domain:"):].lower()
+        return host == domain or host.endswith("." + domain)
+    if candidates is None:
         return True
-    expanded = os.path.expanduser(spec)
-    return fnmatch.fnmatchcase(path, expanded) or fnmatch.fnmatchcase(path, "*" + expanded.lstrip("/*"))
+    return file_rule_matches(spec, candidates, roots)
 
 
-def ask_rule_reason(payload, command, prefixes, path):
-    cwd = Path(str(payload.get("cwd") or os.getcwd()))
-    root = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), None)
-    files = [Path.home() / ".claude" / "settings.json"]
-    if root and root != Path.home():
-        files += [root / ".claude" / "settings.json", root / ".claude" / "settings.local.json"]
+def ask_rule_reason(payload, command, prefixes):
+    tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    cwd = str(payload.get("cwd") or os.getcwd())
+    path = next((str(tool_input[k]) for k in (*FILE_TOOLS.values(), "path") if tool_input.get(k)), None)
+    candidates = None if path is None else list(dict.fromkeys(
+        [os.path.normpath(os.path.join(cwd, path)), os.path.realpath(os.path.join(cwd, path))]))
+    files, roots = settings_sources(cwd)
     texts = [command, strip_text(command, prefixes)]
     for file in files:
-        if not file.exists():
-            continue
         try:
-            rules = json.loads(file.read_text())["permissions"]["ask"]
+            raw = file.read_text()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return f"an unreadable settings file ({file.name}), so an ask rule may apply"
+        try:
+            rules = json.loads(raw)["permissions"]["ask"]
         except KeyError:
             continue
-        except (OSError, ValueError, TypeError):
+        except (ValueError, TypeError):
             return f"an unreadable settings file ({file.name}), so an ask rule may apply"
-        if any(rule_matches(rule, payload, texts, path) for rule in rules):
+        if not isinstance(rules, list) or not all(isinstance(rule, str) for rule in rules):
+            return f"an ask list that cannot be read ({file.name}), so an ask rule may apply"
+        if any(rule_matches(rule, payload, texts, candidates, roots) for rule in rules):
             return "matches one of your own ask rules"
     return None
 
@@ -535,27 +838,32 @@ def never_reason(payload, prefixes=()):
         return "a question or plan approval only the owner can answer"
     command = strip_text(str(tool_input.get("command") or ""), prefixes) if tool_name == "Bash" else ""
     if tool_name == "Bash":
-        for pattern, why in BASH_NEVER:
-            if pattern.search(command):
-                return why
+        why = bash_never_reason(command)
+        if why:
+            return why
         why = gate_reason(payload, command, cwd)
         if why:
             return f"the gate asks: {why}"
     text = request_text(tool_name, tool_input, cwd)
     if CREDENTIALS.search(text):
         return "credentials or secrets"
-    state = re.escape(str(state_dir()))
-    if PROTECTED.search(text) or re.search(state + r"/(?:approvals|overlay)(?:/|\b)", text):
+    state = state_dir()
+    protected_text = " ".join([text, *resolved_words(command, cwd)]) if tool_name == "Bash" else text
+    if PROTECTED.search(protected_text) or re.search(re.escape(str(state)) + r"/(?:approvals|overlay)(?:/|\b)", text) \
+            or any(w == str(state) or w.startswith(str(state) + os.sep) for w in resolved_words(command, cwd)):
         return "agent, Claude, git or CI settings"
-    home = str(Path(os.path.realpath(Path.home())))
+    homes = {os.path.realpath(home) for home in (Path.home(), home_dir())}
     path = next((str(tool_input[k]) for k in (*FILE_TOOLS.values(), "path") if tool_input.get(k)), None)
     real = os.path.realpath(os.path.join(cwd, path)) if path else None
-    if (real and os.path.dirname(real) == home and os.path.basename(real).startswith(".")) or re.search(
-            r"(?:~|\$HOME|" + re.escape(home) + r")/\.[^/\s'\"]+(?:\s|$|['\"])", command):
+    home_pattern = "|".join(["~", r"\$HOME", *(re.escape(h) for h in homes)])
+    if (real and os.path.dirname(real) in homes and os.path.basename(real).startswith(".")) or re.search(
+            r"(?:" + home_pattern + r")/\.[^/\s'\"]+(?:\s|$|['\"])", command):
         return "a dotfile in your home folder"
+    if tool_name in EDIT_TOOLS and real and build_file_reason(real):
+        return build_file_reason(real)
     if tool_name.startswith("mcp__") and MCP_SENDS.search(tool_name.rpartition("__")[2]):
-        return "an MCP tool that sends, shares, deletes or pays"
-    return ask_rule_reason(payload, command, prefixes, real)
+        return "an MCP tool that sends, shares, deletes, runs or pays"
+    return ask_rule_reason(payload, command, prefixes)
 
 
 # ---- hook modes ---------------------------------------------------------------------------------------------------
@@ -578,7 +886,8 @@ def request_label(payload, prefixes):
 
 
 def context(payload, prefixes, risk, shp, active):
-    """A pass-through output: a systemMessage with the context the owner needs, no decision."""
+    """A pass-through output: a systemMessage with the context the owner needs, no decision. The agent's own words
+    come last, quoted and on one line, so they cannot pass for one of the hook's fields."""
     tool_input = payload.get("tool_input") or {}
     role = str(payload.get("agent_type") or "").replace(FACTORY_PREFIX, "") or "main session"
     close = [(sum(shp.get(k) == v for k, v in meta["shape"].items()), meta) for meta in active.values()
@@ -589,9 +898,10 @@ def context(payload, prefixes, risk, shp, active):
         earlier = f"{describe(best['shape'])}, {time.strftime('%Y-%m-%d', time.localtime(best['first']))}"
     target = (shp or {}).get("target") or (shp or {}).get("folder") or (shp or {}).get("host") or "unknown"
     tail = f" Answering yes records shape {shape_id(shp)}; revoke with approvals-ledger revoke {shape_id(shp)}." if shp else ""
-    message = (f"Software Factory approvals: {role} asks for {payload.get('tool_name')}: "
-               f"{request_label(payload, prefixes)[:TEXT_LIMIT]}. Why: {tool_input.get('description') or 'no reason given'}. "
-               f"Target: {target}. Risk: {risk}. Closest earlier yes: {earlier}.{tail}")
+    label = " ".join(request_label(payload, prefixes).split())[:TEXT_LIMIT]
+    said = " ".join(str(tool_input.get("description") or "no reason given").split()).replace('"', "'")[:150]
+    message = (f"Software Factory approvals: {role} asks for {payload.get('tool_name')}: {label}. "
+               f"Target: {target}. Risk: {risk}. Closest earlier yes: {earlier}.{tail} The agent wrote: \"{said}\"")
     return {"systemMessage": message[:MESSAGE_LIMIT]}
 
 
@@ -629,9 +939,10 @@ def decide(payload):
     return context(payload, prefixes, "new kind of request", shp, active)
 
 
-def consume_pending(path, key):
-    """Remove and return the fresh pending row with this key; older rows are dropped."""
-    with open(path, "r+") as handle:
+def consume_pending(path, key, everything=False):
+    """Remove and return the fresh pending row with this key (all of them when everything); older rows are dropped."""
+    check_entry(path, False)
+    with os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW), "r+") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         rows = []
         for line in handle.read().splitlines():
@@ -640,9 +951,9 @@ def consume_pending(path, key):
             except ValueError:
                 continue
         fresh = [r for r in rows if isinstance(r, dict) and time.time() - r.get("ts", 0) < PENDING_TTL]
-        hit = next((r for r in reversed(fresh) if r.get("key") == key), None)
-        if hit:
-            fresh.remove(hit)
+        hits = [r for r in fresh if r.get("key") == key]
+        hit = hits[-1] if hits else None
+        fresh = [r for r in fresh if r not in (hits if everything else hits[-1:])]
         handle.seek(0)
         handle.truncate()
         handle.write("".join(json.dumps(r) + "\n" for r in fresh))
@@ -652,7 +963,7 @@ def consume_pending(path, key):
 def record_ran(payload):
     """A tool ran after a pass-through: the owner said yes. Returns early, touching nothing, with no pending file."""
     path = pending_path(payload.get("session_id"))
-    if not path.exists():
+    if not os.path.lexists(path):
         return
     settings = read_settings()
     if not settings or not in_scope(payload, settings):
@@ -662,7 +973,18 @@ def record_ran(payload):
         log_event("approved", hit["shape"], payload, hit.get("text", ""))
 
 
+def clear_pending(payload):
+    """PreToolUse: forget a pending row for this exact input. Runs even when the feature is off or out of scope."""
+    path = pending_path(payload.get("session_id"))
+    if not os.path.lexists(path):
+        return
+    settings = read_settings(enabled_only=False) or {}
+    consume_pending(path, request_key(payload, tuple(settings.get("strip_prefixes") or ())), everything=True)
+
+
 def run_hook(mode):
+    global _hook_running
+    _hook_running = True
     try:
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict):
@@ -671,10 +993,14 @@ def run_hook(mode):
             out = decide(payload)
             if out:
                 print(json.dumps(out))
+        elif mode == "clear":
+            clear_pending(payload)
         else:
             record_ran(payload)
     except Exception:  # silence: the owner gets the stock prompt
         pass
+    finally:
+        _hook_running = False
 
 
 # ---- owner commands -------------------------------------------------------------------------------------------------
@@ -715,17 +1041,22 @@ def cmd_log(args):
 
 def cmd_on(args):
     folder = approvals_dir()
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_dirs(folder)
     settings = {"enabled": True, "scope": args.scope, "runner": args.runner, "strip_prefixes": args.strip_prefix}
-    (folder / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
-    os.chmod(folder / "settings.json", 0o600)
+    temp = folder / f".settings.{os.getpid()}.tmp"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(json.dumps(settings, indent=2) + "\n")
+    os.replace(temp, folder / "settings.json")
     print(f"approvals ledger on ({args.scope}, runner {args.runner})")
+    print("Also add the PreToolUse hook `approval_ledger.py clear` (empty matcher) to the same settings file.")
+    print("Not seen: ask rules passed with --settings. A WebFetch yes covers the whole host.")
     return 0
 
 
 def cmd_off(_):
     try:
-        (approvals_dir() / "settings.json").unlink()
+        os.unlink(approvals_dir() / "settings.json")  # never follows a link
     except FileNotFoundError:
         pass
     print("approvals ledger off")
@@ -782,11 +1113,15 @@ def build_parser():
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] in (["request"], ["ran"]):
+    if argv[:1] in (["request"], ["ran"], ["clear"]):
         run_hook(argv[0])
         return 0
     args = build_parser().parse_args(argv)
-    return args.run(args)
+    try:
+        return args.run(args)
+    except Unsafe as error:
+        print(error, file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
