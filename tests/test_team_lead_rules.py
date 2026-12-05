@@ -9,7 +9,7 @@ import re
 import unittest
 
 AGENT = Path(__file__).resolve().parents[1] / "plugin" / "agents" / "team-lead.md"
-LINES_BEFORE_THIS_CHANGE = 262
+LINES_BEFORE_THIS_CHANGE = 276  # re-baselined for the SRE dispatch section (T-010)
 MAX_GROWTH = 25
 
 
