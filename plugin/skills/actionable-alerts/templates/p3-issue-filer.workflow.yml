@@ -1,0 +1,44 @@
+# Example workflow for the P3 issue filer. Copy it to .github/workflows/ and the script to scripts/.
+# Set the repository variables WIF_PROVIDER, P3_FILER_SA, P3_SUBSCRIPTION and ALERT_SCOPE_SUFFIX.
+# IAM rules for the topic, the subscription and the identity pool are in the script header.
+name: p3-issue-filer
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  contents: read
+
+concurrency:
+  group: p3-issue-filer
+  cancel-in-progress: false
+
+jobs:
+  file-p3-issues:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Google sign-in through workload identity federation needs the OIDC token. This is the one
+    # permission added to the two above, and only on this job.
+    permissions:
+      issues: write
+      contents: read
+      id-token: write
+    steps:
+      # Pin each action to a full commit SHA in your repo.
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.P3_FILER_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: File P3 issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          P3_REPO: ${{ github.repository }}
+          P3_SUBSCRIPTION: ${{ vars.P3_SUBSCRIPTION }}
+          P3_FILER_LOGIN: app/github-actions
+          ALERT_SCOPE_SUFFIX: ${{ vars.ALERT_SCOPE_SUFFIX }}
+        run: bash scripts/p3-issue-filer-gcp.sh
