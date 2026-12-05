@@ -1,21 +1,26 @@
 """Tests for scripts/review-route (stdin JSON mode and a real git repo)."""
 
+import importlib.machinery
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
+import types
 import unittest
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "plugin" / "scripts" / "review-route"
 
 
-def route_json(changes=None, raw=None, facts=os.devnull):
+def route_json(changes=None, raw=None, facts=os.devnull, alerts_config="/nonexistent/alerts-config.json"):
     data = raw if raw is not None else json.dumps({"changes": changes})
-    result = subprocess.run([sys.executable, str(SCRIPT), "--changes-json", "--facts", facts], input=data,
-                            capture_output=True, text=True)
+    result = subprocess.run([sys.executable, str(SCRIPT), "--changes-json", "--facts", facts,
+                             "--alerts-config", alerts_config], input=data, capture_output=True, text=True,
+                            timeout=30)  # a hang is a failure, not a stuck suite
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
@@ -166,7 +171,8 @@ class ReviewRouteTests(unittest.TestCase):
     def test_default_roster_is_lean(self):
         out = route_json([{"path": "web/src/components/Card.tsx", "added": ["<div/>"]},
                           {"path": "infra/main.tf", "added": ["x = 1"]}])
-        self.assertEqual(out["roster"], {"security": "per-epic", "ux": "per-epic", "finops": "off", "devops": "per-epic"})
+        self.assertEqual(out["roster"], {"security": "per-epic", "ux": "per-epic", "finops": "off", "devops": "per-epic",
+                                         "sre": "per-task"})
         self.assertEqual(required(out), {"architect", "test"})
         self.assertEqual(out["reviewers"]["ux"], "epic-end")
         self.assertEqual(out["reviewers"]["devops"], "epic-end")
@@ -181,6 +187,203 @@ class ReviewRouteTests(unittest.TestCase):
             self.assertEqual(set(out["reviewers"].values()), {"required"}, raw)
             self.assertEqual(out["depth"], "deep")
             self.assertTrue(out["reasons"][0].startswith("unresolved: "))
+
+
+class ReviewRouteSreTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.dir = Path(self.temp.name)
+
+    def config(self, content):
+        path = self.dir / "config.json"
+        path.write_text(content if isinstance(content, str) else json.dumps(content))
+        return str(path)
+
+    def facts(self, line):
+        path = self.dir / "project-facts.md"
+        path.write_text(line + "\n")
+        return str(path)
+
+    def sre(self, change, **kwargs):
+        return route_json([change], **kwargs)["reviewers"]["sre"]
+
+    def test_alert_resource_lines_make_sre_required(self):
+        lines = ['resource "google_monitoring_alert_policy" "cpu" {', 'resource "google_billing_budget" "b" {',
+                 'resource "google_logging_metric" "m" {', "  - alert: HighErrorRate",
+                 'resource "aws_cloudwatch_metric_alarm" "a" {']
+        for line in lines:
+            for side in ("added", "removed"):
+                self.assertEqual(self.sre({"path": "infra/alerts.tf", side: [line]}), "required", (side, line))
+
+    def test_in_place_edit_fields_make_sre_required(self):
+        lines = ["threshold_value = 5", "condition_threshold {", "notification_channels = [local.p2]",
+                 "alert_strategy {", "notification_rate_limit {", 'display_name = "[P2] Checkout errors"']
+        for line in lines:
+            self.assertEqual(self.sre({"path": "src/x.txt", "removed": [line], "added": [line + " "]}), "required", line)
+
+    def test_alert_paths_make_sre_required(self):
+        out = route_json([{"path": "docs/operations/alerts/alerts.md", "added": ["x"]}])
+        self.assertEqual(out["reviewers"]["sre"], "required")
+        self.assertIn("sre: docs/operations/alerts/alerts.md", out["reasons"])
+
+    def test_config_route_patterns_make_sre_required(self):
+        config = self.config({"version": 1, "route": {"paths": [r"^ops/pager/"], "lines": [r"LOG_MARKER_\d+"]}})
+        self.assertEqual(self.sre({"path": "ops/pager/a.yaml", "added": ["x"]}, alerts_config=config), "required")
+        self.assertEqual(self.sre({"path": "src/a.py", "added": ["LOG_MARKER_7"]}, alerts_config=config), "required")
+        self.assertEqual(self.sre({"path": "src/a.py", "added": ["other"]}, alerts_config=config), "optional")
+
+    def test_no_alert_content_leaves_sre_optional_and_roster_moves_it(self):
+        change = {"path": "src/util.py", "added": ["x = 1"]}
+        self.assertEqual(self.sre(change), "optional")
+        self.assertEqual(self.sre(change, facts=self.facts("- Team: sre=off")), "off")
+        alert = {"path": "docs/operations/alerts/a.md", "added": ["x"]}
+        self.assertEqual(self.sre(alert, facts=self.facts("- Team: sre=off")), "off")
+        self.assertEqual(self.sre(alert, facts=self.facts("- Team: sre=per-epic")), "epic-end")
+        self.assertEqual(self.sre(alert, facts=self.facts("- Team: sre=per-task")), "required")
+
+    def test_invalid_config_never_crashes_and_fails_toward_review(self):
+        alert = {"path": "infra/a.tf", "added": ['resource "google_billing_budget" "b" {']}
+        plain = {"path": "src/a.py", "added": ["aaa"]}
+        configs = {
+            "bad regex": {"route": {"lines": ["(unclosed"]}},
+            "over 200 chars": {"route": {"lines": ["a" * 201]}},
+            "non-list paths": {"route": {"paths": "docs/"}},
+            "non-list lines": {"route": {"lines": {"a": 1}}},
+            "non-string pattern": {"route": {"lines": [5]}},
+            "route not an object": {"route": []},
+            "invalid json": "{not json",
+            "json not an object": "[]",
+            "repeat count over the engine limit": {"route": {"lines": ["a{99999999999}"]}},
+        }
+        for name, content in configs.items():
+            with self.subTest(name):
+                path = self.config(content)
+                for change in (alert, plain):
+                    out = route_json([change], alerts_config=path)
+                    self.assertEqual(out["reviewers"]["sre"], "required")
+                    self.assertTrue(any(r.startswith("sre: alerts config invalid: ") for r in out["reasons"]))
+                off = route_json([plain], facts=self.facts("- Team: sre=off"), alerts_config=path)
+                self.assertEqual(off["reviewers"]["sre"], "off")
+                epic = route_json([plain], facts=self.facts("- Team: sre=per-epic"), alerts_config=path)
+                self.assertEqual(epic["reviewers"]["sre"], "epic-end")
+
+    def test_config_that_is_a_symlink_or_over_64_kb_is_invalid_and_never_opened(self):
+        plain = {"path": "src/a.py", "added": ["aaa"]}
+        target = self.dir / "target.json"
+        target.write_text("{}")
+        link = self.dir / "link.json"
+        link.symlink_to(target)
+        big = self.config('{"route": {"lines": []}, "pad": "' + "x" * 70000 + '"}')
+        for name, path in (("symlink", str(link)), ("over 64 KB", big)):
+            with self.subTest(name):
+                out = route_json([plain], alerts_config=path)
+                self.assertEqual(out["reviewers"]["sre"], "required")
+                self.assertTrue(any(r.startswith("sre: alerts config invalid: ") for r in out["reasons"]))
+
+    def test_catastrophic_config_regex_returns_within_the_budget_and_requires_sre(self):
+        config = self.config({"route": {"lines": ["(a+)+$"], "paths": ["^(a+)+$"]}})
+        hostile = [{"path": "a" * 40 + "!", "added": ["a" * 40 + "!"]}]
+        started = time.monotonic()
+        out = route_json(hostile, alerts_config=config)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(out["reviewers"]["sre"], "required")
+        self.assertIn("sre: alerts config regex timed out", out["reasons"])
+        off = route_json(hostile, facts=self.facts("- Team: sre=off"), alerts_config=config)
+        self.assertEqual(off["reviewers"]["sre"], "off")
+
+    def test_built_in_prometheus_rule_is_linear_on_blank_lines(self):
+        started = time.monotonic()
+        out = route_json([{"path": "notes.txt", "added": [""] * 200000}])
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(out["reviewers"]["sre"], "optional")
+
+    def test_empty_alerts_config_value_is_a_usage_error(self):
+        for args in (["--alerts-config"], ["--alerts-config", ""]):
+            with self.subTest(args):
+                result = subprocess.run([sys.executable, str(SCRIPT), "--changes-json", *args], input="{}",
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr.count("\n"), 1)
+
+    def test_alert_lint_directory_and_underscore_forms_are_hard_security_triggers(self):
+        facts = self.facts("- Team: security=per-epic")
+        for path in ("plugin/scripts/alert-lint/check.py", "tools/alert_lint.py", "alert_lint/rules.py"):
+            with self.subTest(path):
+                out = route_json([{"path": path, "added": ["x"]}], facts=facts)
+                self.assertEqual(out["reviewers"]["security"], "required")
+
+    def test_renaming_or_deleting_the_lint_config_is_a_hard_security_trigger(self):
+        facts = self.facts("- Team: security=per-epic")
+        config = "docs/operations/alerts/config.json"
+        cases = {"rename": {"path": "docs/operations/alerts/other.json", "old_path": config, "added": [], "removed": []},
+                 "delete": {"path": config, "removed": ["{}"]}}
+        for name, change in cases.items():
+            with self.subTest(name):
+                out = route_json([change], facts=facts)
+                self.assertEqual(out["reviewers"]["security"], "required")
+                self.assertIn(f"security: {config}", out["reasons"])
+
+    def test_missing_config_keeps_built_in_triggers_and_adds_no_review(self):
+        absent = str(self.dir / "absent.json")
+        alert = {"path": "infra/a.tf", "added": ['resource "google_billing_budget" "b" {']}
+        self.assertEqual(self.sre(alert, alerts_config=absent), "required")
+        out = route_json([{"path": "src/a.py", "added": ["aaa"]}], alerts_config=absent)
+        self.assertEqual(out["reviewers"]["sre"], "optional")
+        self.assertEqual(out["reasons"], [])
+
+    def test_config_without_route_block_is_valid(self):
+        out = route_json([{"path": "src/a.py", "added": ["aaa"]}], alerts_config=self.config({"version": 1}))
+        self.assertEqual(out["reviewers"]["sre"], "optional")
+
+    def test_config_regex_sees_only_the_first_2000_characters_of_a_line(self):
+        config = self.config({"route": {"lines": ["MARK"]}})
+        self.assertEqual(self.sre({"path": "a.py", "added": ["x" * 2000 + "MARK"]}, alerts_config=config), "optional")
+
+    def test_config_regex_sees_only_the_first_2000_characters_of_a_path(self):
+        config = self.config({"route": {"paths": ["MARK$"]}})
+        self.assertEqual(self.sre({"path": "x" * 2000 + "MARK", "added": ["x"]}, alerts_config=config), "optional")
+        self.assertEqual(self.sre({"path": "MARK", "added": ["x"]}, alerts_config=config), "required")
+
+    def test_config_in_the_diff_in_json_mode_runs_built_in_triggers_only(self):
+        config = self.dir / "docs" / "operations" / "alerts" / "config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"route": {"lines": ["WORKTREE_MARK"]}}))
+        changes = [{"path": "docs/operations/alerts/config.json", "added": ["{}"]},
+                   {"path": "src/a.py", "added": ["WORKTREE_MARK = 1"]}]
+        result = subprocess.run([sys.executable, str(SCRIPT), "--changes-json", "--facts", os.devnull],
+                                input=json.dumps({"changes": changes}), cwd=self.dir, capture_output=True,
+                                text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("sre: src/a.py", json.loads(result.stdout)["reasons"])
+
+    def test_deep_json_under_the_size_cap_fails_toward_review_without_a_crash(self):
+        text = "[" * 32000 + "]" * 32000  # 64000 bytes: passes the size guard and reaches json.loads
+        self.assertLess(len(text), 64 * 1024)
+        out = route_json([{"path": "src/a.py", "added": ["x"]}], alerts_config=self.config(text))
+        self.assertEqual(out["reviewers"]["sre"], "required")
+        self.assertTrue(any(r.startswith("sre: alerts config invalid: ") for r in out["reasons"]))
+
+    def test_recursion_error_while_parsing_the_config_fails_toward_review(self):
+        # Newer Pythons parse 64 KB of nesting without RecursionError, so raise it where older ones do.
+        module = types.ModuleType("review_route")
+        loader = importlib.machinery.SourceFileLoader("review_route", str(SCRIPT))
+        loader.exec_module(module)
+        with mock.patch.object(module.json, "loads", side_effect=RecursionError):
+            self.assertEqual(module.parse_alert_routes("[[[["),
+                             ([], [], ["unreadable (RecursionError)"]))
+
+    def test_lint_config_allowlist_and_script_are_hard_security_triggers(self):
+        facts = self.facts("- Team: security=per-epic")
+        paths = ("docs/operations/alerts/config.json", "docs/operations/alerts/lint-allowlist.txt",
+                 "plugin/scripts/alert-lint", "scripts/alert-lint.py", "alert-lint")
+        for path in paths:
+            out = route_json([{"path": path, "added": ["x"]}], facts=facts)
+            self.assertEqual(out["reviewers"]["security"], "required", path)
+            self.assertIn(f"security: {path}", out["reasons"])
+        out = route_json([{"path": "tests/test_alert_lint.py", "added": ["x"]}], facts=facts)
+        self.assertEqual(out["reviewers"]["security"], "optional")
 
 
 class ReviewRouteGitTests(unittest.TestCase):
@@ -229,6 +432,78 @@ class ReviewRouteGitTests(unittest.TestCase):
         out = self.route("no-such-branch")
         self.assertEqual(set(out["reviewers"].values()), {"required"})
         self.assertEqual(out["depth"], "deep")
+
+    def commit_config_on_main(self, config, relpath="docs/operations/alerts/config.json"):
+        self.git("checkout", "-q", "main")
+        target = self.repo / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(config))
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "alerts config")
+        self.git("checkout", "-q", "feature")
+        self.git("merge", "-q", "main")
+
+    def test_default_config_path_supplies_the_route_patterns(self):
+        self.commit_config_on_main({"version": 1, "route": {"paths": ["^ops/pager/"], "lines": ["PAGE_MARK"]}})
+        (self.repo / "ops" / "pager").mkdir(parents=True)
+        (self.repo / "ops" / "pager" / "a.yaml").write_text("x: 1\n")
+        (self.repo / "src" / "m.py").write_text("PAGE_MARK = 1\n")
+        out = self.route()
+        self.assertIn("sre: ops/pager/a.yaml", out["reasons"])
+        self.assertIn("sre: src/m.py", out["reasons"])
+
+    def test_config_edited_in_the_diff_is_read_from_the_merge_base(self):
+        self.commit_config_on_main({"route": {"lines": ["BASE_MARK"]}})
+        config = self.repo / "docs" / "operations" / "alerts" / "config.json"
+        config.write_text(json.dumps({"route": {"lines": ["(a+)+$"]}}))
+        (self.repo / "src" / "m.py").write_text("BASE_MARK = 1\n")
+        (self.repo / "src" / "hostile.py").write_text("a" * 40 + "!\n")
+        started = time.monotonic()
+        out = self.route()
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIn("sre: src/m.py", out["reasons"])  # the base pattern ran
+        self.assertNotIn("sre: src/hostile.py", out["reasons"])  # the PR's own pattern did not
+        self.assertNotIn("sre: alerts config regex timed out", out["reasons"])
+        self.assertEqual(out["reviewers"]["security"], "required")
+
+    def test_committed_config_edit_is_read_from_the_merge_base_not_head(self):
+        self.commit_config_on_main({"route": {"lines": ["BASE_MARK"]}})
+        config = self.repo / "docs" / "operations" / "alerts" / "config.json"
+        config.write_text(json.dumps({"route": {"lines": ["HEAD_MARK"]}}))
+        (self.repo / "src" / "head.py").write_text("HEAD_MARK = 1\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "pr edits the alerts config")
+        (self.repo / "src" / "m.py").write_text("BASE_MARK = 1\n")
+        config.write_text(json.dumps({"route": {"lines": ["WORKTREE_MARK"]}}))
+        (self.repo / "src" / "worktree.py").write_text("WORKTREE_MARK = 1\n")
+        out = self.route("main")
+        self.assertIn("sre: src/m.py", out["reasons"])
+        self.assertNotIn("sre: src/head.py", out["reasons"])
+        self.assertNotIn("sre: src/worktree.py", out["reasons"])
+
+    def test_oversize_base_config_edited_in_the_diff_is_invalid(self):
+        self.commit_config_on_main({"route": {"lines": []}, "pad": "x" * 70000})
+        config = self.repo / "docs" / "operations" / "alerts" / "config.json"
+        config.write_text("{}")
+        out = self.route()
+        self.assertTrue(any(r.startswith("sre: alerts config invalid: larger than") for r in out["reasons"]))
+        self.assertEqual(out["reviewers"]["sre"], "required")
+
+    def test_config_new_in_the_diff_has_no_base_and_adds_only_built_ins(self):
+        config = self.repo / "docs" / "operations" / "alerts" / "config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"route": {"lines": ["(a+)+$"]}}))
+        (self.repo / "src" / "hostile.py").write_text("a" * 40 + "!\n")
+        out = self.route()
+        self.assertNotIn("sre: src/hostile.py", out["reasons"])
+        self.assertEqual(out["reviewers"]["security"], "required")
+
+    def test_configured_alerts_config_path_is_a_hard_security_trigger(self):
+        (self.repo / "ops").mkdir()
+        (self.repo / "ops" / "custom.json").write_text("{}")
+        out = self.route("--alerts-config", "ops/custom.json")
+        self.assertIn("security: ops/custom.json", out["reasons"])
+        self.assertEqual(out["reviewers"]["security"], "required")
 
     def test_is_executable(self):
         self.assertTrue(os.access(SCRIPT, os.X_OK))
