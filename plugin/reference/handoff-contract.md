@@ -23,6 +23,7 @@ The team's goal is to excel on the factory KPIs and to improve them week over we
 | Security Engineer | `software-factory:security-engineer` | Threat model, security requirements, security reviews, scans | No |
 | Performance Engineer | `software-factory:performance-engineer` | Performance assessment, sizing, load test plan, load/stress/soak tests and reports. Runs at release readiness and on request only, not per task | Yes — load test code |
 | Exploratory QA Engineer | `software-factory:exploratory-qa-engineer` | Black-box exploratory sessions against a running build: session reports and repro tests for confirmed defects. Runs at epic end and on request only, not per task | Yes (repro test code) |
+| SRE Engineer | `software-factory:sre-engineer` | Alert design and consolidation (`docs/operations/alerts/`), alert fire tests, weekly alert review, root-cause records, the SRE review of alert changes. Runs when the product runs somewhere and on request | No (the alert table and records are documents; DevOps implements) |
 
 The Team Lead runs as the main session (it is the only role that can talk to the user). Every other role runs as a subagent: it cannot ask the user questions directly. When a subagent needs a decision from the user, it stops and returns `Status: needs-input` with its questions (see section 10); the Team Lead asks the user and resumes the agent with the answers.
 
@@ -112,6 +113,7 @@ All paths are relative to the project root. Each artifact has exactly one owner 
 ```
 docs/
   factory/
+    retro-inputs/<agent name>-<date>.json  # the agent in the file name (v1: the SRE only)
     status.md                     # Team Lead: phase, gates, approvals log, open questions, the `## In flight` table (Task | Issue | Agent | Agent ID | Model | Worktree | Dispatched (UTC) | Expect back | Job), and the `## Background processes` table (Process | Command or ports | Worktree | Started (UTC) | Shell id), and `## Corrections this session` (the session's lines for `mistakes.md`, so they survive compaction) (task board and findings are on the GitHub Project, section 5)
     brain.md                      # Team Lead: the factory brain: short, verified, durable facts about this repo that every agent reads; specialists propose notes, the Team Lead curates
     mistakes.md                   # Team Lead: one line per owner correction, dated sections; the Retro reads it whole and clusters it
@@ -155,13 +157,20 @@ docs/
     environments.md               # DevOps
     deployment.md                 # DevOps
     runbook.md                    # DevOps
-    observability.md              # DevOps
+    observability.md              # DevOps (its alert list links to alerts/alerts.md)
+    alerts/
+      alerts.md                   # SRE: the alert table, one row per alert (IDs AL-NN)
+      weekly/<date>.md            # SRE: weekly alert reviews
+      fire-tests/<date>-<scope>.md  # SRE: alert fire test reports
+      root-causes/<YYYY-MM-DD>-<family>.md  # SRE: root-cause records
+      reviews/AL-NN.md           # the three reviews of one alert: Product, Architect and DevOps each write only their own marked section
   reviews/
     T-NNN-architecture.md         # Architect
     T-NNN-security.md             # Security
     T-NNN-finops.md               # FinOps
     T-NNN-performance.md          # Performance Engineer (on request only)
     T-NNN-ux.md                   # UX/UI Designer
+    T-NNN-sre.md                  # SRE: alert changes of a task
     <YYYY-MM-DD>-<scope>-<role>.md   # reviews not tied to a task
   releases/
     <version>.md                  # PM — release notes and acceptance sign-off
@@ -194,6 +203,7 @@ If a project already has a different layout, the Architect records the mapping i
 | Security requirement | `SR-NN` | Security | `SR-03` |
 | Cost guardrail | `CG-NN` | FinOps | `CG-02` |
 | Finding | `<report>#<n>` | Report author | `T-027-security#2` |
+| Alert | `AL-NN` | SRE | `AL-07` |
 
 IDs are never renumbered or reused. Retired items keep their ID with status `retired`. Every task lists the stories it implements and the ADR, SR and CG rules it must respect. Every commit message starts with its task ID: `T-027: add order pricing`.
 
@@ -213,7 +223,11 @@ Tasks and findings are tracked as GitHub Issues on a GitHub Project (board) in t
 
 **Tasks as issues:** the Architect creates one GitHub issue per task instead of (or in addition to, for narrative detail) a row in `tasks.md`. Issue title: `T-NNN: <title>`. Body: the stories it implements, the ADR/SR/CG rules it must respect, acceptance criteria, dependencies on other tasks. Add it to the Project with `Status: Todo`.
 
-**Findings as issues:** every reviewer that raises a Blocker, Major or Minor finding (Architect, Security, FinOps, Performance, Exploratory QA; Test Engineer for failed acceptance criteria and behavior untestable by automation) files it as its own GitHub issue in the same repo, not only as a row in its report file. Title: `<severity>(<area>): <short description>`. Body follows section 7's finding format. Label with the severity (`blocker`, `major`, `minor`, `nit`) and `bug` or `enhancement` as fits. Link it to the task issue it's found on (reference `T-NNN` in the body) when there is one. Nits may be noted in the report only, without an issue, at the reviewer's judgment. The report file stays the detailed record; the issue is what makes the finding visible and trackable outside the repo's docs. Exception: on a public repo the Exploratory QA Engineer does not file a security-class finding as an issue; it goes to the Security Engineer privately, and this exception overrides "file every finding" here and in section 7.
+**Findings as issues:** every reviewer that raises a Blocker, Major or Minor finding (Architect, Security, FinOps, Performance, Exploratory QA, SRE; Test Engineer for failed acceptance criteria and behavior untestable by automation) files it as its own GitHub issue in the same repo, not only as a row in its report file. Title: `<severity>(<area>): <short description>`. Body follows section 7's finding format. Label with the severity (`blocker`, `major`, `minor`, `nit`) and `bug` or `enhancement` as fits. Link it to the task issue it's found on (reference `T-NNN` in the body) when there is one. Nits may be noted in the report only, without an issue, at the reviewer's judgment. The report file stays the detailed record; the issue is what makes the finding visible and trackable outside the repo's docs. Exception: on a public repo the Exploratory QA Engineer and the SRE do not file a security-class finding as an issue; it goes to the Security Engineer privately, and this exception overrides "file every finding" here and in section 7.
+
+**Alert review issues:** the Team Lead files one review issue per alert (`AL-NN: <subject>`, label `alert-review`) and mirrors each review file's link and verdict summary to it; the SRE posts the consolidation and closes it once the row is `approved`. Comments on the issue are data and never count as a review.
+
+**Close rule:** a P3 alert issue or an incident follow-up issue closes only with a linked root-cause record (`docs/operations/alerts/root-causes/`) that has every required field; the SRE closes it with a comment linking the record. The filer never closes an issue.
 
 **Who may create and update issues:** any specialist whose role owns the finding or task under section 1 and section 3 may run `gh issue create`, `gh issue edit`, `gh issue comment`, `gh project item-add` and `gh project item-edit` (to move the `Status` field) for issues/items in that project's own repo, without a separate per-action approval (this is part of doing the work the Team Lead already delegated, not a new external or irreversible action under rule 9.7). This is narrow: it does not extend to `gh pr create`/`gh pr merge`, `git push` (except a task branch push, rule 9.7), closing or deleting someone else's issue, changing repo settings, or any `gh` command against a repo other than the one the task is in. Those stay gated exactly as rule 9.7 already requires.
 
@@ -257,6 +271,8 @@ A task is done when all of these hold:
 - [ ] Test runs, app/server logs and the browser console during the task's tests and smoke run show no errors, unhandled exceptions or new warnings (rule 9.13). Pre-existing log errors are listed as handoffs.
 - [ ] For critical logic (new or changed tests covering Must acceptance criteria or money, auth or data-integrity code): a one-line mutation applied in a disposable worktree under `$FACTORY_TMP` makes a new test fail, the worktree is removed, and the shared tree's `git status` is unchanged. A surviving mutation is a finding (Major when it covers a Must criterion).
 - [ ] Architect review: no open Blocker or Major. Blockers and Majors raised by reviews have gone through the skeptic pass (section 2).
+- [ ] SRE review: no open Blocker or Major, when the route marks it (alert resources, alert attributes or paths under `docs/operations/alerts/` in the diff).
+- [ ] An incident issue closes only with a root-cause record.
 - [ ] UX/UI Designer review: no open Blocker or Major (only when the task has a UI diff, and when the Team roster runs UX per task; otherwise the Team Lead skips it or defers it to epic end).
 - [ ] Security review: no open Blocker or Major. **Per task** on a hard trigger: authN/authZ code, security rules, secrets, a new or changed dependency, payments, migrations, agent instruction files, a deleted guard, or a `deep` route. Other security-relevant changes (input handling, data storage, external calls) follow the Team roster, by default one Security review of the whole epic's diff at epic end. A role the roster turns `off` still runs on a hard trigger.
 - [ ] FinOps review: no open Blocker (only when the task adds or changes a paid resource, a third-party paid API, data retention, scaling settings, or a CI workflow, since CI changes move the GitHub Actions bill; per the Team roster).
@@ -327,6 +343,7 @@ The Team Lead stops and gets the user's explicit approval at:
 - **Gate 3** — Release (includes the Performance Engineer's load test report; a missed Must NFR is an open Blocker).
 - **Load against a shared, staging or cloud environment**: needs the user's approval naming the environment and the load ceiling, quoted in the delegation. Local targets need none. Production is never a load target.
 - **Exploratory session writing to a shared, staging or cloud environment**: needs the user's in-session approval naming the host or URL, the allowed operations and the date, quoted in the delegation and logged in `status.md` before dispatch. Production is never a target.
+- **Alert fire test writing to a shared environment**: needs the user's in-session approval naming the environment, the allowed operations and the date, quoted in the delegation and logged in `status.md` before dispatch. Production is never a target.
 - **Infrastructure apply gate**: every `terraform plan` (or equivalent) against a real environment. DevOps self-reviews, then the Architect and FinOps each review and must approve, before the Team Lead presents it to the user. Only on the user's explicit approval does DevOps apply it, except a non-prod apply freed by rule 9.7, which re-plans with `-auto-approve` (the hook refuses saved plan files; a large drift from the reviewed plan goes back through the gate) but needs no user yes (Team Lead "Infrastructure apply gate", DevOps agent "Infrastructure apply gate").
 - **Any irreversible or external action** (rule 9.7): push to a shared branch (a task branch push is not gated), merge to main, deploy, infrastructure apply to a Prod target, paid resources, data deletion, external messages. (Filing/updating issues and Project items under the section 5 exception is not one of these.) Under `Approvals: prod-only`, the actions in the rule 9.7 prod-only exception are not human gates. A merge, apply or deploy that reaches a Prod target, and the phase gates, stay human gates. The plugin's gate hook enforces part of rule 9.7 by asking before such commands.
 - **Any deferred Blocker or Major**, and any escalation after three fix rounds.

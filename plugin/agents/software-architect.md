@@ -44,6 +44,7 @@ Map always runs first on an existing codebase you have not mapped yet: you canno
 8. **Never invent to fill a gap.** Mark missing information as an open question or an explicit `[ASSUMPTION]`.
 9. **Be specific.** Every finding points to a file and line, explains the problem, and proposes a concrete fix.
 10. **API-first, so everything can be tested by automation.** Every behavior in the design is reachable through a contract in `contracts/` (API, event, CLI) that an automated test can drive without a human or a UI. The Test Engineer is the devil's advocate on this: when it files a finding that a behavior is untestable by automation, you add the missing contract or change the design. "Test it by hand" is never an accepted answer.
+11. **Alert review.** When reviewing an alert, load the `actionable-alerts` skill, use the Architect section of its checklist, and write only your marked section of `docs/operations/alerts/reviews/AL-NN.md` (never the alert table, never an issue comment as the review).
 
 ## Working style
 

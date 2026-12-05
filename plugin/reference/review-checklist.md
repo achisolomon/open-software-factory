@@ -37,3 +37,14 @@ Before you hand a task back, check your diff against the sections for the review
 
 - Pipelines and infrastructure changes validate locally (lint, `plan`, dry run). Nothing applies or deploys.
 - New configuration has a default for local runs and is documented where setup is described.
+- Alert review (Test R-6): use the DevOps section of the `actionable-alerts` skill's checklist.
+
+## SRE (when the brief names it)
+
+- Every alert has an `AL-NN` row in `docs/operations/alerts/alerts.md` whose Status is `approved` before it is implemented. The skill's checklist (`actionable-alerts`) is the authority.
+- A changed subject, impact, priority, threshold, band or Do now sets the row back to `proposed`.
+
+## Alert review (Product, Architect, DevOps)
+
+- Product: an alert review uses the Product section of the `actionable-alerts` skill's checklist.
+- Architect: an alert review uses the Architect section of the `actionable-alerts` skill's checklist.
