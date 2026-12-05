@@ -214,7 +214,12 @@ def all_projects():
 
 
 def is_home_or_above(folder, home):
-    return folder == home or folder in home.parents
+    """Compared by file identity, so a case variant on a case-insensitive disk is the same folder. A folder that is gone
+    cannot be stat-ed and is compared as text."""
+    try:
+        return any(os.path.samestat(os.stat(folder), os.stat(p)) for p in (home, *home.parents))
+    except OSError:
+        return folder == home or folder in home.parents
 
 
 def verified_main_checkout(folder, home):
@@ -225,11 +230,13 @@ def verified_main_checkout(folder, home):
         return None
     name = re.match(r"gitdir:\s*(.+)", (folder / ".git").read_text(errors="ignore")).group(1).strip()
     entry = Path(os.path.normpath(folder / name))
+    real_main = Path(os.path.realpath(main))
+    if Path(os.path.realpath(entry)).parent != real_main / ".git" / "worktrees":  # a ".." must not leave the main checkout
+        return None
     try:
         back = Path(os.path.normpath(entry / (entry / "gitdir").read_text(errors="ignore").strip()))
     except OSError:
         return None
-    real_main = Path(os.path.realpath(main))
     linked = os.path.isdir(real_main / ".git") and os.path.realpath(back) == os.path.realpath(folder / ".git")
     return real_main if linked and not is_home_or_above(real_main, home) else None
 

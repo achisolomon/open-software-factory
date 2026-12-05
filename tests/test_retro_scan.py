@@ -796,14 +796,48 @@ class PlainRepoTests(unittest.TestCase):
                            env=self.f.env(HOME=str(self.home)))  # launched inside a repo, which must not decide
         self.assertEqual(json.loads(r.stdout), [])
 
-    def test_a_dotfiles_repo_in_or_above_the_home_folder_is_never_a_project(self):
+    def sessions_in_home_and_a_plain_repo(self):
+        """Two sessions in home/proj and two in home, plus two in the plain repo: the control that proves the setting
+        is live (the state folder must sit outside every git tree, or retro-scan ignores the setting)."""
         self.setting("all")
-        (self.home / ".git").mkdir()
-        (self.f.base / ".git").mkdir()
         (self.home / "proj").mkdir()
-        for cwd in (self.home / "proj", self.home):
+        for cwd in (self.home / "proj", self.home, self.web):
             self.session(cwd)
             self.session(cwd)
+        return [r["project"] for r in self.due()]
+
+    def test_a_dotfiles_repo_in_the_home_folder_is_never_a_project(self):
+        (self.home / ".git").mkdir()
+        self.assertEqual(self.sessions_in_home_and_a_plain_repo(), [str(self.web)])
+
+    def test_a_repo_above_the_home_folder_is_never_a_project(self):
+        top = self.f.base / "top"
+        (top / ".git").mkdir(parents=True)
+        self.home = top / "home"
+        self.home.mkdir()
+        self.assertEqual(self.sessions_in_home_and_a_plain_repo(), [str(self.web)])
+
+    def test_a_case_variant_of_the_home_folder_is_still_the_home_folder(self):
+        variant = self.home.with_name("HOME")
+        if variant.exists() is False:
+            self.skipTest("case-sensitive file system")
+        (self.home / ".git").mkdir()
+        self.setting("all")
+        for cwd in (variant, variant / "proj"):
+            self.session(cwd)
+            self.session(cwd)
+        self.assertEqual(self.due(), [])
+
+    def test_a_gitdir_with_dotdot_cannot_leave_the_main_checkouts_worktrees_folder(self):
+        self.setting("all")
+        other = self.f.base / "other"
+        (other / ".git").mkdir(parents=True)
+        entry = self.f.base / "unpacked" / "e"
+        entry.mkdir(parents=True)
+        (entry / "gitdir").write_text(f"{self.f.base}/unpacked/.git\n")
+        (self.f.base / "unpacked" / ".git").write_text(f"gitdir: {other}/.git/worktrees/../../../unpacked/e\n")
+        self.session(self.f.base / "unpacked")
+        self.session(self.f.base / "unpacked")
         self.assertEqual(self.due(), [])
 
     def test_a_factory_project_inside_a_plain_repo_keeps_its_sessions(self):
