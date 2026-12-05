@@ -232,6 +232,7 @@ class EvalSuiteTests(unittest.TestCase):
         self.assertIn("Every row decided as a dashboard tile", criteria)
         self.assertIn("no customer loses anything", criteria)
         self.assertIn("no step to take", criteria)
+        self.assertIn("Tile rows are exempt from the subject and priority checks", " ".join(criteria.split()))
         tile_row = next(line for line in (SAMPLES / "sre-feature-alert-table-good.md").read_text().splitlines()
                         if re.search(r"\|\s*tile\s*\|", line))
         self.assertIn("No customer loses anything", tile_row)
@@ -244,9 +245,10 @@ class EvalSuiteTests(unittest.TestCase):
         block = standard[start:end]
         for value in ("keep", "tile", "merge", "retune", "delete", "new"):
             self.assertRegex(block, rf"- `{value}`: ")
-        self.assertIn("an alert that has not fired counts", block)
+        self.assertIn("an alert that has never fired meets this", block)
         self.assertIn("Never invent a replacement alert for noise", block)
         self.assertIn("A Decision is a proposal only", block)
+        self.assertIn("the owner decides disputes", block)
         agent = (ROOT / "plugin/agents/sre-engineer.md").read_text()
         self.assertRegex(agent, r"Decision \(keep, retune, merge, tile, delete, new; defined in `reference/standard\.md`, Decision values\)")
 

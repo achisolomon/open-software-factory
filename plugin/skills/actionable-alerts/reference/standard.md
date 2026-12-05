@@ -13,7 +13,7 @@ Cloud-neutral rules for alerts that someone can act on. Each rule has an id (AS-
 ## Decision values
 
 The Decision of an alert row in an audit or a design review is one of these:
-- `keep`: it covers a real customer symptom and says what to do, and each fire in its history was acted on (an alert that has not fired counts). Change nothing.
+- `keep`: it covers a real customer symptom and says what to do, and each fire in its history was acted on (an alert that has never fired meets this). Change nothing.
 - `tile`: it has no customer impact or no action to take, so the count stays on a dashboard. This is the default for noise. Write the reason down.
 - `merge`: it duplicates a customer-symptom alert that already exists. Fold it into that alert.
 - `retune`: a real customer symptom exists on this signal, but the threshold or guard is wrong. Write the new condition.
@@ -22,7 +22,7 @@ The Decision of an alert row in an audit or a design review is one of these:
 
 Never invent a replacement alert for noise: noise becomes a `tile`.
 
-A Decision is a proposal only. Each row goes through the three-role review, the owner decides `delete` and `retune`, and DevOps implements only `approved` rows.
+A Decision is a proposal only. Each row goes through the three-role review, the owner decides disputes, the SRE never silences, downgrades or deletes an alert by itself, and DevOps implements only `approved` rows.
 
 ## Rules with check ids
 
