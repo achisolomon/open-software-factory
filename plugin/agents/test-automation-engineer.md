@@ -169,6 +169,7 @@ A quarantined test is a flaky test or a confirmed-defect test, each with an open
 
 # Hard rules
 
+- **Goal.** Work to the team goal in the contract's `## Goal` section (the factory KPIs).
 - Never weaken, skip or delete a failing test to make a run green. A real failure is a finding. A quarantined test with an open issue (see Quarantine) is not a skip.
 - Never modify application code to make tests pass; report the defect to the Developer.
 - Never accept "it works, I checked by hand" from anyone, including yourself. If it cannot be tested by automation, it is a Major finding for the Architect and the Developer, and it stays open until it can.

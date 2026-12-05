@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""Daily retro meeting helper (RT-017). The launcher (retro-daily) holds the meeting; this script holds the data rules.
+
+  retro-meeting prepare --day D --meeting DIR --scan FILE... [--max-roles N]
+        write DIR/inputs/<role>.json for every role that joins, plus roles.json, kpis.json, judged.json, discussed.json
+  retro-meeting validate --role R --meeting DIR --reply FILE
+        check one role's reply (D-20); a good one goes to DIR/replies/<role>.json, a bad one is recorded as rejected
+  retro-meeting candidates --meeting DIR
+        keep at most 2 of the lead's overlay candidates (DIR/work/candidates.jsonl) in DIR/apply.jsonl (D-22)
+  retro-meeting assemble --day D --meeting DIR
+        write DIR/minutes.md, scrub it, store the commitments and set status.json (D-23)
+  retro-meeting status --meeting DIR [--set STATE [--reason WORD]]
+        print or set DIR/status.json
+
+A role reply is untrusted data: one JSON object with fixed keys, capped texts, a scorecard KPI and an expected move.
+Improvements and commitments live in kpi_store.py (D-21); the overlay is written only by `retro-check apply`.
+Stdlib only, Python 3.9+.
+"""
+
+import argparse
+import collections
+import datetime
+from importlib.machinery import SourceFileLoader
+import importlib.util
+import json
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import overlay  # noqa: E402
+import kpi_store  # noqa: E402
+import retro_kpi  # noqa: E402
+from retro_scrub import scrub_patterns, scrub_text  # noqa: E402
+
+MEETING_DIR = "_meeting"  # <state>/retros/<day>/_meeting/; the launcher skips folders that start with "_"
+REPORT_ONLY_DIR = "_meeting-report-only"  # the small meeting for repos that are not factory projects (D-2)
+MAX_ROLES = 8
+NOT_ROLES = ("retro", "triage-classifier")
+LEAD_ROLE = "team-lead"
+ROLE_NAME = re.compile(r"[a-z0-9-]{1,40}")
+REASON_KEY = ROLE_NAME  # a hook-block key in a role input: a short kebab word, else counted under OTHER_KEY
+EFFORTS = ("default", "unknown", "low", "medium", "high", "xhigh", "max")  # the effort words retro-scan can show
+OTHER_KEY = "other"
+INPUT_LIMIT = 6000  # bytes per role input
+CAPS = {"view": 300, "issue": 300, "text": 200, "id": 40, "overlay_text": 200}
+EXPECTED = ("down", "up", "hold")
+DID = ("yes", "no", "partly")
+MAX_KEPT = 10
+MAX_CANDIDATES = 2
+HORIZON_DAYS = 7
+STATES = ("running", "done", "partial", "failed", "not-held", "off")
+REASONS = ("scrub", "lead-failed", "lead-timeout", "run-error", "no-minutes", "no-roles", "no-projects", "disabled")
+UNHEARD = ("timeout", "error", "no-reply", "over-cap")  # fixed words for a role that did not speak
+DISCUSSED, ISSUES, IMPROVE = ("What was discussed", "What issues were found",
+                              "How the agents will improve for the next iteration")  # the owner's three questions
+
+
+class MeetingError(Exception):
+    pass
+
+
+def load_check():
+    """retro-check as a module (its file name has a dash): the one place that says what "improved" means."""
+    path = Path(__file__).with_name("retro-check")
+    spec = importlib.util.spec_from_loader("retro_check_for_meeting", SourceFileLoader("retro_check_for_meeting", str(path)))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def meeting_dir(state, day):
+    return state / overlay.RUNS_DIR / day / MEETING_DIR
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(overlay.read_text_safe(path))
+    except (OSError, ValueError):
+        return default
+
+
+def dump(data):
+    return json.dumps(data, ensure_ascii=False, indent=1) + "\n"
+
+
+def write_json(path, data):
+    overlay.write_text_safe(path, dump(data))
+
+
+# ---- status (D-23) ----
+
+def write_status(meeting, state, reason=None):
+    if state not in STATES or (reason is not None and reason not in REASONS):
+        raise MeetingError(f"unknown status {state!r} {reason!r}")
+    write_json(Path(meeting) / "status.json", {"state": state, "reason": reason})
+
+
+def read_status(meeting):
+    """{state, reason}; a missing or damaged file reads as running, which the digest refuses to build on."""
+    data = read_json(Path(meeting) / "status.json")
+    if isinstance(data, dict) and data.get("state") in STATES:
+        return {"state": data["state"], "reason": data.get("reason")}
+    return {"state": "running", "reason": None}
+
+
+# ---- who joins ----
+
+def pick_roles(tables, root, max_roles=MAX_ROLES):
+    """(heard, not_heard): the Team Lead, then the roles with a dispatch, most dispatches first, capped. The scan's
+    agentType is transcript data, so a name counts only when plugins/agents/<name>.md exists. [(role, reason)]."""
+    counts = collections.Counter()
+    for table in tables:
+        for role, row in table.items():
+            counts[role] += row.get("n", 0) if isinstance(row, dict) else 0
+    real = sorted((r for r in counts if counts[r] > 0 and r not in NOT_ROLES and r != LEAD_ROLE and ROLE_NAME.fullmatch(r)
+                   and (root / "agents" / f"{r}.md").is_file()), key=lambda r: (-counts[r], r))
+    lead = [LEAD_ROLE] if (root / "agents" / f"{LEAD_ROLE}.md").is_file() else []
+    return lead + real[:max_roles], [(r, "over-cap") for r in real[max_roles:]]
+
+
+def fold_keys(counts, known):
+    """{key: count} where a key that `known` does not accept is added up under "other", and a value that is not a count is
+    dropped. Scan keys come from transcript text: only fixed words reach a role's prompt (D-20, #461)."""
+    out = collections.Counter()
+    for key, value in (counts if isinstance(counts, dict) else {}).items():
+        if isinstance(value, int) and not isinstance(value, bool):
+            out[key if known(key) else OTHER_KEY] += value
+    return dict(out)
+
+
+def merge_dispatch(tables, role):
+    """One role's rows of all scans summed. shortcut: medians and p90 are n-weighted means, not recomputed from runs."""
+    rows = [t[role] for t in tables if isinstance(t.get(role), dict)]
+    n = sum(r.get("n", 0) for r in rows)
+    if not n:
+        return None
+    efforts = {}
+    for row in rows:
+        for level, e in (row.get("by_effort") or {}).items():
+            slot = efforts.setdefault(level if level in EFFORTS else OTHER_KEY, {"n": 0, "tokens": 0})
+            slot["n"] += e.get("n", 0)
+            slot["tokens"] += e.get("tokens", 0)
+    mean = {k: round(sum(r.get(k, 0) * r.get("n", 0) for r in rows) / n, 1)
+            for k in ("median_min", "p90_min", "calls_per", "errors_per")}
+    return {"n": n, **mean, "by_effort": efforts}
+
+
+# ---- inputs ----
+
+def flat(groups):
+    return {key: value for group in groups.values() for key, value in group.items()}
+
+
+def last_period(records, day):
+    """Groups of the newest day before `day` in the KPI store, or None."""
+    days = sorted({d for d in map(retro_kpi.day_of, records) if d and d < day})
+    return retro_kpi.aggregate(retro_kpi.day_rows(records, days[-1]))[0] if days else None
+
+
+def goal_line(root):
+    """The first sentence of the contract's Goal section (RT-016), or an empty string."""
+    try:
+        text = (root / "reference" / "handoff-contract.md").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    found = re.search(r"^## Goal\s*\n+(.+)", text, re.M)
+    return found.group(1).split(". ")[0].strip().rstrip(".")[: CAPS["view"] - 1] + "." if found else ""
+
+
+def outcome_of(check, baseline, now, expected):
+    """kept, missed or no data. One rule for "improved": retro-check's verdict_for (lower is better)."""
+    if baseline is None or now is None:
+        return "no data"
+    if expected == "hold":
+        return "kept" if now == baseline or check.verdict_for(baseline, now) == "kept" else "missed"
+    verdict = check.verdict_for(baseline, now) if expected == "down" else check.verdict_for(now, baseline)
+    return "kept" if verdict == "kept" else "missed"
+
+
+def judge(check, commitment, now_flat, today, verdicts):
+    """{outcome, close}: judge one open commitment. Inside its horizon it is `open, due <date>`. An overlay-linked one
+    takes the verdict retro-check already gave that entry. No data stays open one more horizon, then closes."""
+    start = datetime.date.fromisoformat(commitment["day"])
+    horizon = datetime.timedelta(days=commitment.get("horizon_days") or HORIZON_DAYS)
+    if today < start + horizon:
+        return {"outcome": f"open, due {start + horizon}", "close": False}
+    verdict = verdicts.get(commitment.get("overlay_id"))
+    if verdict:
+        outcome = {"kept": "kept", "reverted": "missed"}.get(verdict, "no data")
+    else:
+        outcome = outcome_of(check, commitment.get("baseline"), now_flat.get(commitment["kpi"]), commitment["expected"])
+    return {"outcome": outcome, "close": outcome != "no data" or today >= start + 2 * horizon}
+
+
+def overlay_verdicts():
+    """{entry id: latest verdict} from the history rows retro-check wrote."""
+    out = {}
+    for row in overlay.read_jsonl(overlay.history_file()):
+        for item in row.get("previous") or []:
+            if isinstance(item, dict) and item.get("id"):
+                out[item["id"]] = item.get("verdict")
+    return out
+
+
+def overlay_slice(role, verdicts):
+    rows = overlay.read_jsonl(overlay.overlay_file("entries")) + overlay.read_jsonl(overlay.overlay_file("pending"))
+    # Text goes out only for an entry the owner approved: a pending one is the lead's own words, not yet approved (D-20).
+    return [{"id": e.get("id"), "status": e.get("status", "pending"),
+             "text": str(e.get("text", ""))[: CAPS["overlay_text"]] if e.get("status") == "active" else "",
+             "verdict": verdicts.get(e.get("id"))} for e in rows if e.get("role") == role]
+
+
+def fit(data):
+    """Drop list items from the end of overlay, then commitments, until the input is under INPUT_LIMIT bytes."""
+    for key in ("overlay", "commitments"):
+        while len(dump(data).encode("utf-8")) > INPUT_LIMIT and data.get(key):
+            data[key].pop()
+    return data
+
+
+def top_hook_blocks(scans, limit=5):
+    total = collections.Counter()
+    for scan in scans:
+        total.update(fold_keys(scan.get("hook_blocks"), REASON_KEY.fullmatch))
+    return dict(total.most_common(limit))
+
+
+def scan_key(path):
+    """(day, slug) of a scan file <state>/retros/<day>/<slug>/<slug>.json."""
+    return Path(path).parent.parent.name, Path(path).parent.name
+
+
+def prepare(day, scan_paths, root, meeting, max_roles=MAX_ROLES, today=None):
+    """Write the meeting's inputs and return {heard, not_heard}. Closes nothing: assemble does, after the meeting held."""
+    today = today or datetime.date.fromisoformat(day)
+    scans = [s for s in (read_json(p) for p in scan_paths) if isinstance(s, dict)]
+    tables = [s.get("dispatches") if isinstance(s.get("dispatches"), dict) else {} for s in scans]
+    heard, not_heard = pick_roles(tables, root, max_roles)
+    groups, _whys = retro_kpi.aggregate([retro_kpi.groups_of(s) for s in scans])
+    last = last_period(list(kpi_store.read()), day)
+    now_flat, verdicts, check = flat(groups), overlay_verdicts(), load_check()
+    judged = [dict(c, **judge(check, c, now_flat, today, verdicts), now=now_flat.get(c["kpi"]))
+              for c in kpi_store.read_commitments(only_open=True)]
+    goal = goal_line(root)
+    for role in heard:
+        own = {"attention": groups["attention"], "corrections": groups["quality"].get("corrections"),
+               "hook_blocks": top_hook_blocks(scans)} if role == LEAD_ROLE else merge_dispatch(tables, role)
+        data = fit({"role": role, "day": day, "goal": goal, "kpis": {"this": groups, "last": last},
+                    "dispatch" if role != LEAD_ROLE else "team_lead": own,
+                    "overlay": overlay_slice(role, verdicts),
+                    "commitments": [{k: c[k] for k in ("id", "text", "kpi", "baseline", "expected", "outcome")}
+                                    for c in judged if c["role"] == role]})
+        write_json(Path(meeting) / "inputs" / f"{role}.json", data)
+    write_json(Path(meeting) / "roles.json", {"heard": heard, "not_heard": not_heard})
+    write_json(Path(meeting) / "kpis.json", now_flat)
+    write_json(Path(meeting) / "judged.json", judged)
+    write_json(Path(meeting) / "discussed.json", sorted(scan_key(p) for p in scan_paths))
+    return {"heard": heard, "not_heard": not_heard}
+
+
+def unlisted_scans(state, discussed=None):
+    """Scan files of folders no meeting covered yet, oldest first. Report-only and `.now` folders are the launcher's to
+    filter; a folder that starts with `_` is never a project."""
+    discussed = kpi_store.read_discussed() if discussed is None else discussed
+    found = []
+    for path in sorted((state / overlay.RUNS_DIR).glob("*/*/*.json")):
+        day, slug = scan_key(path)
+        if not path.is_symlink() and path.stem == slug and not slug.startswith("_") and not slug.endswith(".now") and (day, slug) not in discussed:
+            found.append(path)
+    return found
+
+
+# ---- replies (D-20) ----
+
+def _text_ok(value, cap):
+    return isinstance(value, str) and 0 < len(value.strip()) <= cap
+
+
+def check_reply(text):
+    """(reply, None) or (None, kind). kind: not-json, extra-text, wrong-shape, too-long, bad-kpi, bad-expected,
+    scrub-hit. Never returns the offending text."""
+    try:
+        reply, end = json.JSONDecoder().raw_decode(text.strip())
+    except ValueError:
+        return None, "not-json"
+    if text.strip()[end:].strip():
+        return None, "extra-text"
+    shape = isinstance(reply, dict) and set(reply) == {"view", "issue", "improvement", "kept"}
+    improvement = reply.get("improvement") if shape else None
+    if not (shape and isinstance(improvement, dict) and set(improvement) == {"text", "kpi", "expected"}
+            and isinstance(reply["view"], str) and isinstance(reply["issue"], str) and isinstance(reply["kept"], list)):
+        return None, "wrong-shape"
+    if not (isinstance(improvement["text"], str) and isinstance(improvement["kpi"], str)):
+        return None, "wrong-shape"
+    if not all(_text_ok(v, CAPS[k]) for k, v in (("view", reply["view"]), ("issue", reply["issue"]), ("text", improvement["text"]))):
+        return None, "too-long"
+    if improvement["kpi"] not in retro_kpi.group_keys():
+        return None, "bad-kpi"
+    if improvement["expected"] not in EXPECTED:
+        return None, "bad-expected"
+    kept = reply["kept"]
+    if len(kept) > MAX_KEPT or not all(isinstance(k, dict) and set(k) == {"id", "did"} and isinstance(k["id"], str)
+                                       and len(k["id"]) <= CAPS["id"] and k["did"] in DID for k in kept):
+        return None, "wrong-shape"
+    strings = [reply["view"], reply["issue"], improvement["text"], *[k["id"] for k in kept]]
+    if any(scrub_text("reply", s, scrub_patterns(True)) for s in strings):
+        return None, "scrub-hit"
+    return reply, None
+
+
+def validate(meeting, role, text):
+    """Check a reply and record it. Returns the rejection kind, or None when the reply was accepted."""
+    heard = (read_json(Path(meeting) / "roles.json") or {}).get("heard", [])
+    if role not in heard:
+        raise MeetingError(f"{role!r} is not in this meeting")
+    reply, kind = check_reply(text)
+    write_json(Path(meeting) / "replies" / f"{role}.json", reply if reply else {"rejected": kind})
+    return kind
+
+
+def reject(meeting, role, word):
+    """Record a role that gave no usable reply: a fixed word from UNHEARD."""
+    if word not in UNHEARD:
+        raise MeetingError(f"unknown word {word!r}")
+    write_json(Path(meeting) / "replies" / f"{role}.json", {"rejected": word})
+
+
+# ---- lead's candidates (D-22) ----
+
+def is_protected(text):
+    return bool(overlay.PROTECTED.search(text) or overlay.PROTECTED_ACTIONS.search(text))
+
+
+def select_candidates(meeting):
+    """Write DIR/apply.jsonl with at most MAX_CANDIDATES of the lead's candidates and return
+    {apply, owner_decides, over_cap} (candidate ids). A candidate that touches a gate, a review or a protected word is
+    never applied: it is for the owner."""
+    heard = (read_json(Path(meeting) / "roles.json") or {}).get("heard", [])
+    rows = overlay.read_jsonl(Path(meeting) / "work" / "candidates.jsonl")
+    chosen = {"apply": [], "owner_decides": [], "over_cap": []}
+    keep = []
+    for row in rows:
+        ident, role = row.get("id"), row.get("role")
+        if not isinstance(ident, str) or role not in heard:
+            continue
+        if is_protected(str(row.get("text", "")) + " " + str((row.get("target") or {}).get("heading", ""))):
+            chosen["owner_decides"].append(ident)
+        elif len(keep) >= MAX_CANDIDATES:
+            chosen["over_cap"].append(ident)
+        else:
+            keep.append(row)
+            chosen["apply"].append(ident)
+    overlay.write_jsonl(Path(meeting) / "apply.jsonl", keep)
+    write_json(Path(meeting) / "candidates.json", dict(chosen, roles={r["id"]: r["role"] for r in rows if isinstance(r.get("id"), str)}))
+    return chosen
+
+
+# ---- minutes ----
+
+def cell(value):
+    return re.sub(r"\s+", " ", str(value)).replace("|", "/").strip()
+
+
+def section(text, heading):
+    found = re.search(rf"^## {re.escape(heading)}[ \t]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    return found.group(1).strip() if found else None
+
+
+def unheard_label(role, kind):
+    return f"{role} (reply rejected: {kind})" if kind not in UNHEARD else f"{role} ({kind})"
+
+
+def improvement_rows(replies, selected, applied):
+    """[(role, text, kpi, expected, carrier, status, overlay_id)] for every accepted reply."""
+    roles_of = selected.get("roles", {})
+    result_of = {r.get("id"): r for r in applied if isinstance(r, dict)}
+    owner, rows = set(selected.get("owner_decides", [])), []
+    for role, reply in replies.items():
+        imp = reply["improvement"]
+        mine = next((i for i, r in roles_of.items() if r == role and i in selected.get("apply", []) + list(owner)), None)
+        if mine in owner or is_protected(imp["text"]):
+            carrier, status, overlay_id = "owner", "owner decides", None
+        elif mine in result_of and result_of[mine].get("placed") in ("pending", "active"):
+            carrier, status, overlay_id = mine, "pending owner", mine
+        elif mine in result_of:
+            carrier, status, overlay_id = "brain", f"rejected: {result_of[mine].get('reason', 'unknown')}", None
+        else:
+            carrier, status, overlay_id = "brain", "commitment only", None
+        rows.append((role, imp["text"], imp["kpi"], imp["expected"], carrier, status, overlay_id))
+    return rows
+
+
+def render_minutes(day, heard, not_heard, projects, lead_text, judged, rows, now_flat):
+    counts = collections.Counter(j["outcome"] if j["outcome"] in ("kept", "missed", "no data") else "open" for j in judged)
+    lines = [f"# Retro meeting {day}",
+             f"Heard: {', '.join(heard) or 'nobody'}. Not heard: {', '.join(not_heard) or 'none'}. Projects discussed: {projects}.",
+             f"## {DISCUSSED}", lead_text[DISCUSSED], "",
+             f"Last commitments: kept {counts['kept']}, missed {counts['missed']}, no data {counts['no data']}."]
+    if judged:
+        lines += ["", "| Agent | Commitment | KPI | Then | Now | Outcome |", "|---|---|---|---|---|---|"]
+        lines += [f"| {cell(j['role'])} | {cell(j['text'])} | {cell(j['kpi'])} | {cell(retro_kpi.NOT_MEASURED if j['baseline'] is None else j['baseline'])} | "
+                  f"{cell(retro_kpi.NOT_MEASURED if j['now'] is None else j['now'])} | {cell(j['outcome'])} |" for j in judged]
+    lines += [f"## {ISSUES}", lead_text[ISSUES], f"## {IMPROVE}",
+              "| Agent | Improvement | KPI | Expected move | Carrier (overlay id, brain note, owner) | Status |", "|---|---|---|---|---|---|"]
+    lines += [f"| {cell(r[0])} | {cell(r[1])} | {cell(r[2])} | {cell(r[3])} | {cell(r[4])} | {cell(r[5])} |" for r in rows]
+    return "\n".join(lines) + "\n"
+
+
+def assemble(day, meeting, extra_scrub=None):
+    """Write minutes.md and status.json; returns (state, reason). The minutes are scrubbed (and by extra_scrub(path) ->
+    True when clean, if given); a hit deletes them and the meeting fails (D-23). Commitments, closed outcomes and
+    covered folders are stored only after a clean scrub."""
+    meeting = Path(meeting)
+    minutes = meeting / "minutes.md"
+    minutes.unlink(missing_ok=True)
+    roles = read_json(meeting / "roles.json") or {"heard": [], "not_heard": []}
+    replies, unheard = {}, [(r, w) for r, w in roles["not_heard"]]
+    for role in roles["heard"]:
+        reply = read_json(meeting / "replies" / f"{role}.json") or {"rejected": "no-reply"}
+        if "rejected" in reply:
+            unheard.append((role, reply["rejected"]))
+        else:
+            replies[role] = reply
+    try:
+        lead_raw = overlay.read_text_safe(meeting / "work" / "meeting.md")
+    except OSError:
+        lead_raw = ""
+    lead_text = {h: section(lead_raw, h) for h in (DISCUSSED, ISSUES)}
+    if not all(lead_text.values()):
+        write_status(meeting, "failed", "no-minutes")
+        return "failed", "no-minutes"
+    discussed = read_json(meeting / "discussed.json", [])
+    judged = read_json(meeting / "judged.json", [])
+    rows = improvement_rows(replies, read_json(meeting / "candidates.json", {}), read_json(meeting / "applied.json", []))
+    text = render_minutes(day, list(replies), [unheard_label(r, w) for r, w in unheard], len(discussed), lead_text, judged, rows,
+                          read_json(meeting / "kpis.json", {}))
+    if scrub_text("minutes", text, load_check().day_patterns(day)):  # private words too, but the day's project names pass (#456)
+        write_status(meeting, "failed", "scrub")
+        return "failed", "scrub"
+    overlay.write_text_safe(minutes, text)
+    if extra_scrub and not extra_scrub(minutes):  # the launcher's own run of retro-check scrub --day
+        minutes.unlink(missing_ok=True)
+        write_status(meeting, "failed", "scrub")
+        return "failed", "scrub"
+    now_flat = read_json(meeting / "kpis.json", {})
+    for item in judged:
+        if item.get("close"):
+            kpi_store.close_commitment(item["id"], item["outcome"])
+    for role, imp_text, kpi, expected, carrier, status, overlay_id in rows:
+        kpi_store.append_commitment(day, role, imp_text, kpi, expected, now_flat.get(kpi), carrier, overlay_id)
+    for covered_day, slug in discussed:
+        kpi_store.mark_discussed(covered_day, slug)
+    called_unheard = [w for _r, w in unheard if w != "over-cap"]
+    state = "partial" if called_unheard else "done"
+    write_status(meeting, state)
+    return state, None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Daily retro meeting helper.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("prepare")
+    p.add_argument("--day", required=True)
+    p.add_argument("--meeting", required=True)
+    p.add_argument("--scan", nargs="+", required=True)
+    p.add_argument("--max-roles", type=int, default=MAX_ROLES)
+    p = sub.add_parser("validate")
+    p.add_argument("--role", required=True)
+    p.add_argument("--meeting", required=True)
+    p.add_argument("--reply", required=True)
+    sub.add_parser("candidates").add_argument("--meeting", required=True)
+    p = sub.add_parser("assemble")
+    p.add_argument("--day", required=True)
+    p.add_argument("--meeting", required=True)
+    p = sub.add_parser("status")
+    p.add_argument("--meeting", required=True)
+    p.add_argument("--set", dest="state")
+    p.add_argument("--reason")
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "prepare":
+            root = Path(__file__).resolve().parents[1]
+            out = prepare(a.day, a.scan, root, a.meeting, a.max_roles)
+        elif a.cmd == "validate":
+            kind = validate(a.meeting, a.role, overlay.read_text_safe(a.reply))
+            print(json.dumps({"rejected": kind}))
+            return 1 if kind else 0
+        elif a.cmd == "candidates":
+            out = select_candidates(a.meeting)
+        elif a.cmd == "assemble":
+            state, reason = assemble(a.day, a.meeting)
+            out = {"state": state, "reason": reason}
+        else:
+            if a.state:
+                write_status(a.meeting, a.state, a.reason)
+            out = read_status(a.meeting)
+    except (OSError, ValueError, KeyError, MeetingError, kpi_store.StoreError) as err:
+        print(f"retro-meeting: {err}", file=sys.stderr)
+        return 2
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

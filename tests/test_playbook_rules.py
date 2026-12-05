@@ -34,11 +34,11 @@ class ProjectFactsTemplateTests(unittest.TestCase):
         phases = text("reference/team-lead-phases.md")
         self.template = section(phases, "# Project facts template", "# Mistakes template")
 
-    def test_approvals_line_defaults_to_all(self):
+    def test_approvals_line_defaults_to_prod_only(self):
         line = line_with(self.template, "- Approvals:")
         self.assertIn("prod-only | all", line)
-        self.assertIn("default all", line)
-        self.assertNotIn("default prod-only", line)
+        self.assertIn("default prod-only", line)
+        self.assertNotIn("default all", line)
 
     def test_prod_and_non_prod_targets_lines_carry_the_grammar(self):
         prod = line_with(self.template, "- Prod targets:")
@@ -66,10 +66,10 @@ class InitPhaseTests(unittest.TestCase):
     def setUp(self):
         phases = text("reference/team-lead-phases.md")
         self.init = section(phases, "# Init phase", "# GitHub access")
-        self.targets_line = line_with(self.init, "Then ask once which targets are prod")
+        self.targets_line = line_with(self.init, "Then ask one thing about prod targets")
 
-    def test_prod_targets_asked_once_with_main_recommended(self):
-        self.assertIn("`main` is prod (Recommended)", self.targets_line)
+    def test_prod_targets_asked_once_as_one_main_question(self):
+        self.assertIn('"Does a merge to `main` reach production?"', self.targets_line)
         self.assertIn(f"`Prod targets: {DEFAULT_PROD}`", self.targets_line)
         self.assertIn("`Non-prod targets: branch:*`", self.targets_line)
 
@@ -78,9 +78,9 @@ class InitPhaseTests(unittest.TestCase):
         self.assertIn("a literal `branch:<name>` entry, so a default branch named `stable` is prod", self.targets_line)
 
     def test_options_list_has_an_approvals_row(self):
-        self.assertIn('1. "All (Recommended)"', self.init)
-        self.assertIn('2. "Prod-only (opt-in)"', self.init)
-        self.assertNotIn("Prod-only (Recommended)", self.init)
+        self.assertIn('1. "Prod-only (Recommended)"', self.init)
+        self.assertIn('2. "All (opt-out)"', self.init)
+        self.assertNotIn("All (Recommended)", self.init)
         self.assertIn("`Approvals: prod-only`", self.init)
         self.assertIn("`Approvals: all`", self.init)
 
@@ -182,7 +182,25 @@ class DeployPhaseTests(unittest.TestCase):
     def test_apply_gate_points_at_the_prod_only_exception(self):
         line = line_with(self.gate, "This runs whenever DevOps produces a plan")
         self.assertIn("prod-only exception in contract rule 9.7", line)
-        self.assertIn("covers no apply in this version, so every apply keeps every step, whether its target is prod or non-prod", line)
+        self.assertIn("removes only the user's yes for a non-prod apply, never the reviewed plan: every apply keeps every other step, whether its target is prod or non-prod", line)
+
+    def test_a_non_prod_apply_needs_no_user_yes_in_every_gate_step_449(self):
+        step4 = line_with(self.gate, "4. Once all three approve")
+        step5 = line_with(self.gate, "5. On the user's explicit approval")
+        self.assertIn("for a non-prod apply freed by rule 9.7, state it in your status instead and skip the ask", step4)
+        self.assertIn("a non-prod apply freed by rule 9.7 needs no user yes", step5)
+        contract = line_with(text("reference/handoff-contract.md"), "**Infrastructure apply gate**")
+        self.assertIn("except a non-prod apply freed by rule 9.7, which re-plans with `-auto-approve` (the hook refuses saved plan files; a large drift from the reviewed plan goes back through the gate) but needs no user yes", contract)
+        devops = text("agents/devops-engineer.md")
+        self.assertIn("never `apply`, except a non-prod apply the Team Lead's delegation frees under contract rule 9.7",
+                      line_with(devops, "Produce an infrastructure **plan**"))
+        step6 = line_with(devops, "6. **Apply only on explicit approval.**")
+        self.assertIn("a non-prod apply freed by rule 9.7 needs the two quoted facts lines instead of the user's yes", step6)
+
+    def test_a_missing_approvals_line_asks_447(self):
+        rule = line_with(text("reference/handoff-contract.md"), "**Exception** (approval mode)")
+        self.assertNotIn("sets no `Approvals` line", rule)
+        self.assertIn("a missing line asks", rule)
 
 
 class LogTemplateTests(unittest.TestCase):
@@ -222,11 +240,17 @@ class ContractExceptionTests(unittest.TestCase):
         self.contract = text("reference/handoff-contract.md")
         self.rule = line_with(self.contract, "7. **Irreversible and external actions need the user.**")
 
-    def test_rule_97_has_the_prod_only_exception(self):
+    def test_rule_97_has_the_approval_mode_exception_with_prod_only_default(self):
         self.assertIn(
-            "**Exception** (prod-only approvals): when `docs/architecture/project-facts.md` sets `Approvals: prod-only`",
+            "**Exception** (approval mode): the default for a project is `Approvals: prod-only`. When `docs/architecture/project-facts.md` sets `Approvals: prod-only`",
             self.rule,
         )
+
+    def test_exception_frees_a_non_prod_apply_but_not_a_prod_one(self):
+        self.assertIn("deploy or apply infrastructure to that non-prod environment", self.rule)
+        tail = self.rule.split("Everything else in this rule stays gated:", 1)[1]
+        self.assertNotIn("every infrastructure apply", tail)
+        self.assertIn("anything that reaches a Prod target", tail)
 
     def test_exception_never_overrides_an_ask(self):
         self.assertIn("this exception never overrides an ask", self.rule)
@@ -301,15 +325,15 @@ class FactoryInitTests(unittest.TestCase):
     def test_asks_approvals_and_prod_targets_once_with_the_shared_branch_default(self):
         line = line_with(self.skill, "Include Approvals")
         self.assertIn("asked once", line)
-        self.assertIn("`main` is prod (Recommended)", line)
+        self.assertIn('"Does a merge to `main` reach production?"', line)
         self.assertIn(f"`Prod targets: {DEFAULT_PROD}`", line)
         self.assertIn("`Non-prod targets: branch:*`", line)
         self.assertIn("A glob never makes the default branch or a shared branch non-prod", line)
 
-    def test_recommends_all_and_offers_prod_only_as_an_opt_in(self):
+    def test_recommends_prod_only_and_offers_all_as_the_opt_out(self):
         line = line_with(self.skill, "Include Approvals")
-        self.assertIn("Include Approvals (`all` (Recommended); `prod-only` is an opt-in the user picks on purpose)", line)
-        self.assertNotIn("`prod-only` recommended", line)
+        self.assertIn("Include Approvals (`prod-only (Recommended)`; `all` is the opt-out)", line)
+        self.assertNotIn("`all` (Recommended)", line)
 
     def test_default_branch_is_a_literal_prod_entry(self):
         line = line_with(self.skill, "Include Approvals")
@@ -324,8 +348,10 @@ class HealthSkillTests(unittest.TestCase):
 
     def test_warns_when_prod_only_and_an_ask_rule_matches_merge_but_keeps_apply_rules(self):
         for fragment in ("`Approvals: prod-only`", "`gh pr merge`", "is `warn`",
-                         "Ask rules for `terraform` and `tofu` apply are not a warning", "they should stay"):
+                         "A rule that matches `terraform` or `tofu` apply is also `warn`",
+                         "keep the ask rules for destroy, release, force push and prod promote"):
             self.assertIn(fragment, self.line)
+        self.assertNotIn("they should stay", self.line)
         self.assertNotIn("`terraform ... apply`", self.line)
 
     def test_quotes_the_lines_to_remove_and_stays_read_only(self):

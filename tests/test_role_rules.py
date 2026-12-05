@@ -83,9 +83,27 @@ class DevOpsRulesTests(RuleLineTestCase):
 
     def test_hard_rule_frees_a_non_prod_deploy_but_never_an_apply(self):
         self.assertRuleLine(DEVOPS, "**Never** run `apply`", [
-            "contract rule 9.7", "Every `apply` still needs the user's quoted approval in this version",
+            "contract rule 9.7", "An `apply` to a folder the facts list as non-prod needs the same two quoted lines",
             "delegation that quotes the `Approvals: prod-only` and `Non-prod targets:` facts lines",
             "Prod targets, and any target the facts do not list, still need the user's quoted approval"])
+
+    def test_the_non_prod_apply_allow_needs_a_session_with_no_secrets(self):  # 463
+        self.assertRuleLine(DEVOPS, "**No secrets in the session.**", [
+            "safe only when the Claude session holds no secrets at all",
+            "no API key, token, password, service-account file or prod credential",
+            "A cloud CLI sign-in (`gcloud`, `aws`, `az`, `firebase`, a `kubectl` context) whose account has prod rights "
+            "counts as a prod credential and must not be reachable from a Claude session",
+            "Connected apps on the owner's own sign-in without prod rights (for example `gh auth` or a GitHub or Gmail "
+            "connector) are fine",
+            "Prod applies and promotions run only in CI behind a protected environment",
+            "Never ask for a secret, never place one in a session"])
+        for doc in ("README.md", "docs/TRUST.md"):
+            self.assertIn("holds no secrets at all", (ROOT.parent / doc).read_text(), doc)
+
+    def test_a_cloud_cli_sign_in_with_prod_rights_is_a_prod_credential_in_the_contract(self):  # Security minor 5
+        text = (ROOT / "reference" / "handoff-contract.md").read_text()
+        self.assertIn("whose account has prod rights counts as a prod credential and must not be reachable from a Claude "
+                      "session", text)
 
     def test_failed_smoke_rolls_back_and_blocks_promote(self):
         self.assertRuleLine(DEVOPS, "**CD pipeline**", ["A failed smoke rolls back and blocks promote"])
@@ -102,7 +120,8 @@ class DevOpsRulesTests(RuleLineTestCase):
 
 class RetroRulesTests(RuleLineTestCase):
     def test_report_template_has_the_scorecard_table_with_trend_and_plateau(self):
-        self.assertIn("    ## Scorecard\n    | Metric | This week | 4-week trend | Plateau |", text(RETRO))
+        self.assertIn("    ## Scorecard\n    One table per group, headed Attention, Quality, Cost, Speed, in that order. "
+                      "Columns: KPI | This week | 4-week trend | Plateau | Why not measured.", text(RETRO))
 
     def test_scorecard_comes_from_retro_check_trend(self):
         self.assertRuleLine(RETRO, "`retro-check trend --project <project>", ["--metrics <RUN>/<slug>.json`"])
@@ -121,8 +140,8 @@ class RetroRulesTests(RuleLineTestCase):
             "The 2-change cap in step 5 still holds", "only the clusters you choose there become changes"])
 
     def test_scorecard_table_is_built_from_the_trend_json_keys(self):
-        self.assertRuleLine(RETRO, "Build the Scorecard table from the trend JSON", [
-            "one row per key", "`this_week`", "`previous`", "`plateau`", "Copy the numbers, never compute them"])
+        self.assertRuleLine(RETRO, "Build the Scorecard from the trend JSON", [
+            "the four groups of `retro-check kpis`", "one row per key", "`this_week`", "`previous`", "`plateau`", "Copy the numbers, never compute them"])
 
     def test_business_checks_are_reported_pass_or_fail(self):
         self.assertRuleLine(RETRO, "Report each business check", ["pass or fail"])
@@ -225,18 +244,58 @@ class ShippedTextTests(unittest.TestCase):
             for line in text(rel).splitlines():
                 if any(anchor in line for anchor in self.NEW_RULE_ANCHORS):
                     with self.subTest(rel=rel, line=line[:40]):
-                        self.assertNotIn("—", line)
+                        self.assertNotIn(chr(0x2014), line)
 
     def test_retro_files_have_no_em_dash(self):
         for rel in (RETRO, RETRO_SKILL):
             with self.subTest(rel=rel):
-                self.assertNotIn("—", text(rel))
+                self.assertNotIn(chr(0x2014), text(rel))
 
     def test_no_plan_ids_in_the_edited_files(self):
         plan_id = re.compile(r"\bT-0\d\d\b|\bD-\d\b|note §")
         for rel in ALL_FILES:
             with self.subTest(rel=rel):
                 self.assertIsNone(plan_id.search(text(rel)))
+
+
+class CallBudgetRulesTests(RuleLineTestCase):
+    CHECKPOINT = "`Status: in-progress` with `Job: checkpoint: <what is done>; next: <next step>; resume with SendMessage`"
+
+    def test_no_plugin_file_keeps_the_old_call_budget(self):
+        old_budget = re.compile(r"80 tool calls|80 Developer tool calls|about 120|120 calls")
+        for path in sorted(ROOT.rglob("*.md")):
+            with self.subTest(path=path.name):
+                self.assertIsNone(old_budget.search(path.read_text()))
+
+    def test_four_role_files_and_the_contract_state_the_60_call_checkpoint(self):
+        for rel, anchor in ((DEVELOPER, "**Turn budget.**"), (DEVOPS, "**Turn budget.**"),
+                            ("agents/team-lead.md", "- **Budget**"),
+                            ("reference/handoff-contract.md", "**Task size:**")):
+            with self.subTest(rel=rel):
+                self.assertRuleLine(rel, anchor, ["about 60", self.CHECKPOINT])
+
+    def test_architect_sizes_tasks_at_60_calls(self):
+        self.assertRuleLine("agents/software-architect.md", "Keep tasks small", ["about 60 tool calls"])
+
+    def test_third_checkpoint_is_stalled_then_split_in_both_files(self):
+        stalled = "a third one counts as `stalled`, and you then send the remaining work to the Architect to split"
+        self.assertRuleLine("agents/team-lead.md", "- **Budget**", [stalled])
+        self.assertRuleLine("reference/handoff-contract.md", "- **Long jobs:**", [
+            "a third counts as `stalled`, and the Team Lead then sends the remaining work to the Architect to split"])
+        self.assertRuleLine("reference/handoff-contract.md", "- **End states:**", ["a third in-progress hand-back"])
+
+    def test_watch_task_size_uses_60_calls(self):
+        self.assertRuleLine("agents/team-lead.md", "**Watch task size.**", [
+            "passes about 60 calls", "send the remaining tasks back to the Architect to split"])
+
+    def test_developer_brief_turn_budget_points_at_the_budget_line(self):
+        self.assertRuleLine("agents/team-lead.md", "- **Turn budget**:", ["the Budget line above"])
+
+    def test_team_lead_delegating_list_holds_the_exact_shell_form_bullet(self):
+        self.assertRuleLine("agents/team-lead.md", "- **Shell form**", [
+            "One Bash call runs one command: no `cd`, no `;` or `&&` chains, no `for` loops around git, gh, gcloud or terraform. "
+            "Directory flags take a literal absolute path (`git -C /abs`, `npm --prefix /abs`, `terraform -chdir=/abs`, "
+            "`gh -R owner/repo`), never a shell variable."])
 
 
 if __name__ == "__main__":

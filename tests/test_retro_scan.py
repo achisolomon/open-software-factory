@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -443,6 +444,63 @@ class MeasureTests(unittest.TestCase):
         m = self.f.run("--project", r, "--since", iso(NOW - 3600), PATH=f"{bin_dir}:{os.environ['PATH']}")
         self.assertIn("not logged in", m["github"]["error"])
 
+    def commit_history(self, *subjects):
+        """Make self.repo a git repo whose origin/main holds one commit per subject."""
+        repo = self.repo
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.test",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.test")
+        for args in (["init", "-q", "-b", "main"],
+                     *(["commit", "-q", "--allow-empty", "-m", s] for s in subjects),
+                     ["update-ref", "refs/remotes/origin/main", "HEAD"],
+                     ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]):
+            subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, env=env)
+
+    def failing_gh_path(self):
+        bin_dir = self.f.base / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text("#!/bin/sh\necho 'x509: certificate signed by unknown authority' >&2\nexit 1\n")
+        (bin_dir / "gh").chmod(0o755)
+        return f"{bin_dir}:{os.environ['PATH']}"
+
+    def test_merged_prs_come_from_git_when_gh_fails_tls(self):
+        self.commit_history("feat (#1)", "Merge pull request #2 from a/b", "fix (#3)", "chore: no pr number")
+        r = self.repo
+        self.f.session(r, [user("go", NOW - 100, r)])
+        m = self.f.run("--project", r, "--since", iso(NOW - 3600), PATH=self.failing_gh_path())
+        self.assertIn("certificate", m["github"]["error"])
+        self.assertEqual((m["github"]["merged_prs"], m["github"]["merged_prs_source"]), (3, "git"))
+        self.assertFalse(m["github"]["prs_truncated"])
+        self.assertNotIn("github unavailable", json.dumps(m["scorecard"]["tokens_per_pr"]))
+
+    def test_git_count_is_zero_without_pr_subjects(self):
+        self.commit_history("feat: a", "fix: b")
+        r = self.repo
+        self.f.session(r, [user("go", NOW - 100, r)])
+        m = self.f.run("--project", r, "--since", iso(NOW - 3600), PATH=self.failing_gh_path())
+        self.assertEqual(m["github"]["merged_prs"], 0)
+        self.assertIn("no merged PRs", json.dumps(m["scorecard"]["tokens_per_pr"]))
+
+    def test_gh_count_stands_when_the_repo_has_no_origin_ref(self):
+        r = self.repo
+        scan = load_module()
+        gh_result = {"merged_prs": 3, "prs_truncated": False}
+        self.assertEqual(scan.with_git_count(gh_result, r, NOW - 3600, NOW), gh_result)
+
+    def test_working_gh_count_wins_over_a_different_git_count(self):
+        self.commit_history("feat (#1)", "fix (#2)")
+        gh_result = {"merged_prs": 3, "prs_truncated": False}
+        self.assertEqual(load_module().with_git_count(gh_result, self.repo, NOW - 3600, NOW + 3600), gh_result)
+
+    def test_working_gh_count_stands_when_git_finds_zero(self):
+        self.commit_history("feat: a", "fix: b")
+        gh_result = {"merged_prs": 3, "prs_truncated": False}
+        self.assertEqual(load_module().with_git_count(gh_result, self.repo, NOW - 3600, NOW + 3600), gh_result)
+
+    def test_no_github_flag_skips_the_git_count(self):
+        self.commit_history("feat (#1)", "fix (#2)")
+        gh_result = {"error": "skipped"}
+        self.assertEqual(load_module().with_git_count(gh_result, self.repo, NOW - 3600, NOW + 3600), gh_result)
+
 
 def load_module():
     loader = importlib.machinery.SourceFileLoader("retro_scan_under_test", str(SCRIPT))
@@ -656,6 +714,241 @@ class DueTests(unittest.TestCase):
         self.assertEqual([(d["project"], d["sessions"]) for d in due], [(self.repo, 2)])
 
 
+class PlainRepoTests(unittest.TestCase):
+    """The "projects": "all" setting: sessions of any git repo are mapped, due rows are report-only."""
+
+    def setUp(self):
+        self.f = Fixture()
+        self.home = self.f.base / "home"
+        self.web = self.f.base / "work" / "acme web"  # a space: the encoded folder name cannot be decoded back
+        (self.web / ".git").mkdir(parents=True)
+        self.home.mkdir()
+        self.f.state.mkdir()
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def setting(self, value):
+        (self.f.state / "retro-settings.json").write_text(json.dumps({"projects": value}))
+
+    def session(self, cwd, t=NOW - 60):
+        """A transcript in a folder named as Claude Code names it (every non-alphanumeric turned into a dash)."""
+        folder = self.f.projects / ("-" + re.sub(r"[^A-Za-z0-9]", "-", str(cwd)))
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"s{len(list(self.f.projects.glob('*/*.jsonl')))}.jsonl"
+        path.write_text(json.dumps(user("go", t, str(cwd))) + "\n")
+        os.utime(path, (t, t))  # the due window compares file times
+
+    def due(self, *args):
+        return self.f.run("--due", *args, HOME=str(self.home))
+
+    def two_web_sessions(self):
+        self.session(self.web)
+        self.session(str(self.web) + "/.claude/worktrees/x")
+
+    def test_the_setting_off_or_factory_leaves_plain_repos_out(self):
+        self.two_web_sessions()
+        self.assertEqual(self.due(), [])
+        self.setting("factory")
+        self.assertEqual(self.due(), [])
+        self.assertEqual(self.f.run("--discover", HOME=str(self.home)), [])
+
+    def test_all_lists_a_plain_repo_with_two_sessions_as_report_only(self):
+        self.setting("all")
+        self.two_web_sessions()
+        rows = self.due()
+        self.assertEqual([(r["project"], r["sha"], r["sessions"], r["report_only"]) for r in rows],
+                         [(str(self.web), None, 2, True)])
+
+    def test_one_session_is_not_due(self):
+        self.setting("all")
+        self.session(self.web)
+        self.assertEqual(self.due(), [])
+
+    def test_the_home_folder_and_a_folder_with_no_repo_map_to_nothing(self):
+        self.setting("all")
+        bare = self.f.base / "work" / "bare"
+        bare.mkdir()
+        for cwd in (self.home, self.home, bare, bare):
+            self.session(cwd)
+        self.assertEqual(self.due(), [])
+
+    def test_a_linked_worktree_elsewhere_maps_to_its_main_checkout(self):
+        self.setting("all")
+        linked = self.f.base / "elsewhere"
+        linked.mkdir()
+        self.link_worktree(linked, self.web)
+        self.session(self.web)
+        self.session(linked)
+        self.assertEqual([(r["project"], r["sessions"]) for r in self.due()], [(str(self.web), 2)])
+
+    def link_worktree(self, linked, main):
+        """What git writes for a linked worktree: a .git file, and an entry in the main checkout that points back."""
+        entry = main / ".git" / "worktrees" / linked.name
+        entry.mkdir(parents=True)
+        (entry / "gitdir").write_text(f"{linked}/.git\n")
+        (linked / ".git").write_text(f"gitdir: {entry}\n")
+
+    def planted(self, target):
+        """Two sessions in a folder whose .git file names target as the main checkout; the rows --due gives."""
+        folder = self.f.base / "unpacked"
+        folder.mkdir(exist_ok=True)
+        (folder / ".git").write_text(f"gitdir: {target}/.git/worktrees/x\n")
+        self.session(folder)
+        self.session(folder)
+        return self.due()
+
+    def test_a_planted_git_file_never_maps_to_the_home_folder_or_above(self):
+        self.setting("all")
+        (self.home / ".git" / "worktrees" / "x").mkdir(parents=True)  # even with a real-looking target
+        (self.home / ".git" / "worktrees" / "x" / "gitdir").write_text(f"{self.f.base}/unpacked/.git\n")
+        self.assertEqual(self.planted(self.home), [])
+
+    def test_a_planted_git_file_never_maps_to_root_or_a_missing_repo(self):
+        self.setting("all")
+        self.assertEqual(self.planted(""), [])  # gitdir: //.git/worktrees/x
+        self.assertEqual(self.planted(self.f.base / "missing"), [])
+
+    def test_a_worktree_entry_that_points_elsewhere_is_not_a_linked_worktree(self):
+        self.setting("all")
+        linked = self.f.base / "elsewhere"
+        linked.mkdir()
+        self.link_worktree(linked, self.web)
+        (self.web / ".git" / "worktrees" / "elsewhere" / "gitdir").write_text(f"{self.f.base}/other/.git\n")
+        self.session(self.web)
+        self.session(linked)
+        self.assertEqual(self.due(), [])
+
+    def test_a_cwd_that_reaches_the_home_folder_by_dotdot_or_link_maps_to_nothing(self):
+        self.setting("all")
+        (self.home / ".git").mkdir()  # a dotfiles repo
+        (self.home / "x").mkdir()
+        (self.f.base / "link").symlink_to(self.home)
+        for cwd in (f"{self.home}/x/..", self.f.base / "link"):
+            self.session(cwd)
+        self.assertEqual(self.due(), [])
+
+    def test_a_submodule_session_counts_for_the_repo_around_it(self):
+        self.setting("all")
+        sub = self.web / "lib"
+        sub.mkdir()
+        (sub / ".git").write_text("gitdir: ../.git/modules/lib\n")  # a .git file that is no worktree pointer
+        self.session(sub)
+        self.session(sub)
+        self.assertEqual([(r["project"], r["sessions"]) for r in self.due()], [(str(self.web), 2)])
+
+    def test_a_repo_under_a_hidden_folder_is_a_project_like_any_other(self):
+        self.setting("all")
+        clone = self.f.base / "work" / ".cache" / "clone"
+        (clone / ".git").mkdir(parents=True)
+        self.session(clone)
+        self.session(clone)
+        self.assertEqual([r["project"] for r in self.due()], [str(clone)])  # the 5 a day cap bounds the cost
+
+    def test_a_relative_cwd_maps_to_nothing(self):
+        self.setting("all")
+        for _ in range(2):
+            self.session(".")
+        r = subprocess.run([sys.executable, str(SCRIPT), "--due"], capture_output=True, text=True, cwd=self.web,
+                           env=self.f.env(HOME=str(self.home)))  # launched inside a repo, which must not decide
+        self.assertEqual(json.loads(r.stdout), [])
+
+    def sessions_in_home_and_a_plain_repo(self):
+        """Two sessions in home/proj and two in home, plus two in the plain repo: the control that proves the setting
+        is live (the state folder must sit outside every git tree, or retro-scan ignores the setting)."""
+        self.setting("all")
+        (self.home / "proj").mkdir()
+        for cwd in (self.home / "proj", self.home, self.web):
+            self.session(cwd)
+            self.session(cwd)
+        return [r["project"] for r in self.due()]
+
+    def test_a_dotfiles_repo_in_the_home_folder_is_never_a_project(self):
+        (self.home / ".git").mkdir()
+        self.assertEqual(self.sessions_in_home_and_a_plain_repo(), [str(self.web)])
+
+    def test_a_repo_above_the_home_folder_is_never_a_project(self):
+        top = self.f.base / "top"
+        (top / ".git").mkdir(parents=True)
+        self.home = top / "home"
+        self.home.mkdir()
+        self.assertEqual(self.sessions_in_home_and_a_plain_repo(), [str(self.web)])
+
+    def test_a_case_variant_of_the_home_folder_is_still_the_home_folder(self):
+        variant = self.home.with_name("HOME")
+        if variant.exists() is False:
+            return  # case-sensitive file system: no variant exists to test (CI forbids skips)
+        (self.home / ".git").mkdir()
+        self.setting("all")
+        for cwd in (variant, variant / "proj"):
+            self.session(cwd)
+            self.session(cwd)
+        self.assertEqual(self.due(), [])
+
+    def test_a_gitdir_with_dotdot_cannot_leave_the_main_checkouts_worktrees_folder(self):
+        self.setting("all")
+        other = self.f.base / "other"
+        (other / ".git").mkdir(parents=True)
+        entry = self.f.base / "unpacked" / "e"
+        entry.mkdir(parents=True)
+        (entry / "gitdir").write_text(f"{self.f.base}/unpacked/.git\n")
+        (self.f.base / "unpacked" / ".git").write_text(f"gitdir: {other}/.git/worktrees/../../../unpacked/e\n")
+        self.session(self.f.base / "unpacked")
+        self.session(self.f.base / "unpacked")
+        self.assertEqual(self.due(), [])
+
+    def test_a_factory_project_inside_a_plain_repo_keeps_its_sessions(self):
+        self.setting("all")
+        inner = self.web / "tools" / "app"
+        (inner / "docs" / "factory").mkdir(parents=True)
+        (inner / "docs" / "factory" / "status.md").write_text("# Status\n")
+        self.session(inner)
+        self.session(inner)
+        self.session(self.web)
+        found = {p["project"]: p["sessions"] for p in self.f.run("--discover", HOME=str(self.home))}
+        self.assertEqual(found, {str(inner): 2, str(self.web): 1})  # the repo's own session never joins the project
+
+    def test_a_folder_above_several_repos_votes_for_the_one_it_worked_in(self):
+        self.setting("all")
+        work, other = self.f.base / "work", self.f.base / "work" / "other"
+        (other / ".git").mkdir(parents=True)
+        calls = [bash(f"b{k}", f'git -C "{self.web}" status', NOW - 50 + k, str(work)) for k in range(3)]
+        for _ in range(2):
+            self.session_rows(work, [user("go", NOW - 60, str(work)), *calls])
+        self.assertEqual([(r["project"], r["sessions"]) for r in self.due("--under", str(work))], [(str(self.web), 2)])
+
+    def session_rows(self, cwd, rows):
+        folder = self.f.projects / ("-" + re.sub(r"[^A-Za-z0-9]", "-", str(cwd)))
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"s{len(list(self.f.projects.glob('*/*.jsonl')))}.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows))
+
+    def test_under_a_repo_folder_covers_that_repo(self):
+        self.setting("all")
+        self.two_web_sessions()
+        self.assertEqual([r["project"] for r in self.due("--under", str(self.web))], [str(self.web)])
+        self.assertEqual(self.due("--under", str(self.f.base / "work" / "bare")), [])
+
+    def test_an_earlier_report_run_moves_the_window_to_its_due_json(self):
+        self.setting("all")
+        self.two_web_sessions()
+        run = self.f.state / "retros" / "2026-01-01" / "acme-web"
+        run.mkdir(parents=True)
+        listed = run / "due.json"
+        listed.write_text(json.dumps([str(self.web)]))
+        os.utime(listed, (NOW - 30, NOW - 30))  # newer than both sessions
+        self.assertEqual(self.due(), [])
+        os.utime(listed, (NOW - 3600, NOW - 3600))
+        rows = self.due()
+        self.assertEqual((rows[0]["sessions"], rows[0]["since"]), (2, iso(NOW - 3600)[:19] + "+00:00"))
+
+    def test_a_factory_row_has_no_report_only_field_and_keeps_its_origin_check(self):
+        scan = load_module()
+        with mock.patch.dict(os.environ, self.f.env()), mock.patch.object(scan, "remote_main", return_value=("abc", None)):
+            row, reason = scan.due_row(str(self.f.repo), [(None, None, str(self.f.repo), NOW)] * 2)
+        self.assertEqual((row["sha"], "report_only" in row, reason), ("abc", False, None))
+
+
 def assistant(t, cwd, text=None, *tools):
     blocks = [{"type": "text", "text": text}] if text else []
     blocks += [{"type": "tool_use", "id": i, "name": n, "input": inp} for i, n, inp in tools]
@@ -726,7 +1019,8 @@ class ScorecardTests(unittest.TestCase):
         self.f.session(r, [bash("z", "git status", NOW - 100, r)])             # a second session needing no one
         m = self.measure()
         card = m["scorecard"]
-        for key in ("tokens_per_pr", "defects_per_pr", "repeat_rate", "time_to_done_h", "business_checks"):
+        for key in ("tokens_per_pr", "defects_per_pr", "repeat_rate", "time_to_done_h", "business_checks",
+                    "task_cycle_h", "majors_first_review", "approval_prompts", "corrections", "interventions"):
             card.pop(key)  # the delivery metrics have their own tests
         self.assertEqual(card, {
             "touches": {"value": 4},
@@ -982,23 +1276,71 @@ class MistakesAndTimeTests(DeliveryTestCase):
         self.assertLess(time.monotonic() - started, 1.0 + 2.0)  # start-up of the interpreter included
         self.assertEqual(load_module().decided_questions(self.repo), set())
 
-    def test_time_to_done_uses_only_t_nnn_issues_and_gives_median_and_p90_hours(self):
+    def test_task_cycle_uses_only_t_nnn_issues_and_gives_median_and_p90_hours(self):
         issues = [closed_issue("T-001: a", 2), closed_issue("T-002: b", 4), closed_issue("T-003: c", 6),
                   closed_issue("Fix the typo", 100)]
-        self.assertEqual(self.card(**self.fake_gh(issues=issues))["time_to_done_h"], {"value": {"median": 4.0, "p90": 6.0}})
+        self.assertEqual(self.card(**self.fake_gh(issues=issues))["task_cycle_h"], {"value": {"median": 4.0, "p90": 6.0}})
 
     def test_a_task_closed_as_not_planned_is_not_done(self):  # 288
         issues = [closed_issue("T-001: a", 2), closed_issue("T-004: dropped", 50, "NOT_PLANNED")]
-        self.assertEqual(self.card(**self.fake_gh(issues=issues))["time_to_done_h"], {"value": {"median": 2.0, "p90": 2.0}})
+        self.assertEqual(self.card(**self.fake_gh(issues=issues))["task_cycle_h"], {"value": {"median": 2.0, "p90": 2.0}})
 
     def test_a_list_cut_at_the_limit_is_marked_truncated(self):  # 288
         issues = [closed_issue(f"T-{n:03}: x", 2) for n in range(load_module().LIST_LIMIT)]
-        value = self.card(**self.fake_gh(issues=issues))["time_to_done_h"]["value"]
+        value = self.card(**self.fake_gh(issues=issues))["task_cycle_h"]["value"]
         self.assertTrue(value["truncated"])
 
-    def test_time_to_done_is_null_with_a_reason_when_nothing_closed_or_github_skipped(self):
-        self.assertEqual(self.card(**self.fake_gh())["time_to_done_h"], {"value": None, "why": "no T-NNN issues closed"})
-        self.assertEqual(self.card("--no-github")["time_to_done_h"], {"value": None, "why": "github skipped"})
+    def test_task_cycle_is_null_with_a_reason_when_nothing_closed_or_github_skipped(self):
+        self.assertEqual(self.card(**self.fake_gh())["task_cycle_h"], {"value": None, "why": "no T-NNN issues closed"})
+        self.assertEqual(self.card("--no-github")["task_cycle_h"], {"value": None, "why": "github skipped"})
+
+    def write_flow(self, *lines):
+        (self.f.repo / "docs" / "factory" / "flow.md").write_text("# Flow\n" + "\n".join(lines) + "\n")
+
+    def test_time_to_done_is_hours_from_started_to_prod_of_items_that_reached_prod(self):
+        t = lambda hours: iso(NOW - hours * 3600)[:16] + "Z"  # noqa: E731
+        self.write_flow(f"{t(30)} | checkout | started | #1", f"{t(10)} | checkout | prod | v1",
+                        f"{t(20)} | search | started | #2")
+        card = self.f.run("--project", self.repo, "--since", iso(NOW - 12 * 3600), "--no-github")["scorecard"]
+        self.assertEqual(card["time_to_done_h"], {"value": {"median": 20.0, "p90": 20.0, "n": 1}})
+
+    def test_time_to_done_says_why_without_flow_md_prod_lines_or_started_lines(self):
+        why = lambda: self.f.run("--project", self.repo, "--since", iso(NOW - 40 * 3600), "--no-github")[  # noqa: E731
+            "scorecard"]["time_to_done_h"]["why"]
+        self.assertEqual(why(), "no flow.md")
+        stamp_ = iso(NOW - 3600)[:16] + "Z"
+        self.write_flow(f"{stamp_} | a | started | #1")
+        self.assertEqual(why(), "no item reached prod in the window")
+        self.write_flow(f"{stamp_} | b | prod | v1")
+        self.assertEqual(why(), "prod line without a started line")
+
+
+class OwnerCountsAndMajorsTests(DeliveryTestCase):
+    def test_approval_prompts_corrections_and_interventions_equal_the_headline(self):
+        r = self.repo
+        self.f.session(r, [user("no, stop that", NOW - 100, r), user("wrong, again", NOW - 90, r)])
+        m = self.scan("--no-github")
+        card, head = m["scorecard"], m["headline"]
+        self.assertEqual(card["approval_prompts"], {"value": head["ask_hits"]})
+        self.assertEqual(card["corrections"], {"value": head["corrections"]})
+        self.assertEqual(card["interventions"]["value"], head["corrections"])
+
+    def commit_review(self, text):
+        self.write("docs/reviews/r.md", text)
+        self.commit_all()
+
+    def test_majors_first_review_counts_the_first_committed_version_only(self):
+        self.init_repo("x\n")
+        rows = "| F-1 | Major | a |\n| F-2 | Major | b |\n| F-3 | Blocker | c |\n| F-4 | Minor | d |\n"
+        self.commit_review("| ID | Severity | Note |\n|---|---|---|\n" + rows)
+        self.commit_review("| ID | Severity | Note |\n|---|---|---|\n| F-1 | Minor | fixed |\n")
+        card = self.card("--no-github")
+        self.assertEqual(card["majors_first_review"], {"value": {"majors": 3, "reviews": 1, "per_review": 3.0}})
+
+    def test_majors_first_review_says_why_without_review_reports(self):
+        self.init_repo("x\n")
+        self.assertEqual(self.card("--no-github")["majors_first_review"],
+                         {"value": None, "why": "no review reports in the window"})
 
 
 class BusinessChecksTests(DeliveryTestCase):

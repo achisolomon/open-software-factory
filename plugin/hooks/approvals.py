@@ -1,7 +1,8 @@
 """PreToolUse hook (Bash) for Software Factory sessions: the only hook that may answer allow.
 
 Under `Approvals: prod-only` in the project facts it lets one command through without a prompt when it can prove it
-touches only a non-prod target: `gh pr merge`. Everything else is silence, so `gate.py` and the user's own
+touches only a non-prod target: `gh pr merge` into a non-prod branch, and `terraform|tofu apply` in a folder listed as
+a non-prod `dir:` entry. Everything else is silence, so `gate.py` and the user's own
 permission rules decide. It never answers deny or ask. A missing fact, a parse error, an exception or a timeout all
 mean prod, which means silence here and an ask from `gate.py`.
 
@@ -24,7 +25,14 @@ from urllib.parse import quote
 from factory_scope import factory_roots
 
 DEADLINE_SECONDS = 5  # one wall-clock budget for every git and gh call; the hook timeout is 10
-PROGRAMS = ("gh",)
+TF_PROGRAMS = ("terraform", "tofu")
+PROGRAMS = ("gh", *TF_PROGRAMS)
+APPLY_FLAGS = {"-input=false", "-no-color", "-compact-warnings", "-auto-approve"}  # no flag changes the target
+LINK_WALK_ENTRIES = 5000  # the symlink walk of the apply folder gives up (asks) past these bounds
+LINK_WALK_SECONDS = 2
+LOCAL_BACKEND_PATHS =("path", "workspace_dir")  # backend config keys that name a folder or file on disk
+UNTRACKED_TF_FILES = ("*.auto.tfvars", "*.auto.tfvars.json", "*_override.tf", "*_override.tf.json", "override.tf",
+                      "override.tf.json")
 FACTS_PATH = "docs/architecture/project-facts.md"
 KINDS = {"branch", "tag", "dir", "workspace", "cmd"}
 FACT_LINE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?(Approvals|Prod targets|Non-prod targets):[ \t]*(.*?)[ \t]*$", re.M)
@@ -380,17 +388,125 @@ def classify(words, cwd, env, payload):
         return "prod", f"internal error ({type(error).__name__})"
 
 
+def apply_args(words):
+    """The words after `apply` for `terraform|tofu [-chdir=DIR] apply ...`, else None."""
+    if words[:1] and words[0] in TF_PROGRAMS:
+        index = 2 if words[1:2] and words[1].startswith("-chdir=") else 1
+        if words[index:index + 1] == ["apply"]:
+            return words[index + 1:]
+    return None
+
+
+def inside(path, folder):
+    return path == folder or path.startswith(folder + os.sep)
+
+
+def refuse_walk_error(error):
+    raise Prod("a folder under the apply folder cannot be listed")
+
+
+def check_no_links(real):
+    """No symlink of any name anywhere under the apply folder, `.terraform` included (RT-014 #453). The session writes
+    state, lock and marker files without a prompt, so any link could move the target. A walk over LINK_WALK_ENTRIES
+    entries or LINK_WALK_SECONDS asks."""
+    end, seen = time.monotonic() + LINK_WALK_SECONDS, 0
+    for folder, names, files in os.walk(real, onerror=refuse_walk_error):  # links are listed, never followed
+        for name in (*names, *files):
+            seen += 1
+            if seen > LINK_WALK_ENTRIES or time.monotonic() > end:
+                raise Prod("the apply folder is too big to check for symlinks")
+            if os.path.islink(os.path.join(folder, name)):
+                raise Prod(f"the apply folder holds a symlink (`{name}`)")
+
+
+def check_terraform_dir(real):
+    """The folder holds no symlink, and the backend state in `.terraform` must not point outside it."""
+    check_no_links(real)
+    state_dir = Path(real, ".terraform")
+    try:
+        state = json.loads((state_dir / "terraform.tfstate").read_text())
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        raise Prod("`.terraform/terraform.tfstate` cannot be read")
+    config = (state.get("backend") or {}).get("config") or {} if isinstance(state, dict) else None
+    if not isinstance(config, dict):
+        raise Prod("`.terraform/terraform.tfstate` has no readable backend block")
+    for key in LOCAL_BACKEND_PATHS:
+        value = config.get(key)
+        if value is not None and not (isinstance(value, str) and inside(os.path.realpath(os.path.join(real, value)), real)):
+            raise Prod(f"the backend `{key}` points outside the apply folder")
+
+
+def check_folder_files(real, env, deadline):
+    """No untracked, ignored or staged tfvars or override file at the top of the folder: terraform loads them silently.
+    -z keeps non-ASCII names raw, so the patterns match them."""
+    unreviewed = git(real, ["ls-files", "-z", "--others", "--", "."], env, deadline) + "\0" + git(
+        real, ["diff", "--cached", "-z", "--name-only", "--relative", "--", "."], env, deadline)
+    for name in filter(None, unreviewed.split("\0")):
+        if "/" not in name and any(fnmatch.fnmatchcase(name, pattern) for pattern in UNTRACKED_TF_FILES):
+            raise Prod(f"the untracked or staged file `{name}` changes what terraform applies")
+
+
+def apply_target(words, args, cwd, root, env, deadline):
+    """(folder relative to the project root, selected workspace) for an apply the hook can read from the command.
+    The folder is the -chdir value or cwd, resolved as the kernel resolves it (symlink first, then `..`); it must be a
+    real directory under the root, with no symlink anywhere on its path. The flags are an allow list and no saved
+    plan file is accepted: a plan carries its own backend and workspace, so the folder does not decide its target.
+
+    shortcut: the workspace is read from `.terraform/environment` (what `terraform workspace select` writes), so a
+    backend that holds the workspace elsewhere is not seen. Upgrade by asking the backend, which needs a network call."""
+    chdir = words[1][len("-chdir="):] if words[1].startswith("-chdir=") else "."
+    if not chdir:
+        raise Prod("-chdir is empty")
+    joined = os.path.join(os.path.realpath(cwd), chdir)
+    real, top = os.path.realpath(joined), str(root)
+    if real != os.path.normpath(joined):
+        raise Prod("the apply folder is, or sits under, a symlink")
+    if not real.startswith(top + os.sep) or not os.path.isdir(real):
+        raise Prod("the apply folder is not a directory inside the project")
+    for arg in args:  # -auto-approve only skips terraform's own prompt, so it stays; a positional arg is a plan file
+        if arg not in APPLY_FLAGS:
+            raise Prod(f"`{arg}` is not on the allowed list for an apply (a saved plan file always asks)")
+    check_terraform_dir(real)
+    check_folder_files(real, env, deadline)
+    try:
+        workspace = Path(real, ".terraform", "environment").read_text().strip() or "default"
+    except FileNotFoundError:
+        workspace = "default"
+    except OSError:
+        raise Prod("the selected workspace cannot be read")
+    return os.path.relpath(real, top), workspace
+
+
+def apply_check(words, args, tool, cwd, env, working, root, deadline):
+    folder, workspace = apply_target(words, args, cwd, root, env, deadline)
+    resolve_program(words[0], env, root, deadline)
+    check_gh_transport(tool, root, cwd, env, deadline)
+    _, facts = all_facts(tool, origin_slug(root, env, deadline), working, cwd, env, deadline)
+    if not all(is_non_prod(f, "dir", folder) for f in facts):
+        raise Prod(f"the apply folder `{folder}` is not listed as a non-prod dir (or is also prod)")
+    if any(k == "workspace" and entry_matches(k, v, workspace) for f in facts for k, v in f.prod):
+        raise Prod(f"the selected workspace `{workspace}` is listed as prod")
+    return f"apply in `{folder}`, a non-prod folder"
+
+
 def prove_non_prod(words, cwd, env, payload):
     if payload.get("agent_id"):
         raise Prod("only the main session gets an allow")
-    if words[:1] != ["gh"] or words[1:3] != ["pr", "merge"]:
-        raise Prod("only `gh pr merge` gets an allow in this version")
+    args = apply_args(words)
+    if args is None and words[:3] != ["gh", "pr", "merge"]:
+        raise Prod("only `gh pr merge` and a non-prod `terraform apply` get an allow in this version")
     if env.get("GH_REPO") or env.get("GH_HOST"):
         raise Prod("the environment redirects gh")
+    if args is not None and any(k.startswith("TF_") and v for k, v in env.items()):
+        raise Prod("a TF_* variable (workspace, data folder, arguments or a variable value) is set")
     deadline = Deadline(DEADLINE_SECONDS)
     root = single_root(cwd, env, deadline)
     tool = resolve_program("gh", env, root, deadline)
     working = read_working_facts(root)
+    if args is not None:
+        return apply_check(words, args, tool, cwd, env, working, root, deadline)
     return merge_verdict(words[3:], tool, cwd, env, working, root, deadline)
 
 

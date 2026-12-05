@@ -46,14 +46,20 @@ class TeamLeadRulesTests(unittest.TestCase):
         self.assertIn("Never let an agent push to a shared branch", guardian)
         self.assertIn("without the user's explicit approval for that specific action, except the non-prod steps", guardian)
 
-    def test_resume_writes_all_only_when_approvals_line_missing_and_never_prod_only(self):
+    def test_migration_writes_prod_only_only_when_prod_targets_are_known(self):
         self.assert_on_line("Migrate the approvals facts", [
-            "Write `Approvals: all` only when the `Approvals` line is missing",
-            "never write `prod-only` in a migration",
-            "keep an existing `Approvals` line as it is, `prod-only` included",
+            "Keep an existing `Approvals` line as it is",
+            "a missing line gets `Approvals: prod-only` only if the prod targets are known",
+            "else `Approvals: all` and one question",
             "first task-branch commit", "no separate push",
         ])
-        self.assertNotIn("Set `Approvals: prod-only` only when", self.line_with("Migrate the approvals facts"))
+        self.assertNotIn("never write `prod-only` in a migration", self.line_with("Migrate the approvals facts"))
+
+    def test_prod_only_is_the_default_with_the_owner_words(self):
+        self.assert_on_line("**Approvals: prod-only.**", [
+            "a project should set `Approvals: prod-only` explicitly, and a missing `Approvals` line asks (the hook fails closed)",
+            "owner's words of 2026-12-05", "quote them in the next status",
+        ])
 
     def test_resume_repairs_bad_targets_without_touching_approvals(self):
         self.assert_on_line("Migrate the approvals facts", [
@@ -75,15 +81,15 @@ class TeamLeadRulesTests(unittest.TestCase):
             "`gh repo view --json defaultBranchRef`", "a default branch named `stable` is prod",
         ])
 
-    def test_no_apply_is_freed_by_prod_only(self):
+    def test_only_prod_and_unlisted_applies_still_ask(self):
         line = self.line_with("**Approvals: prod-only.**")
-        self.assertNotIn("non-prod infra apply", line)
-        self.assertIn("every infrastructure apply (the hook asks on each one in this version)", line)
+        self.assertIn("every prod apply and every apply to a target the facts do not list as non-prod", line)
+        self.assertNotIn("every infrastructure apply", line)
 
     def test_migration_is_marked_and_announced_once(self):
         self.assert_on_line("Migrate the approvals facts", [
             "mark the migrated lines with a comment `by: migration` so they are not mistaken for owner words",
-            "tell the owner once in the next status that `Approvals: prod-only` is an opt-in they can turn on",
+            "tell the owner once in the next status that `prod-only` is now the default and `all` is the opt-out",
         ])
 
     def test_facts_read_from_default_branch_never_unmerged_edit(self):
@@ -125,6 +131,15 @@ class TeamLeadRulesTests(unittest.TestCase):
         self.assertTrue(rows[1].rstrip().endswith("| default |"))
         self.assertIn("root-cause debugging, threat modeling", rows[2])
         self.assertIn("high for root-cause debugging, Architecture design, the Security final gate and Fix round 3", rows[2])
+
+    def test_project_manager_runs_on_sonnet_everywhere(self):
+        root = AGENT.parents[2]
+        manager = (root / "plugin" / "agents" / "project-manager.md").read_text(encoding="utf-8")
+        self.assertIn("\nmodel: sonnet\n", manager)
+        self.assertIn("Sync brief on `sonnet`", self.text)
+        self.assertRegex((root / "README.md").read_text(encoding="utf-8"), r"\*\*Project Manager\*\* \| Sonnet \|")
+        phases = (root / "plugin" / "reference" / "team-lead-phases.md").read_text(encoding="utf-8")
+        self.assertNotRegex(phases, r"Project Manager \(Setup mode, `haiku`\)")
 
     def test_effort_parameter_and_developer_test_floor(self):
         self.assert_on_line("Set the `effort` parameter", [
@@ -178,6 +193,45 @@ class TeamLeadRulesTests(unittest.TestCase):
     def test_status_cadence_off_value(self):
         self.assert_on_line("Event-driven by default", [
             "`Status cadence: off` means no timer and no event reports, only `/software-factory:status` on request",
+        ])
+
+    def test_blocked_commands_go_through_the_ledger_check(self):
+        self.assert_on_line("run `approvals-ledger check` on it", [
+            "`approved`: run it yourself in the main session", "`new`: grep `docs/factory/decisions.md` for a `by: owner` line",
+            "who asks (role), why (task ID and goal), the exact command, the target, the risk",
+            "`never`: it is a gate", "A file is never approval",
+        ])
+
+    def test_brief_quotes_rule_9_16(self):
+        self.assert_on_line("**Permission prompts** (contract rule 9.16)", [
+            "Never retry a blocked, denied or sandbox-failed command with the sandbox off",
+            "Start every Bash `description` with your task ID", "the owner is asked only through the Team Lead",
+        ])
+
+    def test_contract_holds_rule_9_16_and_the_ledger_sentence(self):
+        contract = (AGENT.parents[1] / "reference" / "handoff-contract.md").read_text(encoding="utf-8")
+        self.assertIn("16. **Permission prompts.** Never retry a blocked, denied or sandbox-failed command with the sandbox off, and never work around a prompt. Return `Status: blocked` with `Needs: run <exact command>`, why (task ID and reason) and target.", contract)
+        self.assertIn("The plugin's approvals ledger may answer a permission prompt only by replaying an earlier owner yes to the same request shape, and never for anything this rule gates.", contract)
+
+    def test_contract_goal_lists_the_four_kpi_groups_in_owner_order(self):
+        contract = (AGENT.parents[1] / "reference" / "handoff-contract.md").read_text(encoding="utf-8")
+        goal = contract.split("\n## Goal\n", 1)[1].split("\n## ", 1)[0]
+        positions = [goal.index(f"`{key}`") for key in ("attention", "quality", "cost", "speed")]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("owner attention and corrections first, then cost and speed", goal)
+        self.assertIn("week over week", goal)
+
+    def test_every_agent_points_at_the_contract_goal(self):
+        agents = sorted(AGENT.parent.glob("*.md"))
+        self.assertGreaterEqual(len(agents), 14)
+        for path in agents:
+            with self.subTest(agent=path.name):
+                self.assertIn("contract's `## Goal` section", path.read_text(encoding="utf-8"))
+
+    def test_team_lead_names_the_kpi_that_moved_most_in_status_and_digest(self):
+        self.assert_on_line("**Goal.**", [
+            "Every status and the daily digest name the KPI that moved most, up or down",
+            "the cause of any that got worse",
         ])
 
     def test_line_growth_within_budget(self):
