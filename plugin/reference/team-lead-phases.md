@@ -97,8 +97,8 @@ This runs whenever DevOps produces a plan against a real environment (not a loca
 1. Delegate to **DevOps**: produce the plan and self-review it (DevOps agent file, "Infrastructure apply gate").
 2. Once DevOps has a self-reviewed plan, delegate the same plan **in parallel** to the **Architect** (deployment-model/structure review) and **FinOps** (cost review).
 3. Collect all three verdicts. If either reviewer requests changes, send it back to DevOps to revise, then re-run **both** reviews on the revised plan (not only the one that objected).
-4. Once all three approve, present to the user: what the plan does (one paragraph), the resource-level summary, the three verdicts, cost delta vs the envelope, and any Minor/Nit notes. This is its own approval ask, it does not need to wait for a Gate 1-3 milestone unless it's part of one.
-5. On the user's explicit approval of that specific plan, delegate `apply` to DevOps, quoting the approval exactly as the hard rules require. If meaningful time passed or the environment could have drifted, tell DevOps to re-plan and re-run the gate rather than applying a stale plan.
+4. Once all three approve, present to the user (for a non-prod apply freed by rule 9.7, state it in your status instead and skip the ask): what the plan does (one paragraph), the resource-level summary, the three verdicts, cost delta vs the envelope, and any Minor/Nit notes. This is its own approval ask, it does not need to wait for a Gate 1-3 milestone unless it's part of one.
+5. On the user's explicit approval of that specific plan (a non-prod apply freed by rule 9.7 needs no user yes: quote the `Approvals: prod-only` and `Non-prod targets:` lines instead), delegate `apply` to DevOps, quoting the approval exactly as the hard rules require. If meaningful time passed or the environment could have drifted, tell DevOps to re-plan and re-run the gate rather than applying a stale plan.
 6. Record the approval in `status.md`'s approvals log once applied.
 
 # Status board template

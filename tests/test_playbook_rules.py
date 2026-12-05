@@ -184,6 +184,24 @@ class DeployPhaseTests(unittest.TestCase):
         self.assertIn("prod-only exception in contract rule 9.7", line)
         self.assertIn("removes only the user's yes for a non-prod apply, never the reviewed plan: every apply keeps every other step, whether its target is prod or non-prod", line)
 
+    def test_a_non_prod_apply_needs_no_user_yes_in_every_gate_step_449(self):
+        step4 = line_with(self.gate, "4. Once all three approve")
+        step5 = line_with(self.gate, "5. On the user's explicit approval")
+        self.assertIn("for a non-prod apply freed by rule 9.7, state it in your status instead and skip the ask", step4)
+        self.assertIn("a non-prod apply freed by rule 9.7 needs no user yes", step5)
+        contract = line_with(text("reference/handoff-contract.md"), "**Infrastructure apply gate**")
+        self.assertIn("except a non-prod apply freed by rule 9.7, which keeps the reviewed plan but needs no user yes", contract)
+        devops = text("agents/devops-engineer.md")
+        self.assertIn("never `apply`, except a non-prod apply the Team Lead's delegation frees under contract rule 9.7",
+                      line_with(devops, "Produce an infrastructure **plan**"))
+        step6 = line_with(devops, "6. **Apply only on explicit approval.**")
+        self.assertIn("a non-prod apply freed by rule 9.7 needs the two quoted facts lines instead of the user's yes", step6)
+
+    def test_a_missing_approvals_line_asks_447(self):
+        rule = line_with(text("reference/handoff-contract.md"), "**Exception** (approval mode)")
+        self.assertNotIn("sets no `Approvals` line", rule)
+        self.assertIn("a missing line asks", rule)
+
 
 class LogTemplateTests(unittest.TestCase):
     def setUp(self):
@@ -330,8 +348,10 @@ class HealthSkillTests(unittest.TestCase):
 
     def test_warns_when_prod_only_and_an_ask_rule_matches_merge_but_keeps_apply_rules(self):
         for fragment in ("`Approvals: prod-only`", "`gh pr merge`", "is `warn`",
-                         "Ask rules for `terraform` and `tofu` apply are not a warning", "they should stay"):
+                         "A rule that matches `terraform` or `tofu` apply is also `warn`",
+                         "keep the ask rules for destroy, release, force push and prod promote"):
             self.assertIn(fragment, self.line)
+        self.assertNotIn("they should stay", self.line)
         self.assertNotIn("`terraform ... apply`", self.line)
 
     def test_quotes_the_lines_to_remove_and_stays_read_only(self):

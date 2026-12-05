@@ -27,7 +27,10 @@ from factory_scope import factory_roots
 DEADLINE_SECONDS = 5  # one wall-clock budget for every git and gh call; the hook timeout is 10
 TF_PROGRAMS = ("terraform", "tofu")
 PROGRAMS = ("gh", *TF_PROGRAMS)
-APPLY_FLAGS = {"-input=false", "-no-color", "-compact-warnings", "-auto-approve"}
+APPLY_FLAGS = {"-input=false", "-no-color", "-compact-warnings"}
+LOCAL_BACKEND_PATHS = ("path", "workspace_dir")  # backend config keys that name a folder or file on disk
+UNTRACKED_TF_FILES = ("*.auto.tfvars", "*.auto.tfvars.json", "*_override.tf", "*_override.tf.json", "override.tf",
+                      "override.tf.json")
 FACTS_PATH = "docs/architecture/project-facts.md"
 KINDS = {"branch", "tag", "dir", "workspace", "cmd"}
 FACT_LINE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?(Approvals|Prod targets|Non-prod targets):[ \t]*(.*?)[ \t]*$", re.M)
@@ -392,34 +395,62 @@ def apply_args(words):
     return None
 
 
-def apply_target(words, args, cwd, root):
+def inside(path, folder):
+    return path == folder or path.startswith(folder + os.sep)
+
+
+def check_terraform_dir(real):
+    """The folder's `.terraform` must be a real folder inside it, and its backend state must not point outside it.
+    The session writes these files without a prompt, so a link or a foreign path would move the target."""
+    state_dir = Path(real, ".terraform")
+    for path in (state_dir, state_dir / "environment", state_dir / "terraform.tfstate"):
+        if path.is_symlink() or (path.exists() and not inside(os.path.realpath(path), real)):
+            raise Prod("`.terraform` or a file in it is a symlink or resolves outside the apply folder")
+    try:
+        state = json.loads((state_dir / "terraform.tfstate").read_text())
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        raise Prod("`.terraform/terraform.tfstate` cannot be read")
+    config = (state.get("backend") or {}).get("config") or {} if isinstance(state, dict) else None
+    if not isinstance(config, dict):
+        raise Prod("`.terraform/terraform.tfstate` has no readable backend block")
+    for key in LOCAL_BACKEND_PATHS:
+        value = config.get(key)
+        if value is not None and not (isinstance(value, str) and inside(os.path.realpath(os.path.join(real, value)), real)):
+            raise Prod(f"the backend `{key}` points outside the apply folder")
+
+
+def check_folder_files(real, env, deadline):
+    """No untracked (or ignored) tfvars or override file at the top of the folder: terraform loads them silently."""
+    listing = git(real, ["ls-files", "--others", "--", "."], env, deadline)
+    for name in listing.splitlines():
+        if "/" not in name and any(fnmatch.fnmatchcase(name, pattern) for pattern in UNTRACKED_TF_FILES):
+            raise Prod(f"the untracked file `{name}` changes what terraform applies")
+
+
+def apply_target(words, args, cwd, root, env, deadline):
     """(folder relative to the project root, selected workspace) for an apply the hook can read from the command.
-    The folder is the -chdir value or cwd; it must be a real directory under the root, with no symlink anywhere on
-    its path. The flags are an allow list; -auto-approve needs a plan file that sits inside the folder.
+    The folder is the -chdir value or cwd, resolved as the kernel resolves it (symlink first, then `..`); it must be a
+    real directory under the root, with no symlink anywhere on its path. The flags are an allow list and no saved
+    plan file is accepted: a plan carries its own backend and workspace, so the folder does not decide its target.
 
     shortcut: the workspace is read from `.terraform/environment` (what `terraform workspace select` writes), so a
     backend that holds the workspace elsewhere is not seen. Upgrade by asking the backend, which needs a network call."""
     chdir = words[1][len("-chdir="):] if words[1].startswith("-chdir=") else "."
     if not chdir:
         raise Prod("-chdir is empty")
-    folder = os.path.normpath(os.path.join(os.path.realpath(cwd), chdir))
-    real, top = os.path.realpath(folder), str(root)
-    if real != folder:
+    joined = os.path.join(os.path.realpath(cwd), chdir)
+    real, top = os.path.realpath(joined), str(root)
+    if real != os.path.normpath(joined):
         raise Prod("the apply folder is, or sits under, a symlink")
     if not real.startswith(top + os.sep) or not os.path.isdir(real):
         raise Prod("the apply folder is not a directory inside the project")
-    plan, auto = None, False
     for arg in args:
-        if arg in APPLY_FLAGS:
-            auto = auto or arg == "-auto-approve"
-        elif arg.startswith("-") or plan is not None:
-            raise Prod(f"`{arg}` is not on the allowed list for an apply")
-        else:
-            plan = os.path.realpath(os.path.join(real, arg))
-    if auto and plan is None:
-        raise Prod("-auto-approve needs a plan file")
-    if plan is not None and not (plan.startswith(real + os.sep) and os.path.isfile(plan)):
-        raise Prod("the plan file is missing or outside the apply folder")
+        if arg not in APPLY_FLAGS:
+            raise Prod(f"`{arg}` is not on the allowed list for an apply (a saved plan file always asks)")
+    check_terraform_dir(real)
+    check_folder_files(real, env, deadline)
     try:
         workspace = Path(real, ".terraform", "environment").read_text().strip() or "default"
     except FileNotFoundError:
@@ -430,7 +461,7 @@ def apply_target(words, args, cwd, root):
 
 
 def apply_check(words, args, tool, cwd, env, working, root, deadline):
-    folder, workspace = apply_target(words, args, cwd, root)
+    folder, workspace = apply_target(words, args, cwd, root, env, deadline)
     resolve_program(words[0], env, root, deadline)
     check_gh_transport(tool, root, cwd, env, deadline)
     _, facts = all_facts(tool, origin_slug(root, env, deadline), working, cwd, env, deadline)
@@ -449,9 +480,8 @@ def prove_non_prod(words, cwd, env, payload):
         raise Prod("only `gh pr merge` and a non-prod `terraform apply` get an allow in this version")
     if env.get("GH_REPO") or env.get("GH_HOST"):
         raise Prod("the environment redirects gh")
-    if args is not None and (env.get("TF_WORKSPACE") or env.get("TF_DATA_DIR")
-                             or any(k.startswith("TF_CLI_ARGS") and v for k, v in env.items())):
-        raise Prod("the environment changes terraform's workspace, data folder or arguments")
+    if args is not None and any(k.startswith("TF_") and v for k, v in env.items()):
+        raise Prod("a TF_* variable (workspace, data folder, arguments or a variable value) is set")
     deadline = Deadline(DEADLINE_SECONDS)
     root = single_root(cwd, env, deadline)
     tool = resolve_program("gh", env, root, deadline)
