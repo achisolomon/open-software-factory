@@ -26,7 +26,7 @@ The subject is `[P<N>] <customer symptom in plain words> (<env>)`. Never the met
 - AS-2d: it is at most 120 characters.
 
 ### AS-3 Body
-Exactly these headings, in this order: Customer impact, What happens if not handled, Priority, Do now, Investigate. Do now is a numbered list and its last step says how to confirm the fix. Investigate holds the query, the metric and the runbook.
+Exactly these headings, in this order: Customer impact, What happens if not handled, Priority, Do now, Investigate. Do now is a numbered list and its last step says how to confirm the fix. Investigate holds the query, the metric and the runbook. Investigate and any label extractor carry no request data, tokens or personal data; link to the log query instead.
 - AS-3a: the five headings are present, in order, each with text.
 - AS-3b: Do now is numbered.
 - AS-3c: no TODO, TBD or placeholder text.
@@ -69,11 +69,11 @@ A budget alert never starts below 0.8 of the amount, and a P3 budget carries the
 Product writes the subject, Customer impact and Priority. The SRE writes the threshold, the levels and bands, the tier, the guards, the family and What happens if not handled. DevOps, with the SRE, writes Do now, Investigate, the links and the runbook. The owner decides disputes and the decision is cited by date.
 
 ### AS-13 A lint enforces the mechanical rules
-A CI lint checks every check id above and in the appendix. Its allowlist only shrinks: a new entry fails.
+A CI lint checks every check id above and in the appendix. Its allowlist only shrinks: an entry passes only if it was already in the base allowlist, or its check id is new since base and the resource has no base entry. A swapped line, a renamed check id on a resource with base debt, and a stale entry fail. Fewer lines pass.
 
 ## Levels per family
 
-A family is one symptom on one resource (for example disk use on one volume). It has 1 to 3 levels, each with a different priority. Example: disk 80% P3, 90% P2, 95% P1. Only the highest open level counts: the bands of a family never overlap, so when disk use reaches 92% only the P2 incident is open.
+A family is one symptom on one resource (for example disk use on one volume). It has 1 to 3 levels, each with a different priority. Example: disk 80% P3, 90% P2, 95% P1. Only the highest true level is open at any time: the bands of a family never overlap, so when disk use reaches 92% only the P2 incident is open.
 
 - Each level has a floor. Every level but the top one has a ceiling equal to the next level's floor. The top level has no ceiling.
 - The P3 level routes to an issue. That issue stays open when a higher level opens.
@@ -82,10 +82,10 @@ A family is one symptom on one resource (for example disk use on one volume). It
 
 Banding mechanisms, in order of preference. Use the first one that fits:
 
-1. Code-computed level marker. The service computes the level once and emits it as a structured field (for example `jsonPayload.alert_level = "P2"`, or a metric label). Each level's alert matches exactly one value, by field equality, never message text. Put no request data in the field. A text-payload match is not a marker and fails AS-5d.
-2. Floor and ceiling band. Each level's condition is `value >= floor AND value < ceiling`, the ceiling being the next level's floor.
-3. Query lower unless higher. One query per level: `<lower expression> unless <higher expression>`.
-4. Budget thresholds. One budget holds every level as a threshold rule (for example 0.8, 0.9, 1.0). Each message names the crossed threshold and the router acts only on the highest one.
+1. Code-computed level marker. The service computes the level once and emits it as a structured field (for example `jsonPayload.alert_level = "P2"`, or a metric label). Each level's alert matches exactly one value, by field equality, never message text. Put no request data in the field. A text-payload match is not a marker and fails AS-5d. Use it when the code owns the signal: it is exclusive by construction.
+2. Floor and ceiling band. Each level's condition is `value >= floor AND value < ceiling`, the ceiling being the next level's floor. Use it for a platform metric with a plain threshold.
+3. Query lower unless higher. One query per level: `<lower expression> unless <higher expression>`. Use it for PromQL conditions where a ceiling cannot be written.
+4. Budget thresholds. One budget holds every level as a threshold rule (for example 0.8, 0.9, 1.0). Each message names the crossed threshold and the router acts only on the highest one. Use it for spend alerts.
 
 ## Appendix: GCP and Terraform checks
 

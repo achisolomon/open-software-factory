@@ -79,4 +79,4 @@ Investigate
 The lag chart on the dashboard. Runbook: https://shop.example/runbooks/ttl-lag
 ```
 
-Fails: rule-3
+Fails: rule 3
