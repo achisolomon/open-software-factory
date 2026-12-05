@@ -189,6 +189,22 @@ class PrivateCheckTests(unittest.TestCase):
         self.commit("add blob")
         self.assert_clean(self.check_branch())
 
+    def test_minus_diff_attribute_does_not_hide_a_secret(self):
+        self.write(".gitattributes", "*.md -diff\n")
+        self.write("notes.md", "key " + "ghp_" + "a" * 24 + "\n")
+        self.commit("add notes")
+        self.assert_hit(self.check_branch(), "notes.md:1: token")
+
+    def test_binary_blob_still_gets_secret_shapes(self):
+        (self.repo / "blob.bin").write_bytes(b"\x00 ghp_" + b"a" * 24 + b"\x00")
+        self.commit("add blob")
+        self.assert_hit(self.check_branch(), "blob.bin:1: token")
+
+    def test_text_file_with_one_nul_byte_still_gets_the_home_path_rule(self):
+        (self.repo / "a.txt").write_bytes(b"\x00\n" + (USERS_DIR + "someone/x\n").encode())
+        self.commit("add a")
+        self.assert_hit(self.check_branch(), "a.txt:2: home path")
+
     def test_untracked_binary_file_gets_the_word_check_only(self):
         (self.repo / "blob.bin").write_bytes(b"\x00\x01\n~/x \n\x00")
         self.assert_clean(self.check_branch())

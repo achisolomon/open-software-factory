@@ -11,7 +11,9 @@ A hit prints `<where>: private word (list line <n>)` or `<where>: <pattern name>
 a path that holds a private word is printed as `file name (path hidden)`, so the output is safe to paste into
 a report. `--exclude` skips untracked files only (working notes); tracked and committed changes are always
 scanned. Author and committer lines get the full line scan unless `--allow-identity` names them exactly.
-Binary files (git's rule: a NUL byte) get the private word check only, since random bytes trip the secret shapes.
+Binary content is decided by content, never by .gitattributes: a file whose added lines hold a NUL byte (for an
+untracked file, a NUL in the first 8000 bytes) skips only the tilde path, email and em dash rules, which random
+bytes trip. The word check and every other secret shape still run.
 Exit 0 clean, 1 hit, 2 bad input. Stdlib only.
 """
 
@@ -35,6 +37,7 @@ ORIGIN = re.compile(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
 # --no-ext-diff and --no-textconv: a configured diff driver must not rewrite or hide what is added.
 DIFF_OPTIONS = ("-U0", "--no-color", "--text", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/")
 QUOTE_ESCAPES = {'"': '"', "\\": "\\", "t": "\t", "n": "\n", "r": "\r"}
+RANDOM_BYTE_RULES = ("tilde path", "email")  # random bytes match these by chance
 BINARY_SNIFF_BYTES = 8000  # git's own rule: a NUL byte in the first 8000 bytes means binary
 
 
@@ -113,10 +116,15 @@ class Scanner:
             self.add(where, f"private word (list line {number})")
 
     def line(self, where, text):
-        self.name(where, text)
         if EM_DASH in text:
             self.add(where, "em dash")
-        for hit in retro_scrub.scrub_text(where, NOREPLY.sub("", text), retro_scrub.SCRUB_PATTERNS):
+        self.binary_line(where, text, retro_scrub.SCRUB_PATTERNS)
+
+    def binary_line(self, where, text, patterns=None):
+        """The word check and the secret shapes that random bytes do not trip (not tilde path, email, em dash)."""
+        patterns = patterns or [p for p in retro_scrub.SCRUB_PATTERNS if p[0] not in RANDOM_BYTE_RULES]
+        self.name(where, text)
+        for hit in retro_scrub.scrub_text(where, NOREPLY.sub("", text), patterns):
             self.add(where, hit["pattern"])
 
 
@@ -145,28 +153,12 @@ def diff_path(header):
     return name[2:] if name.startswith("b/") else None
 
 
-def binary_paths(top, revisions):
-    """Paths git treats as binary (numstat shows `-`), read raw with -z so no name is quoted."""
-    tokens = git(top, "diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", *revisions).split("\0")
-    paths, index = set(), 0
-    while index < len(tokens):
-        stat = tokens[index]
-        index += 1
-        added, _, rest = stat.partition("\t")
-        path = rest.partition("\t")[2]
-        if stat and not path:  # a rename: the stat is followed by the old and the new name
-            path, index = tokens[index + 1], index + 2
-        if added == "-":
-            paths.add(path)
-    return paths
-
-
 def scan_branch(scanner, top, base, excludes=(), identities=()):
     for revisions in ((f"{base}...HEAD",), ("--cached", base), (base,)):
-        binary = binary_paths(top, revisions)
-        for path, number, text in added_lines(git(top, "diff", *DIFF_OPTIONS, *revisions)):
-            # Random bytes trip the secret shapes, so a binary file gets the private word check only.
-            check = scanner.name if path in binary else scanner.line
+        added = list(added_lines(git(top, "diff", *DIFF_OPTIONS, *revisions)))
+        binary = {path for path, _, text in added if "\0" in text}  # by content: .gitattributes cannot switch it off
+        for path, number, text in added:
+            check = scanner.binary_line if path in binary else scanner.line
             check(f"{scanner.label(path)}:{number}", text)
     for revisions in ((f"{base}...HEAD",), ("--cached", base), (base,)):
         for path in filter(None, git(top, "diff", "--name-only", "-z", "--diff-filter=AR", *revisions).split("\0")):
@@ -194,7 +186,7 @@ def scan_file(scanner, path, label):
         data = Path(path).read_bytes()
     except OSError as error:
         raise InputError(f"cannot read {label}: {error.__class__.__name__}")
-    check = scanner.name if b"\0" in data[:BINARY_SNIFF_BYTES] else scanner.line
+    check = scanner.binary_line if b"\0" in data[:BINARY_SNIFF_BYTES] else scanner.line
     for number, text_line in enumerate(data.decode(errors="replace").splitlines(), 1):
         check(f"{label}:{number}", text_line)
 
