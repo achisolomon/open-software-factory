@@ -1,0 +1,711 @@
+#!/usr/bin/env python3
+"""Lint Terraform alert policies against the actionable-alerts standard.
+
+Usage:
+  alert-lint [--root DIR] [--config PATH]
+  alert-lint --version
+
+Reads the *.tf files under the config's lint.paths (default: the whole root) with its own small
+parser (blocks, attributes, strings, heredocs; no HCL library, nothing is evaluated). Each platform
+resource is mapped to one neutral record; the AS-* checks run on the record, the GCP-* and TF-*
+checks on the raw block. Output: `<file>:<line> <resource> <check-id> <message>`, one per failure.
+
+Exit codes: 0 ok, 1 failures, 2 usage, parse or config error (one line on stderr, no traceback).
+The config is JSON (default <root>/docs/operations/alerts/config.json); a missing file means defaults.
+Stdlib only, Python 3.9+. Never evals, never shells out, never follows symlinks.
+
+shortcut: expressions, `for_each` maps, `/* */` comments and one-line blocks are not evaluated or
+parsed; upgrade path is a `--plan-json` mode on `terraform show -json` (deferred).
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+
+# Replaced when the script is vendored into a project (as `owner-rules`); the plugin copy has no version.
+BAKED_VERSION = "unknown"
+
+MAX_LINE = 2000  # S-8: every regex only sees lines capped at this many characters
+MAX_REGEX = 200
+MAX_DEPTH = 64
+MAX_FILE_BYTES = 2_000_000
+DEFAULT_CONFIG_PATH = os.path.join("docs", "operations", "alerts", "config.json")
+
+CHECKS = {
+    "AS-1a": "severity is set",
+    "AS-1b": "severity agrees with the priority label",
+    "AS-1c": "notification channels match the priority",
+    "AS-2a": "subject is set",
+    "AS-2b": "subject starts with [P<N>] matching the priority",
+    "AS-2c": "subject ends with an environment suffix",
+    "AS-2d": "subject is at most 120 characters",
+    "AS-3a": "five headings in order, each with text",
+    "AS-3b": "Do now is numbered",
+    "AS-3c": "no TODO, TBD or placeholder text",
+    "AS-4a": "one to three links",
+    "AS-5a": "tier is set",
+    "AS-5b": "family is set and has an act-now sibling",
+    "AS-5c": "a single act-now alert has a signal",
+    "AS-5d": "a family has one to three levels with distinct priorities",
+    "AS-6a": "no zero threshold on a traffic metric unless signal is event",
+    "AS-7a": "notification prompts are OPENED (P1 may add CLOSED)",
+    "AS-8a": "dev policies use a dev channel and prod policies never do",
+    "AS-11a": "no budget threshold below 0.8",
+    "AS-11b": "a P3 budget carries the 1.0 current-spend rule",
+    "GCP-1": "no CLOSED prompt on a log-match policy",
+    "GCP-2": "a log-match policy sets notification_rate_limit",
+    "GCP-3": "a threshold on a user log metric sets auto_close",
+    "GCP-4": "at most one PromQL condition per policy",
+    "GCP-5": "a budget with threshold rules keeps an email option",
+    "GCP-6": "budget display name is at most 60 characters",
+    "GCP-7": "link display_name is at most 63 characters",
+    "TF-1": "no for_each on an alert policy",
+}
+
+DEFAULT_CONFIG = {
+    "version": 1,
+    "lint": {
+        "paths": ["."],
+        "skip_dirs": [".terraform", ".git", ".claude", "node_modules"],
+        "env_suffixes": ["dev", "prod"],
+        "dev_paths": [],
+        "channels": {
+            "p1": [r"\blocal\.p1_channels\b"],
+            "p2": [r"\blocal\.p2_channels\b"],
+            "p3": [r"\blocal\.p3_channels\b"],
+            "dev": [],
+        },
+        "traffic_metrics": [
+            r"loadbalancing\.googleapis\.com/https/request_count",
+            r"run\.googleapis\.com/request_count",
+            r"appengine\.googleapis\.com/http/server/response_count",
+            r"cloudfunctions\.googleapis\.com/function/execution_count",
+        ],
+        "allowlist": "docs/operations/alerts/lint-allowlist.txt",
+        "issue_url": r"https://github\.com/[^/\s]+/[^/\s]+/issues/\d+",
+        "extra_checks": [],
+    },
+    "route": {"paths": [], "lines": []},
+    "review": {"every_days": 7, "history_script": None, "read_identity": None, "dev_identity": None},
+    "p3": {"route": "github-issue", "label": "p3-alert"},
+}
+
+SEVERITY_BY_PRIORITY = {"p1": "CRITICAL", "p2": "ERROR", "p3": "WARNING"}
+TIERS = ("act-now", "build-up")
+SIGNALS = ("event", "state")
+HEADINGS = ("Customer impact", "What happens if not handled", "Priority", "Do now", "Investigate")
+MAX_SUBJECT = 120
+MAX_LINK_NAME = 63
+MIN_BUDGET_THRESHOLD = 0.8
+
+
+class LintError(Exception):
+    """A usage, parse or config problem: reported as one line, exit 2."""
+
+
+# ---------------------------------------------------------------- config
+
+def _is_str(value):
+    return isinstance(value, str)
+
+
+def _is_str_or_none(value):
+    return value is None or isinstance(value, str)
+
+
+def _is_strlist(value):
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _is_relpath(value):
+    return isinstance(value, str) and not os.path.isabs(value) and ".." not in value.split("/")
+
+
+def _is_relpath_list(value):
+    return isinstance(value, list) and all(_is_relpath(item) for item in value)
+
+
+def _is_regex(value):
+    if not isinstance(value, str) or len(value) > MAX_REGEX:
+        return False
+    try:
+        re.compile(value)
+    except re.error:
+        return False
+    return True
+
+
+def _is_regex_list(value):
+    return isinstance(value, list) and all(_is_regex(item) for item in value)
+
+
+def _is_channels(value):
+    return isinstance(value, dict) and set(value) <= {"p1", "p2", "p3", "dev"} and all(
+        _is_regex_list(item) for item in value.values()
+    )
+
+
+def _is_days(value):
+    return type(value) is int and 1 <= value <= 7
+
+
+SCHEMA = {
+    "lint": {
+        "paths": _is_relpath_list, "skip_dirs": _is_strlist, "env_suffixes": _is_strlist,
+        "dev_paths": _is_strlist, "channels": _is_channels, "traffic_metrics": _is_regex_list,
+        "allowlist": _is_relpath, "issue_url": _is_regex, "extra_checks": _is_relpath_list,
+    },
+    "route": {"paths": _is_regex_list, "lines": _is_regex_list},
+    "review": {
+        "every_days": _is_days, "history_script": _is_str_or_none,
+        "read_identity": _is_str_or_none, "dev_identity": _is_str_or_none,
+    },
+    "p3": {"route": lambda v: v in ("github-issue", "email-digest", "ticket", "chat"), "label": _is_str},
+}
+
+
+def load_config(path):
+    """Defaults overlaid with the file at path; a missing file means defaults."""
+    config = json.loads(json.dumps(DEFAULT_CONFIG))  # a deep copy with the allowed imports
+    if not os.path.isfile(path):
+        return config
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise LintError("config %s is not readable JSON: %s" % (path, exc))
+    if not isinstance(raw, dict):
+        raise LintError("config must be a JSON object")
+    if type(raw.get("version")) is not int or raw["version"] != 1:
+        raise LintError("config: version must be the integer 1")
+    for section, values in raw.items():
+        if section == "version":
+            continue
+        if section not in SCHEMA:
+            raise LintError("config: unknown key %s" % section)
+        if not isinstance(values, dict):
+            raise LintError("config: %s must be an object" % section)
+        for key, value in values.items():
+            if key not in SCHEMA[section]:
+                raise LintError("config: unknown key %s.%s" % (section, key))
+            if not SCHEMA[section][key](value):
+                raise LintError("config: %s.%s has the wrong type or value" % (section, key))
+            if isinstance(value, dict):
+                config[section][key].update(value)
+            else:
+                config[section][key] = value
+    return config
+
+
+# ---------------------------------------------------------------- parser
+
+BLOCK_OPEN = re.compile(r'^([A-Za-z_][\w-]*)((?:\s+(?:"[^"]*"|[\w-]+))*)\s*\{$')
+ATTRIBUTE = re.compile(r"^([A-Za-z_][\w-]*)\s*=\s*(.*)$")
+HEREDOC = re.compile(r"^<<-?([A-Za-z_]\w*)$")
+QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
+LABELS = re.compile(r'"([^"]*)"|([\w-]+)')
+LABEL_PAIR = re.compile(r'([\w-]+)\s*=\s*"([^"]*)"')
+
+
+class Block:
+    def __init__(self, kind, labels, line):
+        self.kind = kind
+        self.labels = labels
+        self.line = line
+        self.attrs = {}  # name -> (value text, line, is_heredoc)
+        self.children = []
+
+    def kids(self, kind):
+        return [child for child in self.children if child.kind == kind]
+
+    def first(self, kind):
+        found = self.kids(kind)
+        return found[0] if found else None
+
+    def lit(self, name):
+        """The literal string value of an attribute, or None when absent or an expression."""
+        attr = self.attrs.get(name)
+        if attr is None:
+            return None
+        text, _, heredoc = attr
+        if heredoc:
+            return text
+        match = QUOTED.fullmatch(text.strip())
+        return match.group(1) if match else None
+
+
+def _scan(line):
+    """Split off a trailing comment and count bracket depth, both outside strings."""
+    in_string, depth, index = False, 0, 0
+    while index < len(line):
+        char = line[index]
+        if in_string:
+            if char == "\\":
+                index += 1
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "#" or line.startswith("//", index):
+            return line[:index], depth
+        elif char in "[{(":
+            depth += 1
+        elif char in "]})":
+            depth -= 1
+        index += 1
+    return line, depth
+
+
+def parse_hcl(text):
+    """Parse HCL text into a root Block. Raises LintError on an unterminated or too deep construct."""
+    lines = [line[:MAX_LINE] for line in text.split("\n")]
+    root = Block("", [], 0)
+    stack = [root]
+    index = 0
+    while index < len(lines):
+        number = index + 1
+        code, depth = _scan(lines[index])
+        code = code.strip()
+        index += 1
+        if not code:
+            continue
+        attribute = ATTRIBUTE.match(code)
+        if attribute:
+            name, value = attribute.group(1), attribute.group(2).strip()
+            heredoc = HEREDOC.match(value)
+            if heredoc:
+                body = []
+                while True:
+                    if index >= len(lines):
+                        raise LintError("unterminated heredoc starting at line %d" % number)
+                    index += 1
+                    if lines[index - 1].strip() == heredoc.group(1):
+                        break
+                    body.append(lines[index - 1])
+                stack[-1].attrs[name] = ("\n".join(body), number, True)
+                continue
+            first, depth = _scan(value)
+            parts = [first.strip()]
+            while depth > 0:
+                if index >= len(lines):
+                    raise LintError("unterminated value starting at line %d" % number)
+                part, delta = _scan(lines[index])
+                parts.append(part.strip())
+                depth += delta
+                index += 1
+            stack[-1].attrs[name] = (" ".join(parts), number, False)
+            continue
+        opening = BLOCK_OPEN.match(code)
+        if opening:
+            if len(stack) > MAX_DEPTH:
+                raise LintError("blocks nested deeper than %d at line %d" % (MAX_DEPTH, number))
+            labels = [a or b for a, b in LABELS.findall(opening.group(2))]
+            block = Block(opening.group(1), labels, number)
+            stack[-1].children.append(block)
+            stack.append(block)
+        elif code == "}":
+            if len(stack) == 1:
+                raise LintError("unexpected } at line %d" % number)
+            stack.pop()
+    if len(stack) > 1:
+        raise LintError("block %s opened at line %d is never closed" % (stack[-1].kind, stack[-1].line))
+    return root
+
+
+# ---------------------------------------------------------------- records
+
+class Record:
+    """One alert policy or budget in platform-neutral form."""
+
+    def __init__(self, kind, file, block, **fields):
+        self.kind = kind
+        self.file = file
+        self.block = block
+        self.resource = "%s.%s" % (block.labels[0], block.labels[1])
+        self.line = block.line
+        self.subject = fields.get("subject")
+        self.content = fields.get("content", "")
+        self.links = fields.get("links", [])
+        self.priority = fields.get("priority")
+        self.severity = fields.get("severity")
+        self.tier = fields.get("tier")
+        self.family = fields.get("family")
+        self.signal = fields.get("signal")
+        self.channels = fields.get("channels", "")
+        self.prompts = fields.get("prompts")
+        self.conditions = fields.get("conditions", [])
+        self.thresholds = fields.get("thresholds", [])
+
+
+def _labels(block):
+    attr = block.attrs.get("user_labels")
+    return {key: value.lower() for key, value in LABEL_PAIR.findall(attr[0])} if attr else {}
+
+
+def gcp_alert(file, block):
+    labels = _labels(block)
+    doc = block.first("documentation")
+    strategy = block.first("alert_strategy")
+    prompts = None
+    if strategy is not None and "notification_prompts" in strategy.attrs:
+        prompts = re.findall(r'"([^"]*)"', strategy.attrs["notification_prompts"][0])
+    channels = block.attrs.get("notification_channels")
+    return Record(
+        "alert", file, block,
+        subject=block.lit("display_name"),
+        content=(doc.lit("content") or "").replace("\\n", "\n") if doc else "",
+        links=[(link.lit("display_name") or "", link.lit("url") or "") for link in doc.kids("links")] if doc else [],
+        priority=labels.get("priority"),
+        severity=block.lit("severity"),
+        tier=labels.get("tier"),
+        family=labels.get("family"),
+        signal=labels.get("signal"),
+        channels=channels[0] if channels else "",
+        prompts=prompts,
+        conditions=[inner for cond in block.kids("conditions") for inner in cond.children],
+    )
+
+
+def gcp_budget(file, block):
+    thresholds = []
+    for rule in block.kids("threshold_rules"):
+        try:
+            percent = float(rule.attrs["threshold_percent"][0])
+        except (KeyError, ValueError):
+            continue
+        thresholds.append((percent, rule.lit("spend_basis") or "CURRENT_SPEND"))
+    return Record("budget", file, block, subject=block.lit("display_name"), thresholds=thresholds)
+
+
+MAPPERS = {"google_monitoring_alert_policy": gcp_alert, "google_billing_budget": gcp_budget}
+
+
+# ---------------------------------------------------------------- checks
+
+CHECK_FUNCS = {}  # id -> (record kind, function(record, context) -> message or None)
+
+
+def check(check_id, kind="alert"):
+    def register(function):
+        CHECK_FUNCS[check_id] = (kind, function)
+        return function
+    return register
+
+
+class Context:
+    def __init__(self, config, records):
+        self.config = config["lint"]
+        self.families = {}
+        for record in records:
+            if record.kind == "alert" and record.family:
+                self.families.setdefault(record.family, []).append(record)
+
+    def act_now_in(self, family):
+        return [r for r in self.families.get(family, []) if r.tier == "act-now"]
+
+
+def _matches_any(patterns, text):
+    return any(re.search(pattern, text) for pattern in patterns)
+
+
+def _log_match(record):
+    return any(cond.kind == "condition_matched_log" for cond in record.conditions)
+
+
+def _thresholds(record):
+    return [cond for cond in record.conditions if cond.kind == "condition_threshold"]
+
+
+@check("AS-1a")
+def _severity_set(record, ctx):
+    if not record.severity:
+        return "severity is not set"
+
+
+@check("AS-1b")
+def _severity_agrees(record, ctx):
+    if not record.severity:
+        return None
+    expected = SEVERITY_BY_PRIORITY.get(record.priority)
+    if expected is None:
+        return "priority label is missing or not p1, p2 or p3"
+    if record.severity != expected:
+        return "severity %s does not match priority %s (expected %s)" % (record.severity, record.priority, expected)
+
+
+@check("AS-1c")
+def _channels_match(record, ctx):
+    patterns = ctx.config["channels"].get(record.priority)
+    if patterns is not None and not _matches_any(patterns, record.channels):
+        return "notification_channels do not match the %s channels" % record.priority
+
+
+@check("AS-2a")
+def _subject_set(record, ctx):
+    if not record.subject:
+        return "display_name (the subject) is not a set literal"
+
+
+@check("AS-2b")
+def _subject_prefix(record, ctx):
+    if not record.subject:
+        return None
+    expected = "[%s] " % record.priority.upper() if record.priority in SEVERITY_BY_PRIORITY else None
+    if expected and not record.subject.startswith(expected):
+        return "subject must start with %s" % expected.strip()
+    if not expected and not re.match(r"\[P[123]\] ", record.subject):
+        return "subject must start with [P1], [P2] or [P3]"
+
+
+@check("AS-2c")
+def _subject_env(record, ctx):
+    if record.subject and not any(record.subject.endswith(" (%s)" % env) for env in ctx.config["env_suffixes"]):
+        return "subject must end with an environment suffix such as (%s)" % ctx.config["env_suffixes"][0]
+
+
+@check("AS-2d")
+def _subject_length(record, ctx):
+    if record.subject and len(record.subject) > MAX_SUBJECT:
+        return "subject has %d characters, the limit is %d" % (len(record.subject), MAX_SUBJECT)
+
+
+def _sections(content):
+    """The non-blank lines under each of the five headings, or None when one is missing or out of order."""
+    lines = [line.strip() for line in content.splitlines()]
+    found, wanted = [], 0
+    for number, line in enumerate(lines):
+        if wanted < len(HEADINGS) and line == HEADINGS[wanted]:
+            found.append(number)
+            wanted += 1
+    if wanted < len(HEADINGS):
+        return None
+    bounds = found + [len(lines)]
+    return [[line for line in lines[bounds[i] + 1:bounds[i + 1]] if line] for i in range(len(HEADINGS))]
+
+
+@check("AS-3a")
+def _five_headings(record, ctx):
+    sections = _sections(record.content)
+    if sections is None:
+        return "documentation needs the headings %s in order" % ", ".join(HEADINGS)
+    empty = [HEADINGS[i] for i, lines in enumerate(sections) if not lines]
+    if empty:
+        return "heading has no text: %s" % ", ".join(empty)
+
+
+@check("AS-3b")
+def _do_now_numbered(record, ctx):
+    if not re.search(r"(?m)^\s*Do now\s*\n(?:\s*\n)*\s*1\.\s+\S", record.content):
+        return "Do now must start with a numbered step '1.'"
+
+
+@check("AS-3c")
+def _no_placeholder(record, ctx):
+    found = re.search(r"\b(TODO|TBD|placeholder)\b", "%s\n%s" % (record.subject or "", record.content), re.I)
+    if found:
+        return "text contains %s" % found.group(1)
+
+
+@check("AS-4a")
+def _link_count(record, ctx):
+    if not 1 <= len(record.links) <= 3:
+        return "documentation has %d links, it needs 1 to 3" % len(record.links)
+
+
+@check("AS-5a")
+def _tier_set(record, ctx):
+    if record.tier not in TIERS:
+        return "tier label must be one of %s" % ", ".join(TIERS)
+
+
+@check("AS-5b")
+def _family_has_act_now(record, ctx):
+    if not record.family:
+        return "family label is not set"
+    if not ctx.act_now_in(record.family):
+        return "family %s has no act-now alert" % record.family
+
+
+@check("AS-5c")
+def _single_act_now_signal(record, ctx):
+    if record.tier == "act-now" and record.family and len(ctx.act_now_in(record.family)) == 1:
+        if record.signal not in SIGNALS:
+            return "the only act-now alert of a family needs a signal label (%s)" % ", ".join(SIGNALS)
+
+
+@check("AS-5d")
+def _family_levels(record, ctx):
+    # shortcut: only count and distinct priorities; banding of every level pair lands in T-020 and T-023.
+    levels = ctx.families.get(record.family, [])
+    if not levels or levels[0] is not record:
+        return None
+    priorities = [level.priority for level in levels]
+    if len(levels) > 3:
+        return "family %s has %d levels, the limit is 3" % (record.family, len(levels))
+    if len(set(priorities)) != len(priorities):
+        return "family %s repeats a priority across its levels" % record.family
+
+
+@check("AS-6a")
+def _no_zero_traffic_threshold(record, ctx):
+    if record.signal == "event":
+        return None
+    for cond in _thresholds(record):
+        try:
+            zero = float(cond.attrs["threshold_value"][0]) == 0
+        except (KeyError, ValueError):
+            continue
+        if zero and _matches_any(ctx.config["traffic_metrics"], cond.lit("filter") or ""):
+            return "zero threshold on a traffic metric needs signal = event"
+
+
+@check("AS-7a")
+def _prompts_opened(record, ctx):
+    if record.prompts is None or "OPENED" not in record.prompts:
+        return 'notification_prompts must include "OPENED"'
+    allowed = {"OPENED", "CLOSED"} if record.priority == "p1" else {"OPENED"}
+    if _log_match(record):
+        allowed = allowed | {"CLOSED"}  # a CLOSED prompt on a log-match policy is GCP-1's finding
+    extra = sorted(set(record.prompts) - allowed)
+    if extra:
+        return "notification_prompts may not include %s" % ", ".join(extra)
+
+
+@check("AS-11a", "budget")
+def _budget_threshold_floor(record, ctx):
+    low = [percent for percent, _ in record.thresholds if percent < MIN_BUDGET_THRESHOLD]
+    if low:
+        return "budget threshold %s is below %s" % (min(low), MIN_BUDGET_THRESHOLD)
+
+
+@check("AS-11b", "budget")
+def _p3_budget_full_spend(record, ctx):
+    if (record.subject or "").startswith("[P3]") and (1.0, "CURRENT_SPEND") not in record.thresholds:
+        return "a P3 budget needs a 1.0 CURRENT_SPEND threshold rule"
+
+
+@check("GCP-1")
+def _no_closed_on_log_match(record, ctx):
+    if _log_match(record) and "CLOSED" in (record.prompts or []):
+        return "a log-match policy rejects the CLOSED prompt (API 400)"
+
+
+@check("GCP-2")
+def _log_match_rate_limit(record, ctx):
+    strategy = record.block.first("alert_strategy")
+    if _log_match(record) and (strategy is None or strategy.first("notification_rate_limit") is None):
+        return "a log-match policy must set notification_rate_limit"
+
+
+@check("GCP-3")
+def _user_log_metric_auto_close(record, ctx):
+    strategy = record.block.first("alert_strategy")
+    closes = strategy is not None and "auto_close" in strategy.attrs
+    on_log_metric = any("logging.googleapis.com/user/" in (c.lit("filter") or "") for c in _thresholds(record))
+    if on_log_metric and not closes and record.signal != "state":
+        return "a threshold on a user log metric must set auto_close"
+
+
+@check("GCP-4")
+def _one_promql_condition(record, ctx):
+    promql = [c for c in record.conditions if c.kind == "condition_prometheus_query_language"]
+    if len(promql) > 1:
+        return "a policy may hold one PromQL condition, found %d" % len(promql)
+
+
+@check("GCP-7")
+def _link_name_length(record, ctx):
+    long_names = [name for name, _ in record.links if len(name) > MAX_LINK_NAME]
+    if long_names:
+        return "link display_name has %d characters, the limit is %d" % (len(long_names[0]), MAX_LINK_NAME)
+
+
+@check("TF-1")
+def _no_for_each(record, ctx):
+    if "for_each" in record.block.attrs:
+        return "an alert policy may not use for_each"
+
+
+# ---------------------------------------------------------------- driver
+
+def _safe(text):
+    """One printable ASCII line: file content must not reach the terminal as control characters."""
+    return re.sub(r"[^\x20-\x7e]", "?", text)
+
+
+def find_files(root, config):
+    skip = set(config["lint"]["skip_dirs"])
+    found = set()
+    for relative in config["lint"]["paths"]:
+        top = os.path.normpath(os.path.join(root, relative))
+        if not os.path.isdir(top):
+            raise LintError("lint.paths entry is not a directory: %s" % relative)
+        for directory, subdirs, names in os.walk(top):  # symlinked dirs are listed but not followed
+            subdirs[:] = sorted(d for d in subdirs if d not in skip)
+            for name in names:
+                path = os.path.join(directory, name)
+                if name.endswith(".tf") and not os.path.islink(path):
+                    found.add(path)
+    return sorted(found)
+
+
+def read_file(path):
+    try:
+        if os.path.getsize(path) > MAX_FILE_BYTES:
+            raise LintError("%s is larger than %d bytes" % (path, MAX_FILE_BYTES))
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError as exc:
+        raise LintError("cannot read %s: %s" % (path, exc.strerror))
+
+
+def collect_records(root, config):
+    records = []
+    for path in find_files(root, config):
+        relative = os.path.relpath(path, root)
+        try:
+            tree = parse_hcl(read_file(path))
+        except LintError as exc:
+            raise LintError("%s: %s" % (relative, exc))
+        for block in tree.kids("resource"):
+            if len(block.labels) == 2 and block.labels[0] in MAPPERS:
+                records.append(MAPPERS[block.labels[0]](relative, block))
+    return records
+
+
+def lint(root, config):
+    records = collect_records(root, config)
+    context = Context(config, records)
+    failures = []
+    for record in records:
+        for check_id, (kind, function) in CHECK_FUNCS.items():
+            message = function(record, context) if kind == record.kind else None
+            if message:
+                failures.append((record.file, record.line, record.resource, check_id, message))
+    return ["%s:%d %s %s %s" % row for row in sorted(failures)]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="alert-lint", description="Lint Terraform alert policies.")
+    parser.add_argument("--root", default=".", help="repository root (default: current directory)")
+    parser.add_argument("--config", help="config JSON (default: <root>/%s)" % DEFAULT_CONFIG_PATH)
+    parser.add_argument("--version", action="store_true", help="print the baked version and exit")
+    args = parser.parse_args(argv)
+    if args.version:
+        print(BAKED_VERSION)
+        return 0
+    try:
+        config = load_config(args.config or os.path.join(args.root, DEFAULT_CONFIG_PATH))
+        lines = lint(args.root, config)
+    except LintError as exc:
+        print("alert-lint: error: %s" % _safe(str(exc)), file=sys.stderr)
+        return 2
+    for line in lines:
+        print(_safe(line))
+    return 1 if lines else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
