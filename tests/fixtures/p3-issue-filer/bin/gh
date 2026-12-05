@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Strict fake gh for the P3 issue filer tests.
+
+Allows only issue create, issue comment, issue list, issue view and label list or create.
+Any other verb, any argv element close, closed or PATCH, and --state anywhere except
+"issue list --state open" is refused with exit 99 and written to violations.txt.
+Every call is recorded in gh.jsonl with the body-file content read at call time.
+State lives in $FAKE_STATE (issues.json is the open issue list).
+"""
+import json
+import os
+import re
+import sys
+
+STATE = os.environ["FAKE_STATE"]
+ARGV = sys.argv[1:]
+ALLOWED = {("issue", "create"), ("issue", "comment"), ("issue", "list"), ("issue", "view"),
+           ("label", "list"), ("label", "create")}
+
+
+def path(name):
+    return os.path.join(STATE, name)
+
+
+def append(name, line):
+    with open(path(name), "a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+
+
+def refuse(reason):
+    append("violations.txt", reason + ": " + " ".join(ARGV))
+    print("fake gh refused: " + reason, file=sys.stderr)
+    sys.exit(99)
+
+
+def option(name):
+    return ARGV[ARGV.index(name) + 1] if name in ARGV else None
+
+
+def load_issues():
+    with open(path("issues.json"), encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def save_issues(issues):
+    with open(path("issues.json"), "w", encoding="utf-8") as handle:
+        json.dump(issues, handle)
+
+
+if tuple(ARGV[:2]) not in ALLOWED:
+    refuse("verb outside the allowed set")
+if any(arg in ("close", "closed", "PATCH") for arg in ARGV):
+    refuse("close, closed or PATCH in argv")
+for position, arg in enumerate(ARGV):
+    # -s is the short form of --state; --edit-last and --delete-last change an existing comment.
+    if (arg.startswith("--state") or re.match(r"-s($|[^-])", arg)) and not (
+            arg == "--state" and ARGV[:2] == ["issue", "list"] and ARGV[position + 1:position + 2] == ["open"]):
+        refuse("--state or -s outside issue list --state open")
+    if arg in ("--edit-last", "--delete-last"):
+        refuse(arg + " changes an existing comment")
+
+body = None
+if option("--body-file"):
+    with open(option("--body-file"), encoding="utf-8") as handle:
+        body = handle.read()
+append("gh.jsonl", json.dumps({"argv": ARGV, "body": body}))
+
+if os.environ.get("FAKE_GH_FAIL") == " ".join(ARGV[:2]):
+    sys.exit(1)
+
+verb = tuple(ARGV[:2])
+if verb == ("issue", "list"):
+    print(json.dumps(load_issues()))
+elif verb == ("issue", "create"):
+    issues = load_issues()
+    number = max([issue["number"] for issue in issues] + [100]) + 1
+    issues.append({"number": number, "body": body, "author": {"login": os.environ["FAKE_LOGIN"]},
+                   "labels": [{"name": option("--label")}], "comments": []})
+    save_issues(issues)
+    print("https://github.com/example-org/example-project/issues/%d" % number)
+elif verb == ("issue", "comment"):
+    issues = load_issues()
+    for issue in issues:
+        if str(issue["number"]) == ARGV[2]:
+            # Real gh writes a comment author as the plain login, an issue author that is a bot as app/<login>.
+            login = os.environ["FAKE_LOGIN"].removeprefix("app/")
+            issue.setdefault("comments", []).append({"author": {"login": login}, "body": body})
+    save_issues(issues)
+elif verb == ("issue", "view"):
+    issue = next(i for i in load_issues() if str(i["number"]) == ARGV[2])
+    print(json.dumps({"body": issue["body"], "comments": issue.get("comments", [])}))
+elif verb == ("label", "list"):
+    print(json.dumps([{"name": name} for name in os.environ.get("FAKE_LABELS", "").split(",") if name]))
