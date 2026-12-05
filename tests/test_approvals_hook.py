@@ -372,7 +372,7 @@ class ProgramResolutionTests(ProjectFixture):
                 self.assert_prod(command)
 
     def test_only_merge_is_classified(self):
-        for command in ("gh pr view 12", "gh pr close 12", "terraform destroy", "terraform plan", "tofu init", APPLY):
+        for command in ("gh pr view 12", "gh pr close 12", "terraform destroy", "terraform plan", "tofu init", "terraform fmt"):
             with self.subTest(command=command):
                 self.assertIn("only `gh pr merge`", self.assert_prod(command))
 
@@ -422,37 +422,90 @@ class FactsTrustTests(ProjectFixture):
 
 
 class TerraformTests(ProjectFixture):
-    """Item 41: in 0.11.0 no terraform or tofu apply gets an allow; gate.py asks on every one."""
+    """RT-014b: an apply in a folder that is a non-prod `dir:` entry gets an allow; everything else asks."""
 
-    def test_an_apply_never_gets_an_allow_0110(self):
+    def test_a_nonprod_folder_apply_is_allowed_and_gate_stays_silent(self):
         dev = self.project / "infra" / "dev"
         for command, cwd in ((APPLY, None), ("terraform -chdir=infra/dev apply -auto-approve tfplan", None),
-                             ("tofu -chdir=infra/dev apply tfplan", None), ("terraform apply tfplan", dev)):
+                             ("tofu -chdir=infra/dev apply -input=false tfplan", None), ("terraform apply tfplan", dev),
+                             ("terraform -chdir=infra/dev apply", None)):
             with self.subTest(command=command, cwd=cwd):
                 env, calls = self.logged("tf")
-                self.assertIsNone(self.approvals_says(command, cwd=cwd, env=env))
-                self.assertIn("only `gh pr merge`", self.assert_prod(command, cwd=cwd, env=env))
-                result = self.run_hook("gate.py", command, cwd=cwd, env=env)
-                self.assertEqual(decision_of(result), "ask")
-                self.assertIn(gate.EXTERNAL, reason_of(result))
-                self.assertEqual(calls(), [])
+                self.assertEqual(self.approvals_says(command, cwd=cwd, env=env), "allow")
+                self.assertIsNone(self.gate_says(command, cwd=cwd, env=env))
+                self.assertEqual(calls(), [])  # the hooks never run terraform
 
-    def test_the_apply_code_is_gone_0110(self):
-        for name in ("apply_verdict", "check_zip_layout", "read_backend", "reviewed_code"):
-            with self.subTest(name=name):
-                self.assertFalse(hasattr(approvals, name))
-        self.assertNotIn("import zipfile", inspect.getsource(approvals))
-        self.assertFalse((ROOT / "tests" / "fixtures" / "tfplan").exists())
+    def test_prod_listed_twice_unlisted_workspace_only_and_missing_facts_ask(self):
+        cases = {
+            "the prod folder": (APPLY.replace("dev", "prod"), None),
+            "a folder below the prod folder": ("terraform -chdir=infra/prod/eu apply tfplan", None),
+            "a folder in both lists": (APPLY, self.facts_text(DEFAULT_PROD + ", dir:infra/dev", DEFAULT_NONPROD)),
+            "an unlisted folder": (APPLY, self.facts_text(DEFAULT_PROD, "branch:*, workspace:dev")),
+            "a workspace entry only": (APPLY, self.facts_text("branch:main", "workspace:dev")),
+            "Approvals: all": (APPLY, self.facts_text(DEFAULT_PROD, DEFAULT_NONPROD, "all")),
+            "no Non-prod line": (APPLY, "- Approvals: prod-only\n- Prod targets: branch:main\n"),
+        }
+        for label, (command, facts) in cases.items():
+            with self.subTest(case=label):
+                if facts:
+                    self.write_facts(facts)
+                self.assertIsNone(self.approvals_says(command))
+                self.assertEqual(self.gate_says(command), "ask")
+                self.write_facts(self.facts_text(DEFAULT_PROD, DEFAULT_NONPROD))
 
-    def test_unsafe_apply_shapes_ask_in_gate_252(self):
-        for command in ("terraform -chdir=infra/dev apply -auto-approve",
-                        "terraform -chdir=infra/dev apply ../prod/tfplan", "terraform -chdir=infra/dev apply -destroy tfplan",
-                        "terraform -chdir=infra/dev apply -var-file=x tfplan", "terraform -version apply tfplan",
-                        "terraform -chdir=infra/prod apply tfplan", "terraform -chdir=infra/dev destroy",
-                        "terraform -chdir=infra/dev apply tfplan missing"):
+    def test_missing_remote_facts_ask(self):
+        self.assert_prod(APPLY, env={"FAKE_GH_CONTENTS_FAIL": "1"})
+
+    def test_a_symlinked_folder_pointing_at_prod_asks(self):
+        link = self.project / "infra" / "devlink"
+        link.symlink_to("prod")
+        self.addCleanup(link.unlink)
+        self.write_facts(self.facts_text(DEFAULT_PROD, "dir:infra/*"))
+        self.assertIn("symlink", self.assert_prod("terraform -chdir=infra/devlink apply tfplan"))
+        self.assertIsNone(self.approvals_says("terraform -chdir=infra/devlink apply tfplan"))
+
+    def test_a_selected_prod_workspace_asks_but_a_dev_workspace_is_allowed(self):
+        marker = self.project / "infra" / "dev" / ".terraform" / "environment"
+        marker.parent.mkdir()
+        self.addCleanup(marker.parent.rmdir)
+        self.addCleanup(marker.unlink)
+        marker.write_text("prod\n")
+        self.assertIn("workspace `prod`", self.assert_prod(APPLY))
+        marker.write_text("dev\n")
+        self.assert_non_prod(APPLY)
+
+    def test_destroy_target_replace_and_other_flags_ask(self):
+        for command in ("terraform -chdir=infra/dev destroy", "terraform -chdir=infra/dev apply -target=aws_x.y tfplan",
+                        "terraform -chdir=infra/dev apply -replace=aws_x.y", "terraform -chdir=infra/dev apply -destroy tfplan",
+                        "terraform -chdir=infra/dev apply -var-file=x tfplan", "terraform -chdir=infra/dev apply -var a=b",
+                        "terraform -chdir=infra/dev apply -auto-approve", "terraform -chdir=infra/dev apply -auto-approve missing",
+                        "terraform -chdir=infra/dev apply ../prod/tfplan", "terraform -chdir=infra/dev apply tfplan missing",
+                        "terraform -chdir= apply", "terraform -version apply tfplan", "terraform -chdir=/etc apply",
+                        "terraform -chdir=../outside apply"):
             with self.subTest(command=command):
                 self.assertIsNone(self.approvals_says(command))
                 self.assertEqual(self.gate_says(command), "ask")
+
+    def test_an_environment_that_changes_terraform_asks(self):
+        for env in ({"TF_WORKSPACE": "prod"}, {"TF_CLI_ARGS_apply": "-target=x"}, {"TF_DATA_DIR": "/tmp/x"}):
+            with self.subTest(env=env):
+                self.assert_prod(APPLY, env=env)
+
+    def test_a_subagent_never_gets_an_apply_allow(self):
+        self.assertIsNone(decision_of(self.run_hook("approvals.py", APPLY, agent_id="a1")))
+        self.assertEqual(decision_of(self.run_hook("gate.py", APPLY, agent_id="a1")), "ask")
+
+    def test_a_terraform_inside_the_project_gets_nothing(self):
+        local = self.project / "localbin"
+        local.mkdir(exist_ok=True)
+        shutil.copy(self.bin / "terraform", local / "terraform")
+        self.assert_prod(APPLY, env={"PATH": f"{local}{os.pathsep}{self.env['PATH']}"})
+
+    def test_the_old_apply_code_stays_gone(self):
+        for name in ("check_zip_layout", "read_backend", "reviewed_code"):
+            with self.subTest(name=name):
+                self.assertFalse(hasattr(approvals, name))
+        self.assertNotIn("import zipfile", inspect.getsource(approvals))
 
 
 class ProdCommandTests(ProjectFixture):
@@ -829,18 +882,22 @@ class ExtraPayloadTests(ProjectFixture):
 
     def test_extra_apply_payloads_ask(self):
         only = "only `gh pr merge`"
+        not_allowed = "is not on the allowed list for an apply"
         self.assert_cases({
-            "symlinked plan outside": ("terraform -chdir=infra/dev apply linkplan", only, gate.EXTERNAL),
-            "symlinked dir into prod": ("terraform -chdir=infra/devlink apply tfplan", only, gate.EXTERNAL),
-            "-replace": ("terraform -chdir=infra/dev apply -replace=x tfplan", only, gate.EXTERNAL),
-            "-target": ("terraform -chdir=infra/dev apply -target=x tfplan", only, gate.EXTERNAL),
+            "symlinked plan outside": ("terraform -chdir=infra/dev apply linkplan", "plan file is missing or outside",
+                                       gate.EXTERNAL),
+            "symlinked dir into prod": ("terraform -chdir=infra/devlink apply tfplan", "not a directory inside",
+                                        gate.EXTERNAL),
+            "-replace": ("terraform -chdir=infra/dev apply -replace=x tfplan", not_allowed, gate.EXTERNAL),
+            "-target": ("terraform -chdir=infra/dev apply -target=x tfplan", not_allowed, gate.EXTERNAL),
             "env prefix": ("TF_VAR_x=1 " + APPLY, None, gate.EXTERNAL),
             "chained workspace": ("terraform -chdir=infra/dev workspace select prod; " + APPLY, None, gate.EXTERNAL),
             "-chdir space form": ("terraform -chdir infra/prod apply tfplan", only, gate.EXTERNAL),
             "-chdir twice": ("terraform -chdir=infra/dev -chdir=infra/prod apply tfplan", only, gate.EXTERNAL),
-            "dotdot dir to prod": ("terraform -chdir=infra/dev/../prod apply tfplan", only, gate.EXTERNAL),
-            "two plans": (APPLY + " tfplan", only, gate.EXTERNAL),
-            "-state flag": ("terraform -chdir=infra/dev apply -state=x tfplan", only, gate.EXTERNAL),
+            "dotdot dir to prod": ("terraform -chdir=infra/dev/../prod apply tfplan", "not listed as a non-prod dir",
+                                   gate.EXTERNAL),
+            "two plans": (APPLY + " tfplan", not_allowed, gate.EXTERNAL),
+            "-state flag": ("terraform -chdir=infra/dev apply -state=x tfplan", not_allowed, gate.EXTERNAL),
         })
 
     def test_guarded_paths_and_odd_views_ask(self):

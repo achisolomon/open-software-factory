@@ -133,21 +133,22 @@ class ReleaseFilesTests(unittest.TestCase):
         for name in ("README.md", "plugin/README.md"):
             self.assertIn(STATE_FIX, read(name), name)
 
-    def test_prod_only_note_allows_only_a_merge_and_names_no_apply_in_its_allow_list(self):
+    def test_prod_only_note_allows_a_merge_and_a_non_prod_dir_apply_and_keeps_the_rest_asked(self):
         for name in ("README.md", "plugin/README.md"):
             note = next(line for line in read(name).splitlines() if line.startswith("- **Fewer prompts with"))
-            allowed = note.split("It allows ", 1)[1].split(".", 1)[0]
+            allowed = note.split("It allows ", 1)[1].split(". A workspace", 1)[0]
             self.assertIn("`gh pr merge`", allowed, name)
-            self.assertNotIn("apply", allowed, name)
-            self.assertIn("A terraform or tofu apply always asks", note, name)
+            self.assertIn("non-prod `dir:` folder", allowed, name)
+            self.assertIn("A workspace, `destroy`, `-target`, a symlinked folder and anything the hook cannot prove still ask", note, name)
             self.assertIn("`Bash(gh pr merge *)`", note, name)
+            self.assertIn("keep your ask rules for `terraform destroy`", note, name)
 
-    def test_prod_only_note_says_opt_in_and_lists_the_known_limits(self):
+    def test_prod_only_note_says_default_and_lists_the_known_limits(self):
         for name in ("README.md", "plugin/README.md"):
             note = next(line for line in read(name).splitlines() if line.startswith("- **Fewer prompts with"))
             self.assertNotIn("ruleset or branch protection", note, name)
             for fragment in (
-                "opt-in",
+                "the default; `Approvals: all` is the opt-out",
                 "base branch can be changed in the second between the hook's check and the merge, unless the Prod branches require an approving review",
                 "cannot see shell aliases, or edits to `.git/config` made through file edits",
                 "state folder (including its overlay) stays writable by the session",

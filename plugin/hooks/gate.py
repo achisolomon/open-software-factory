@@ -1000,7 +1000,7 @@ def rule(name, args, cwd, assigns=(), state=None):
     if name in ("terraform", "tofu"):
         tf_pos = positionals(args[2:] if args[:1] == ["-chdir"] else args)  # "-chdir DIR" takes its value as a word
         if tf_pos[:1] == ["apply"]:
-            return EXTERNAL  # no apply gets an allow in 0.11.0 (T-032 brings it back)
+            return ask_unless_non_prod(name, args, cwd, state)  # the allow itself comes from approvals.py
         hit = tf_pos[:1] in (["destroy"], ["import"]) or tf_pos[:2] == ["state", "rm"]
     elif name == "pulumi":
         hit = positionals(args, {"-C", "--cwd", "-s", "--stack"})[:1] in (["up"], ["update"], ["destroy"])
