@@ -6,7 +6,7 @@ Only the latest release (and the current `main`) is supported. Update to the lat
 
 ## Reporting a vulnerability
 
-Report privately through a GitHub security advisory: https://github.com/achisolomon/software-factory/security/advisories/new
+Report privately through a GitHub security advisory: https://github.com/achisolomon/open-software-factory/security/advisories/new
 
 Do not open a public issue or pull request for a vulnerability.
 

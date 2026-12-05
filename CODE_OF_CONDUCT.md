@@ -36,7 +36,7 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the community leaders responsible for enforcement through a private security advisory on this repository (https://github.com/achisolomon/software-factory/security/advisories/new) titled "Conduct report", or by contacting the maintainer through the contact link on the GitHub profile at https://github.com/achisolomon. All complaints will be reviewed and investigated promptly and fairly.
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the community leaders responsible for enforcement through a private security advisory on this repository (https://github.com/achisolomon/open-software-factory/security/advisories/new) titled "Conduct report", or by contacting the maintainer through the contact link on the GitHub profile at https://github.com/achisolomon. All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the reporter of any incident.
 
