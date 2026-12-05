@@ -208,11 +208,22 @@ Binding constraints for every agent. Changed only with the user's agreement.
 
 ```markdown
 # Mistakes
+<!-- One line per owner correction: - date | role | kind | theme | what was wrong | the preventing rule | promoted: - -->
 ## 2026-11-28 <session topic>
 - 2026-11-28 | developer | defect | splash-size | Splash logo shrank after the theme change | Rule: OR-04 pins the size | promoted: -
 ```
 
 Fields: date | role | kind (`defect`: the owner found a bug after done; `process`: the owner corrected how a role works) | theme (kebab slug, reused across lines) | what was wrong | the preventing rule | `promoted: -`, or `hook <name> <date>`, `brain <date>`, `overlay <role> <date>`. Append one line per owner correction, in a dated section per session. Never load the whole file into a dispatch: paste only that role's lines into its brief.
+
+# Flow template
+
+```markdown
+# Flow
+<!-- Append-only, one line per event: YYYY-MM-DDTHH:MMZ | <item> | started | <ref>   or   YYYY-MM-DDTHH:MMZ | <item> | prod | <ref> -->
+<!-- <item> is a short slug of the epic or feature, <ref> an issue number, tag or PR. Take the time from `date -u`, never invent it. -->
+```
+
+`started`: a brainstorm or Discovery begins for the item. `prod`: the owner-approved promotion has finished and you have seen it live. The scan measures time to done between the two.
 
 # Decisions template
 
