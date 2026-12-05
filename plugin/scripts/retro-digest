@@ -7,13 +7,16 @@ chart per group, and the full report. It refuses to build while the meeting's st
                                           day's reports
   retro-digest preview [--day D] [--out F]  write the HTML to <state>/digest/preview.html (or F) and print that path.
                                           Sends nothing and reads no Keychain: this is what the owner looks at first
-  retro-digest send [--now]               mail the digest. Does nothing (exit 0) unless "email.enabled" is true in
-                                          <state>/retro-settings.json. Refuses when the strict scrub finds anything or the
-                                          Keychain item is missing. One mail per day (a sent.json marker)
+  retro-digest send [--now]               mail the digest. Does nothing (exit 0) unless "enabled" is true in
+                                          <state>/approvals/email.json. Refuses when the sandbox may write that folder, when
+                                          there are more than 3 recipients, when the strict scrub finds anything or the
+                                          Keychain item is missing. One mail per day (a sent.json marker made before the send)
   retro-digest setup                      print the one-time owner setup steps
 
 Only this script opens a mail connection (D-14). It runs in the launcher, never inside a model run. Recipients and the
-sender are read from <state>/retro-settings.json only; no address is stored in the repo. Stdlib only, Python 3.9+.
+sender are read from <state>/approvals/email.json only, a folder the owner's settings keep out of the sandbox's reach
+(a session could otherwise add an address); no address is stored in the repo. Every state-folder write and read refuses
+a link (#454). Stdlib only, Python 3.9+.
 """
 
 import argparse
@@ -32,6 +35,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import approval_ledger  # noqa: E402
 import overlay  # noqa: E402
 import kpi_store  # noqa: E402
 import retro_kpi  # noqa: E402
@@ -42,6 +46,12 @@ KEYCHAIN_SERVICE = "software-factory-mail"
 SMTP_HOST, SMTP_PORT, SMTP_TIMEOUT = "smtp.gmail.com", 465, 60
 CHART_POINTS = 14
 CHART_HEIGHT_PX = 40
+MAX_RECIPIENTS = 3
+REPORT_CAP = 1 << 20  # bytes of one report put in the mail
+EMAIL_FILE = "email.json"  # in <state>/approvals, a folder the owner's settings deny to the sandbox
+# The number that stands for each group in the first line: (group, KPI key, unit word).
+HEADLINES = (("attention", "attention_min", "min"), ("quality", "corrections", "corrections"),
+             ("cost", "tokens_per_pr", "tokens"), ("speed", "time_to_done_h", "h"))
 NOT_MEASURED = retro_kpi.NOT_MEASURED
 MEETING_DIR, REPORT_ONLY_DIR = "_meeting", "_meeting-report-only"  # keep in step with retro-meeting
 MEETING_STATES = ("running", "done", "partial", "failed", "not-held", "off")
@@ -52,8 +62,11 @@ SETUP = """Owner setup for the daily digest, once. Each step is yours; no agent 
    (A work-domain account may forbid app passwords; then send from a personal account to both recipients.)
 3. Store it in the Keychain, typing the password at the prompt, never on the command line:
    security add-generic-password -a <sender address> -s software-factory-mail -w
-4. Add this block to <state>/retro-settings.json (a local file, not in any repo). Keep enabled false until step 1 is done:
-   "email": {"enabled": true, "from": "<sender>", "to": ["<recipient 1>", "<recipient 2>"]}
+4. Add `~/.software-factory/approvals` to sandbox.filesystem.denyWrite in ~/.claude/settings.json (the send refuses
+   without it), so no session can add an address. Then write <state>/approvals/email.json yourself, in a Terminal
+   window (a local file, not in any repo; the folder and the file must be yours alone, mode 700 and 600). At most 3
+   recipients. Keep enabled false until step 1 is done:
+   {"enabled": true, "from": "<sender>", "to": ["<recipient 1>", "<recipient 2>"]}
 5. Run `retro-digest send --now` once in a Terminal window and choose "Always Allow" if the Keychain asks, so the
    unattended run is not blocked by a dialog."""
 
@@ -63,8 +76,7 @@ class DigestError(Exception):
 
 
 def log(state, message):
-    with open(state / "retro.log", "a", encoding="utf-8") as out:
-        out.write(f"retro-digest: {message}\n")
+    overlay.append_text_safe(state / "retro.log", f"retro-digest: {message}\n")
 
 
 day_of, day_rows, aggregate = retro_kpi.day_of, retro_kpi.day_rows, retro_kpi.aggregate  # shared with retro-meeting
@@ -96,8 +108,8 @@ def report_texts(state, day):
     texts = []
     for path in paths:
         try:
-            texts.append(path.read_text(encoding="utf-8"))
-        except OSError:
+            texts.append(overlay.read_text_safe(path, REPORT_CAP))
+        except OSError:  # a link, or gone
             continue
     return texts
 
@@ -126,6 +138,26 @@ def kpi_rows(snap, last):
     return out
 
 
+def headline(snap, last):
+    """The first line of the mail: each group's headline number with its arrow, `|` between groups."""
+    titles = {group: title for group, title, _kpis in retro_kpi.KPI_GROUPS}
+    parts = []
+    for group, key, unit in HEADLINES:
+        now = snap["groups"][group][key]
+        before = last["groups"][group][key] if last else None
+        if now is None:
+            parts.append(f"{titles[group]} {NOT_MEASURED}")
+        elif not last:
+            parts.append(f"{titles[group]} {number(now)} {unit} (first digest)")
+        elif before is None:
+            parts.append(f"{titles[group]} {number(now)} {unit} (last period {NOT_MEASURED})")
+        else:
+            change = arrow(now, before)
+            moved = change if change == "same" else f"{change} from {number(before)}"
+            parts.append(f"{titles[group]} {number(now)} {unit} ({moved})")
+    return " | ".join(parts)
+
+
 def bars(values):
     """One chart row: a table of vertical bars, scaled to the series maximum. No SVG, no image, no script (D-15)."""
     top = max((v for v in values if v), default=0)
@@ -143,14 +175,14 @@ def read_meeting_folder(folder):
     if not folder.is_dir():
         return None
     try:
-        status = json.loads((folder / "status.json").read_text(encoding="utf-8"))
+        status = json.loads(overlay.read_text_safe(folder / "status.json"))
     except (OSError, ValueError):
         status = {}
     status = status if isinstance(status, dict) else {}
     state = status.get("state") if status.get("state") in MEETING_STATES else "running"
     reason = status.get("reason") if isinstance(status.get("reason"), str) and REASON_WORD.fullmatch(status["reason"]) else None
     try:
-        minutes = (folder / "minutes.md").read_text(encoding="utf-8")
+        minutes = overlay.read_text_safe(folder / "minutes.md", REPORT_CAP)
     except OSError:
         minutes = None
     if state in ("done", "partial") and minutes is None:
@@ -222,6 +254,7 @@ def html_body(snaps, texts, meeting):
     snap, last = snaps[-1], (snaps[-2] if len(snaps) > 1 else None)
     cell = 'style="padding:3px 10px;border-bottom:1px solid #ddd"'
     parts = [f"<html><body style=\"font-family:sans-serif\"><h1>Retro digest {html.escape(snap['day'])}</h1>",
+             f"<p><b>{html.escape(headline(snap, last))}</b></p>",
              f"<p>{snap['projects']} project(s) this period.</p><h2>Scorecard</h2>"]
     for title, rows in kpi_rows(snap, last):
         parts.append(f"<h3>{title}</h3><table cellspacing=\"0\"><tr><th {cell}>KPI</th><th {cell}>This period</th>"
@@ -234,11 +267,10 @@ def html_body(snaps, texts, meeting):
     parts.append(meeting_html(*meeting))
     parts.append(f"<h2>Trend, last {CHART_POINTS} digests</h2>")
     for group, title, kpis in retro_kpi.KPI_GROUPS:
-        parts.append(f"<h3>{title}</h3><table cellspacing=\"0\">")
-        for key, label, _how in kpis:
-            series = [s["groups"][group][key] for s in snaps]
-            parts.append(f"<tr><td {cell}>{html.escape(label)}</td><td {cell}>{bars(series)}</td></tr>")
-        parts.append("</table>")
+        series = {key: [s["groups"][group][key] for s in snaps] for key, _label, _how in kpis}
+        rows = [f"<tr><td {cell}>{html.escape(label)}</td><td {cell}>{bars(series[key])}</td></tr>"
+                for key, label, _how in kpis if any(v is not None for v in series[key])]  # an all n/m row has nothing to draw
+        parts.append(f"<h3>{title}</h3>" + (f'<table cellspacing="0">{"".join(rows)}</table>' if rows else f"<p>{NOT_MEASURED}</p>"))
     parts.append("<h2>Full report</h2>")
     parts += [f'<pre style="white-space:pre-wrap">{html.escape(t)}</pre>' for t in texts] or ["<p>No report for this day.</p>"]
     return "".join(parts) + "</body></html>"
@@ -246,7 +278,7 @@ def html_body(snaps, texts, meeting):
 
 def text_body(snaps, texts, meeting):
     snap, last = snaps[-1], (snaps[-2] if len(snaps) > 1 else None)
-    lines = [f"Retro digest {snap['day']}", ""]
+    lines = [f"Retro digest {snap['day']}", headline(snap, last), ""]
     for title, rows in kpi_rows(snap, last):
         lines.append(title)
         lines += [f"  {label}: {now} | {before} | {change}" + (f" ({why})" if why else "") for label, now, before, change, why in rows]
@@ -263,17 +295,15 @@ def render(state, day):
 
 def cmd_build(state, day):
     snap, page, _plain = render(state, day)
-    folder = state / "digest" / day
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "digest.html").write_text(page, encoding="utf-8")
-    return folder / "digest.html"
+    target = state / "digest" / day / "digest.html"
+    overlay.write_text_safe(target, page)
+    return target
 
 
 def cmd_preview(state, day, out):
     _snap, page, _plain = render(state, day)
     target = Path(out) if out else state / "digest" / "preview.html"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(page, encoding="utf-8")
+    overlay.write_text_safe(target, page)
     return target
 
 
@@ -301,21 +331,58 @@ def message(sender, recipients, snap, page, plain):
     return msg
 
 
+def email_settings():
+    """The email block of <state>/approvals/email.json, or None when there is no file. Raises DigestError when the file
+    or its folder is not the owner's alone (a link, another owner, a loose mode) or is not an object."""
+    try:
+        data = json.loads(approval_ledger.read_safe(approval_ledger.approvals_dir() / EMAIL_FILE))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, approval_ledger.Unsafe):
+        raise DigestError(f"{EMAIL_FILE} is not a plain file of yours, or is not JSON")
+    if not isinstance(data, dict):
+        raise DigestError(f"{EMAIL_FILE} is not a JSON object")
+    return data
+
+
+def claim_day(folder):
+    """Create the sent.json marker of the day, failing when it exists: of two runs, one claims. True when claimed."""
+    overlay.make_dir(folder)
+    try:
+        fd = os.open(folder / "sent.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as marker:
+        marker.write(json.dumps({"day": folder.name}) + "\n")
+    return True
+
+
 def cmd_send(state, now):
-    """Exit code. Sends nothing unless email.enabled is true, the scrub is clean and the Keychain has the password."""
-    settings = overlay.settings().get("email")
-    if not isinstance(settings, dict) or settings.get("enabled") is not True:
+    """Exit code. Sends nothing unless the owner's email.json says enabled, the sandbox cannot write it, the scrub is
+    clean and the Keychain has the password."""
+    try:
+        settings = email_settings()
+    except DigestError as err:
+        log(state, f"send refused: {err}")
+        return 1
+    if not settings or settings.get("enabled") is not True:
         return 0
+    open_folders = approval_ledger.unguarded_folders()
+    if open_folders:
+        log(state, "send refused: add the approvals folder to sandbox.filesystem.denyWrite in ~/.claude/settings.json "
+                   "(retro-digest setup, step 4)")
+        return 1
     sender, recipients = settings.get("from"), settings.get("to")
-    if not isinstance(sender, str) or not isinstance(recipients, list) or not recipients:
-        log(state, "send refused: email settings need from and to")
+    if (not isinstance(recipients, list) or not 0 < len(recipients) <= MAX_RECIPIENTS
+            or not all(isinstance(a, str) and re.fullmatch(r"\S+", a) for a in [sender, *recipients])):
+        log(state, f"send refused: email.json needs from and 1 to {MAX_RECIPIENTS} recipients")
         return 1
     days = store_days()
     day = days[-1] if days else None
     if not day or (not now and day != datetime.date.today().isoformat()):
         return 0
     folder = state / "digest" / day
-    if (folder / "sent.json").exists():
+    if os.path.lexists(folder / "sent.json"):
         return 0
     try:
         snap, page, plain = render(state, day)
@@ -330,11 +397,17 @@ def cmd_send(state, now):
     if not password:
         log(state, "send refused: no password in the Keychain")
         return 1
-    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ssl.create_default_context(), timeout=SMTP_TIMEOUT) as server:
-        server.login(sender, password)
-        server.send_message(message(sender, recipients, snap, page, plain))
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "sent.json").write_text(json.dumps({"day": day}) + "\n", encoding="utf-8")
+    mail = message(sender, recipients, snap, page, plain)
+    if not claim_day(folder):  # another run took this day between the check above and now
+        return 0
+    try:
+        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ssl.create_default_context(), timeout=SMTP_TIMEOUT) as server:
+            server.login(sender, password)
+            server.send_message(mail)
+    except OSError as err:  # includes every smtplib error; the marker goes so a later run can try again
+        (folder / "sent.json").unlink(missing_ok=True)
+        log(state, f"send failed: {type(err).__name__}")
+        return 1
     return 0
 
 
@@ -360,7 +433,7 @@ def main(argv=None):
         return 1
     try:
         print(cmd_build(state, day) if a.cmd == "build" else cmd_preview(state, day, a.out))
-    except DigestError as err:
+    except (DigestError, OSError) as err:
         print(f"retro-digest: {err}", file=sys.stderr)
         return 1
     return 0

@@ -11,7 +11,7 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "plugin" / "scripts"
 DAY, EARLIER = "2026-12-04", "2026-11-27"
-ENABLED = {"email": {"enabled": True, "from": "sender.example", "to": ["one.example", "two.example"]}}
+ENABLED = {"enabled": True, "from": "sender.example", "to": ["one.example", "two.example"]}
 
 
 def load(name):
@@ -44,6 +44,9 @@ class DigestTestCase(unittest.TestCase):
         self.password = mock.patch.object(self.digest, "keychain_password", return_value="app-pw")
         self.keychain = self.password.start()
         self.addCleanup(self.password.stop)
+        self.guard = mock.patch.object(self.digest.approval_ledger, "unguarded_folders", return_value=[])  # the owner's denyWrite is set
+        self.unguarded = self.guard.start()
+        self.addCleanup(self.guard.stop)
 
     def put_scan(self, slug, scan_, day=DAY):
         """The scan's KPI record in the store: the digest reads the store only (RT-015)."""
@@ -59,8 +62,12 @@ class DigestTestCase(unittest.TestCase):
     def put_earlier_digest(self):
         self.put_scan("a", scan("/p/a", 20.0), EARLIER)
 
-    def settings(self, data):
-        (self.state / "retro-settings.json").write_text(json.dumps(data))
+    def settings(self, data, mode=0o600):
+        """The owner's email file: <state>/approvals/email.json, private to the user like the approvals ledger."""
+        folder = self.state / "approvals"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        (folder / "email.json").write_text(json.dumps(data))
+        (folder / "email.json").chmod(mode)
 
     def page(self):
         self.digest.main(["build", "--day", DAY])
@@ -125,6 +132,106 @@ class PreviewAndHtmlTests(DigestTestCase):
         self.assertEqual(snap["groups"]["attention"]["avoidable_share"], 0.75)
 
 
+    def test_the_first_line_under_the_title_is_the_four_headline_numbers_with_their_arrows(self):
+        line = "Attention 15 min (down from 20) | Quality n/m | Cost 15 tokens (same) | Speed 30 h (same)"
+        self.assertIn(f"<h1>Retro digest {DAY}</h1><p><b>{line}</b></p>", self.page())
+        _snap, _page, plain = self.digest.render(self.state, DAY)
+        self.assertEqual(plain.splitlines()[:2], [f"Retro digest {DAY}", line])
+
+    def test_the_headline_says_first_digest_when_there_is_no_earlier_period(self):
+        (self.state / "kpi" / "history.jsonl").write_text("")
+        self.put_scan("a", scan("/p/a", 10.0))
+        self.assertIn("Attention 10 min (first digest)", self.page())
+
+    def test_the_trend_skips_a_kpi_whose_values_are_all_not_measured(self):
+        trend = self.page().split("<h2>Trend")[1]
+        self.assertIn("Owner attention (minutes)", trend)
+        self.assertNotIn("Plain accepts", trend)
+        self.assertNotIn("Interventions", trend)
+        self.assertIn("<h3>Quality</h3><p>n/m</p>", trend)
+
+
+class LinkTests(DigestTestCase):
+    """#454: a link planted in the state folder is never followed by a write or a read."""
+
+    def setUp(self):
+        super().setUp()
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.outside = Path(outside.name)  # a folder the state folder must never reach through a link
+        self.put_scan("a", scan("/p/a", 10.0))
+        self.put_report("# Report\nAll fine.")
+
+    def outside_names(self):
+        return sorted(p.name for p in self.outside.iterdir())
+
+    def test_the_store_append_refuses_a_linked_file_and_a_linked_folder(self):
+        record = self.digest.kpi_store.make_record(dict(scan("/p/b", 1.0), window={"since": "x", "until": DAY}), "daily")
+        store = self.state / "kpi" / "history.jsonl"
+        store.unlink()
+        target = self.outside / "target.jsonl"
+        store.symlink_to(target)
+        with self.assertRaises(OSError):
+            self.digest.kpi_store.append(record)
+        store.unlink()
+        (self.state / "kpi").rename(self.state / "kpi-real")
+        (self.state / "kpi").symlink_to(self.outside)
+        with self.assertRaises(OSError):
+            self.digest.kpi_store.append(record)
+        self.assertEqual(self.outside_names(), [])
+
+    def test_build_refuses_a_linked_day_folder_and_replaces_a_linked_html_file(self):
+        (self.state / "digest").mkdir()
+        (self.state / "digest" / DAY).symlink_to(self.outside)
+        self.assertEqual(self.digest.main(["build", "--day", DAY]), 1)
+        self.assertEqual(self.outside_names(), [])
+        (self.state / "digest" / DAY).unlink()
+        (self.state / "digest" / DAY).mkdir()
+        victim = self.outside / "victim.txt"
+        victim.write_text("keep")
+        (self.state / "digest" / DAY / "digest.html").symlink_to(victim)
+        self.assertEqual(self.digest.main(["build", "--day", DAY]), 0)
+        self.assertEqual(victim.read_text(), "keep")
+        self.assertIn("<html>", (self.state / "digest" / DAY / "digest.html").read_text())
+
+    def test_preview_does_not_write_through_a_linked_preview_file(self):
+        (self.state / "digest").mkdir()
+        victim = self.outside / "victim.txt"
+        victim.write_text("keep")
+        (self.state / "digest" / "preview.html").symlink_to(victim)
+        self.assertEqual(self.digest.main(["preview", "--day", DAY]), 0)
+        self.assertEqual(victim.read_text(), "keep")
+
+    def test_a_planted_sent_marker_is_never_written_through(self):
+        self.settings(ENABLED)
+        victim = self.outside / "victim.txt"
+        (self.state / "digest" / DAY).mkdir(parents=True)
+        (self.state / "digest" / DAY / "sent.json").symlink_to(victim)
+        self.assertEqual(self.digest.main(["send", "--now"]), 0)
+        self.assertFalse(victim.exists())
+        self.smtp_class.assert_not_called()
+
+    def test_a_linked_report_is_not_read_into_the_digest(self):
+        secret = self.outside / "secret.md"
+        secret.write_text("OUTSIDE-FILE-TEXT")
+        (self.state / "retros" / DAY / "cross-project" / "retro.md").unlink()
+        (self.state / "retros" / DAY / "cross-project" / "retro.md").symlink_to(secret)
+        self.assertNotIn("OUTSIDE-FILE-TEXT", self.page())
+
+    def test_a_linked_report_folder_is_not_read_into_the_digest(self):
+        (self.outside / "retro.md").write_text("OUTSIDE-FILE-TEXT")
+        (self.state / "retros" / DAY / "cross-project" / "retro.md").unlink()
+        (self.state / "retros" / DAY / "cross-project").rmdir()
+        (self.state / "retros" / DAY / "cross-project").symlink_to(self.outside)
+        self.assertNotIn("OUTSIDE-FILE-TEXT", self.page())
+
+    def test_a_linked_meeting_folder_does_not_put_its_minutes_in_the_digest(self):
+        (self.outside / "status.json").write_text(json.dumps({"state": "done", "reason": None}))
+        (self.outside / "minutes.md").write_text("## What was discussed\nOUTSIDE-FILE-TEXT\n")
+        (self.state / "retros" / DAY / "_meeting").symlink_to(self.outside)
+        self.assertEqual(self.digest.main(["build", "--day", DAY]), 1)  # reads as running: refused, nothing leaks
+
+
 class SendTests(DigestTestCase):
     def setUp(self):
         super().setUp()
@@ -132,12 +239,69 @@ class SendTests(DigestTestCase):
         self.put_report("# Report\nAll fine.")
 
     def test_send_does_nothing_without_an_email_block_or_when_not_enabled(self):
-        for data in ({}, {"email": {"from": "x", "to": ["y"]}}, {"email": {"enabled": False, "from": "x", "to": ["y"]}},
-                     {"email": {"enabled": "true", "from": "x", "to": ["y"]}}):
+        self.assertEqual(self.digest.main(["send", "--now"]), 0)  # no email.json at all
+        for data in ({}, {"from": "x", "to": ["y"]}, {"enabled": False, "from": "x", "to": ["y"]},
+                     {"enabled": "true", "from": "x", "to": ["y"]}):
             self.settings(data)
             self.assertEqual(self.digest.main(["send", "--now"]), 0)
         self.smtp_class.assert_not_called()
         self.keychain.assert_not_called()
+
+    def test_an_email_block_in_retro_settings_is_ignored_because_a_session_can_write_that_file(self):
+        (self.state / "retro-settings.json").write_text(json.dumps({"email": ENABLED}))
+        self.assertEqual(self.digest.main(["send", "--now"]), 0)
+        self.smtp_class.assert_not_called()
+
+    def test_send_refuses_when_the_sandbox_may_write_the_approvals_folder(self):
+        self.settings(ENABLED)
+        self.unguarded.return_value = [self.state / "approvals"]
+        self.assertEqual(self.digest.main(["send", "--now"]), 1)
+        self.smtp_class.assert_not_called()
+        self.keychain.assert_not_called()
+        self.assertIn("denyWrite", self.log_text())
+
+    def test_send_refuses_more_than_three_recipients_and_bad_addresses(self):
+        for to in (["a", "b", "c", "d"], [], "one", ["ok", 5], ["x\r\nBcc: y"]):
+            with self.subTest(to=to):
+                self.settings(dict(ENABLED, to=to))
+                self.assertEqual(self.digest.main(["send", "--now"]), 1)
+        self.settings(dict(ENABLED, to=["a", "b", "c"]))
+        self.assertEqual(self.digest.main(["send", "--now"]), 0)
+        self.assertEqual(self.smtp_class.return_value.__enter__.return_value.send_message.call_count, 1)
+
+    def test_send_refuses_an_email_file_that_is_loose_or_a_link(self):
+        self.settings(ENABLED, mode=0o666)
+        self.assertEqual(self.digest.main(["send", "--now"]), 1)
+        real = self.state / "real.json"
+        real.write_text(json.dumps(ENABLED))
+        real.chmod(0o600)
+        (self.state / "approvals" / "email.json").unlink()
+        (self.state / "approvals" / "email.json").symlink_to(real)
+        self.assertEqual(self.digest.main(["send", "--now"]), 1)
+        self.smtp_class.assert_not_called()
+
+    def test_a_day_claimed_by_another_run_is_not_sent_again(self):
+        self.settings(ENABLED)
+        with mock.patch.object(self.digest, "claim_day", return_value=False):
+            self.assertEqual(self.digest.main(["send", "--now"]), 0)
+        self.smtp_class.assert_not_called()
+        self.assertTrue(self.digest.claim_day(self.state / "digest" / DAY))
+        self.assertFalse(self.digest.claim_day(self.state / "digest" / DAY))
+
+    def test_the_marker_exists_before_the_connection_opens_and_goes_when_the_send_fails(self):
+        self.settings(ENABLED)
+        marker = self.state / "digest" / DAY / "sent.json"
+        seen = []
+
+        def refuse_connection(*_args, **_kwargs):
+            seen.append(marker.exists())
+            raise OSError("down")
+
+        self.smtp_class.side_effect = refuse_connection
+        self.assertEqual(self.digest.main(["send", "--now"]), 1)
+        self.assertEqual(seen, [True])
+        self.assertFalse(marker.exists())
+        self.assertIn("send failed: OSError", self.log_text())
 
     def test_send_refuses_a_report_with_a_home_path_and_logs_the_kind_not_the_text(self):
         self.settings(ENABLED)
@@ -201,6 +365,8 @@ class DailyLauncherTests(unittest.TestCase):
     def test_setup_prints_the_owner_steps_with_placeholders_only(self):
         digest = load("retro-digest")
         self.assertIn("security add-generic-password -a <sender address> -s software-factory-mail -w", digest.SETUP)
+        self.assertIn("approvals/email.json", digest.SETUP)
+        self.assertIn("denyWrite", digest.SETUP)
         self.assertNotRegex(digest.SETUP, r"[\w.+-]+@[\w-]+\.")
 
 

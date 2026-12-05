@@ -64,6 +64,36 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(records), 2)
         self.assertIn("skipped corrupt line 2", err.getvalue())
 
+    def test_a_hostile_line_with_a_wrong_type_is_skipped_not_a_crash(self):
+        self.store.append(self.store.make_record(scan(), "daily"))
+        hostile = [{"groups": {"attention": {"attention_min": "x"}}}, {"groups": {"attention": [1]}},
+                   {"groups": {"attention": "text"}}, {"groups": {"attention": {"attention_min": True}}}]
+        with open(self.store.store_file(), "a") as out:
+            out.write("".join(json.dumps(h) + "\n" for h in hostile))
+            out.write('{"groups": {"attention": {"attention_min": NaN}}}\n{"groups": {"cost": {"x": Infinity}}}\n')
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            records = list(self.store.read())
+        self.assertEqual(len(records), 1)
+        self.assertEqual(err.getvalue().count("skipped corrupt line"), 6)
+
+    def test_the_read_is_capped_and_a_cut_last_line_is_skipped(self):
+        self.store.append(self.store.make_record(scan(), "daily"))
+        line = json.dumps(self.store.make_record(scan("/w/b"), "daily")) + "\n"
+        with mock.patch.object(self.store.overlay, "READ_CAP", len(line) + 10):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(len(list(self.store.read())), 1)
+
+    def test_a_link_in_place_of_the_store_reads_as_empty_and_is_never_appended_to(self):
+        victim = self.state / "elsewhere.jsonl"
+        victim.write_text(json.dumps(self.store.make_record(scan(), "daily")) + "\n")
+        self.store.store_file().parent.mkdir(parents=True)
+        self.store.store_file().symlink_to(victim)
+        self.assertEqual(list(self.store.read()), [])
+        with self.assertRaises(OSError):
+            self.store.append(self.store.make_record(scan(), "daily"))
+        self.assertEqual(victim.read_text().count("\n"), 1)
+
     def test_a_store_written_by_a_newer_schema_is_refused_for_write(self):
         path = self.store.store_file()
         path.parent.mkdir(parents=True)

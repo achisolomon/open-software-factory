@@ -135,10 +135,56 @@ def locked():
         yield
 
 
+READ_CAP = 16 << 20  # bytes read from one state file; a bigger file is read up to here (its last line may be cut)
+
+
+def _plain_path(path):
+    """path made absolute. OSError when a folder between the state folder and path is a link: a sandboxed session can
+    plant one in the state folder (#454). A link as the last part is the caller's to refuse or replace."""
+    path, state = Path(os.path.abspath(path)), Path(os.path.abspath(state_dir()))
+    if state in path.parents:
+        for part in path.parents:
+            if part == state:
+                break
+            if part.is_symlink():
+                raise OSError(errno.ELOOP, "a link inside the state folder", str(part))
+    return path
+
+
+def make_dir(path):
+    """mkdir -p that refuses a link inside the state folder."""
+    folder = _plain_path(Path(path) / "x").parent
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def read_text_safe(path, limit=None):
+    """The text of a file, up to limit bytes (READ_CAP by default). Never follows a link (OSError), never waits on a pipe."""
+    fd = os.open(_plain_path(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read(READ_CAP if limit is None else limit).decode("utf-8", errors="replace")
+
+
+def write_text_safe(path, text):
+    """Atomic whole-file write that replaces a link at path instead of following it, in a folder with no link in it."""
+    path = _plain_path(path)
+    make_dir(path.parent)
+    atomic_write(path, text.encode("utf-8"))
+
+
+def append_text_safe(path, text):
+    """Append to a file that is created private. Refuses a link at path or inside the state folder."""
+    path = _plain_path(path)
+    make_dir(path.parent)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as out:
+        out.write(text)
+
+
 def read_jsonl_counted(path):
     """(rows, bad_line_count): the object rows, and how many non-blank lines were corrupt or not objects."""
     try:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
+        lines = read_text_safe(path).splitlines()
     except OSError:
         return [], 0
     rows, bad = [], 0

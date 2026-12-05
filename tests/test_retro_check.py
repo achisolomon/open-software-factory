@@ -1473,7 +1473,8 @@ class RetroAgentFileTests(unittest.TestCase):
             "apply only with a candidates file": "Only when you wrote a candidates file",
             "no delete": "withdrawn: scrub hits",
         }
-        copies = {"at most 2 changes": 3, "retro-check lessons": 2}  # description, intro, step 4 / step and Never
+        copies = {"at most 2 changes": 3, "retro-check lessons": 2,  # description, intro, step 4 / step and Never
+                  "possible injected instruction": 2}  # the project steps and the meeting lead (RT-017)
         for name, phrase in rules.items():
             with self.subTest(name):
                 self.assertEqual(self.text.count(phrase), copies.get(phrase, 1))

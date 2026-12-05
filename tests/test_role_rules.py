@@ -102,7 +102,8 @@ class DevOpsRulesTests(RuleLineTestCase):
 
 class RetroRulesTests(RuleLineTestCase):
     def test_report_template_has_the_scorecard_table_with_trend_and_plateau(self):
-        self.assertIn("    ## Scorecard\n    | Metric | This week | 4-week trend | Plateau |", text(RETRO))
+        self.assertIn("    ## Scorecard\n    One table per group, headed Attention, Quality, Cost, Speed, in that order. "
+                      "Columns: KPI | This week | 4-week trend | Plateau | Why not measured.", text(RETRO))
 
     def test_scorecard_comes_from_retro_check_trend(self):
         self.assertRuleLine(RETRO, "`retro-check trend --project <project>", ["--metrics <RUN>/<slug>.json`"])
@@ -121,8 +122,8 @@ class RetroRulesTests(RuleLineTestCase):
             "The 2-change cap in step 5 still holds", "only the clusters you choose there become changes"])
 
     def test_scorecard_table_is_built_from_the_trend_json_keys(self):
-        self.assertRuleLine(RETRO, "Build the Scorecard table from the trend JSON", [
-            "one row per key", "`this_week`", "`previous`", "`plateau`", "Copy the numbers, never compute them"])
+        self.assertRuleLine(RETRO, "Build the Scorecard from the trend JSON", [
+            "the four groups of `retro-check kpis`", "one row per key", "`this_week`", "`previous`", "`plateau`", "Copy the numbers, never compute them"])
 
     def test_business_checks_are_reported_pass_or_fail(self):
         self.assertRuleLine(RETRO, "Report each business check", ["pass or fail"])

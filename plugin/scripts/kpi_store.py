@@ -15,6 +15,7 @@ Stdlib only, Python 3.9+.
 import argparse
 import datetime
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -49,19 +50,32 @@ def make_record(scan, kind):
             "kind": kind, "groups": groups, "whys": whys}
 
 
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def sound(record):
+    """True for a record the digest can add up: groups is a dict of dicts whose values are None or finite numbers."""
+    groups = record.get("groups")
+    return isinstance(groups, dict) and all(
+        isinstance(group, dict) and all(v is None or is_number(v) for v in group.values()) for group in groups.values())
+
+
 def read(project=None, since=None):
-    """Valid records, oldest first. A corrupt line is skipped with a warning. since is an ISO time compared to `until`."""
-    path = store_file()
-    if not path.is_file():
+    """Valid records, oldest first. A corrupt or hostile line (wrong type, NaN) is skipped with a warning; a link in
+    place of the file reads as no store. since is an ISO time compared to `until`."""
+    try:
+        text = overlay.read_text_safe(store_file())
+    except OSError:
         return
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for number, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         try:
             record = json.loads(line)
         except ValueError:
             record = None
-        if not isinstance(record, dict) or not isinstance(record.get("groups"), dict):
+        if not isinstance(record, dict) or not sound(record):
             print(f"kpi_store: skipped corrupt line {number}", file=sys.stderr)
             continue
         if (project is None or record.get("project_slug") == project) and (since is None or str(record.get("until")) >= since):
@@ -72,10 +86,7 @@ def append(record):
     """Add one record. Refused when the store holds a record of a newer schema than this code writes."""
     if any(isinstance(r.get("schema"), int) and r["schema"] > SCHEMA for r in read()):
         raise StoreError(f"the store was written by a newer schema than {SCHEMA}: update the plugin")
-    path = store_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as out:
-        out.write(json.dumps(record, ensure_ascii=False) + "\n")
+    overlay.append_text_safe(store_file(), json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
 
 
 def import_history():
@@ -100,11 +111,12 @@ def meetings_file():
 
 def read_meeting_rows():
     """Valid rows of the meeting stream (RT-017), oldest first. A corrupt line is skipped."""
-    path = meetings_file()
-    if not path.is_file():
+    try:
+        text = overlay.read_text_safe(meetings_file())
+    except OSError:
         return []
     rows = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         try:
             row = json.loads(line)
         except ValueError:
@@ -118,10 +130,7 @@ def append_meeting_row(row):
     """The one writer of meetings.jsonl. Refused when the stream holds a newer schema than this code writes."""
     if any(isinstance(r.get("schema"), int) and r["schema"] > SCHEMA for r in read_meeting_rows()):
         raise StoreError(f"the meeting store was written by a newer schema than {SCHEMA}: update the plugin")
-    path = meetings_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as out:
-        out.write(json.dumps(dict(row, schema=SCHEMA), ensure_ascii=False) + "\n")
+    overlay.append_text_safe(meetings_file(), json.dumps(dict(row, schema=SCHEMA), ensure_ascii=False) + "\n")
 
 
 def append_commitment(day, role, text, kpi, expected, baseline, carrier, overlay_id=None, horizon_days=7):
@@ -172,7 +181,7 @@ def main(argv=None):
         if a.cmd == "import":
             print(json.dumps({"added": import_history()}))
             return 0
-        scan = json.loads(Path(a.scan).read_text(encoding="utf-8"))
+        scan = json.loads(overlay.read_text_safe(a.scan))
         append(make_record(scan, a.kind))
     except (OSError, ValueError, KeyError, StoreError) as err:
         print(f"kpi_store: {err}", file=sys.stderr)
