@@ -822,6 +822,7 @@ class HooksJsonTests(unittest.TestCase):
             ("PreToolUse", "Bash", "gate.py"),
             ("PreToolUse", "Bash", "approvals.py"),
             ("PreToolUse", "Bash", "no_wait.py"),
+            ("PreToolUse", "Bash", "shell_shape.py"),
             ("PreToolUse", "Bash", "retro_approve_guard.py"),
             ("PreToolUse", "AskUserQuestion", "ask_guard.py"),
             ("PreToolUse", "Write|Edit|NotebookEdit", "project_bounds.py"),
