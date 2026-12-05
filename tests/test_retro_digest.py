@@ -1,4 +1,4 @@
-"""RT-010: the daily digest. No mail is ever sent and no Keychain is read: smtplib and the password read are faked."""
+"""RT-010: the daily digest. No mail is ever sent: the headless claude call is faked."""
 import importlib.machinery
 import importlib.util
 import json
@@ -11,7 +11,7 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "plugin" / "scripts"
 DAY, EARLIER = "2026-12-04", "2026-11-27"
-ENABLED = {"enabled": True, "from": "sender.example", "to": ["one.example", "two.example"]}
+ENABLED = {"enabled": True, "to": ["one@example.com", "two@example.com"]}
 
 
 def load(name):
@@ -39,15 +39,23 @@ class DigestTestCase(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.digest = load("retro-digest")
-        self.smtp = mock.patch.object(self.digest.smtplib, "SMTP_SSL")
-        self.smtp_class = self.smtp.start()
-        self.addCleanup(self.smtp.stop)
-        self.password = mock.patch.object(self.digest, "keychain_password", return_value="app-pw")
-        self.keychain = self.password.start()
-        self.addCleanup(self.password.stop)
+        self.claude_calls, self.guard_lines, self.claude_error = [], ["allowed", "sent"], None
+        self.claude = mock.patch.object(self.digest.subprocess, "run", side_effect=self.fake_claude)
+        self.run = self.claude.start()
+        self.addCleanup(self.claude.stop)
         self.guard = mock.patch.object(self.digest.approval_ledger, "unguarded_folders", return_value=[])  # the owner's denyWrite is set
         self.unguarded = self.guard.start()
         self.addCleanup(self.guard.stop)
+
+    def fake_claude(self, argv, **kwargs):
+        """The headless call: records it, and writes the lines the guard hook would write for its run."""
+        self.claude_calls.append({"argv": argv, **kwargs})
+        if self.claude_error:
+            raise self.claude_error
+        run_id = kwargs["env"]["RETRO_DIGEST_SEND"]
+        if self.guard_lines:
+            (self.state / "approvals" / f"digest-send-{run_id}.verdict").write_text("\n".join(self.guard_lines) + "\n")
+        return mock.Mock(returncode=0, stdout=json.dumps({"usage": {"input_tokens": 3, "output_tokens": 4}}))
 
     def put_scan(self, slug, scan_, day=DAY):
         """The scan's KPI record in the store: the digest reads the store only (RT-015)."""
@@ -87,15 +95,12 @@ class PreviewAndHtmlTests(DigestTestCase):
         self.put_scan("b", scan("/p/b", 5.0))
         self.put_report("# Report\nAll fine.")
 
-    def test_preview_writes_one_html_file_and_uses_no_mail_no_keychain_no_subprocess(self):
+    def test_preview_writes_one_html_file_and_uses_no_mail_no_subprocess(self):
         out = self.state / "out.html"
-        with mock.patch.object(self.digest.subprocess, "run") as run:
-            code = self.digest.main(["preview", "--out", str(out)])
+        code = self.digest.main(["preview", "--out", str(out)])
         self.assertEqual(code, 0)
         self.assertTrue(out.is_file())
-        run.assert_not_called()
-        self.smtp_class.assert_not_called()
-        self.keychain.assert_not_called()
+        self.run.assert_not_called()
         self.assertFalse((self.state / "digest" / DAY).exists(), "a preview must not become the next last period")
 
     def test_html_has_the_four_group_headings_in_order_for_the_scorecard_and_the_charts(self):
@@ -210,7 +215,7 @@ class LinkTests(DigestTestCase):
         (self.state / "digest" / DAY / "sent.json").symlink_to(victim)
         self.assertEqual(self.digest.main(["send", "--now"]), 0)
         self.assertFalse(victim.exists())
-        self.smtp_class.assert_not_called()
+        self.run.assert_not_called()
 
     def test_a_linked_report_is_not_read_into_the_digest(self):
         secret = self.outside / "secret.md"
@@ -241,17 +246,15 @@ class SendTests(DigestTestCase):
 
     def test_send_does_nothing_without_an_email_block_or_when_not_enabled(self):
         self.assertEqual(self.digest.main(["send", "--now"]), 0)  # no email.json at all
-        for data in ({}, {"from": "x", "to": ["y"]}, {"enabled": False, "from": "x", "to": ["y"]},
-                     {"enabled": "true", "from": "x", "to": ["y"]}):
+        for data in ({}, {"to": ["y"]}, {"enabled": False, "to": ["y"]}, {"enabled": "true", "to": ["y"]}):
             self.settings(data)
             self.assertEqual(self.digest.main(["send", "--now"]), 0)
-        self.smtp_class.assert_not_called()
-        self.keychain.assert_not_called()
+        self.run.assert_not_called()
 
     def test_an_email_block_in_retro_settings_is_ignored_because_a_session_can_write_that_file(self):
         (self.state / "retro-settings.json").write_text(json.dumps({"email": ENABLED}))
         self.assertEqual(self.digest.main(["send", "--now"]), 0)
-        self.smtp_class.assert_not_called()
+        self.run.assert_not_called()
 
     def make_factory_project(self, name, scanned=True):
         """A factory project folder, known to the history; with a scan file in the day's folder when scanned."""
@@ -267,7 +270,7 @@ class SendTests(DigestTestCase):
         return project
 
     def sent(self):
-        return self.smtp_class.return_value.__enter__.return_value.send_message.call_count
+        return len(self.claude_calls)
 
     def test_the_name_of_a_factory_project_of_the_day_is_allowed_in_the_mail(self):  # 456
         self.make_factory_project("globex-app")
@@ -294,8 +297,7 @@ class SendTests(DigestTestCase):
         self.settings(ENABLED)
         self.unguarded.return_value = [self.state / "approvals"]
         self.assertEqual(self.digest.main(["send", "--now"]), 1)
-        self.smtp_class.assert_not_called()
-        self.keychain.assert_not_called()
+        self.run.assert_not_called()
         self.assertIn("denyWrite", self.log_text())
 
     def test_send_refuses_more_than_three_recipients_and_bad_addresses(self):
@@ -303,9 +305,23 @@ class SendTests(DigestTestCase):
             with self.subTest(to=to):
                 self.settings(dict(ENABLED, to=to))
                 self.assertEqual(self.digest.main(["send", "--now"]), 1)
+        self.run.assert_not_called()
         self.settings(dict(ENABLED, to=["a", "b", "c"]))
         self.assertEqual(self.digest.main(["send", "--now"]), 0)
-        self.assertEqual(self.smtp_class.return_value.__enter__.return_value.send_message.call_count, 1)
+        self.assertEqual(self.sent(), 1)
+
+    def test_the_limit_of_three_counts_addresses_not_list_entries(self):
+        for to in (["a, b, c, d"], ["a;b", "c,d"], ["a", "b", "c;d"]):
+            with self.subTest(to=to):
+                self.settings(dict(ENABLED, to=to))
+                self.assertEqual(self.digest.main(["send", "--now"]), 1)
+        self.run.assert_not_called()
+
+    def test_joined_addresses_in_one_entry_are_sent_as_separate_recipients(self):
+        self.settings(dict(ENABLED, to=["a@example.com; b@example.com"]))
+        self.assertEqual(self.digest.main(["send", "--now"]), 0)
+        self.assertEqual(json.loads(self.claude_calls[0]["input"].split("\n", 1)[1])["to"],
+                         ["a@example.com", "b@example.com"])
 
     def test_send_refuses_an_email_file_that_is_loose_or_a_link(self):
         self.settings(ENABLED, mode=0o666)
@@ -316,67 +332,122 @@ class SendTests(DigestTestCase):
         (self.state / "approvals" / "email.json").unlink()
         (self.state / "approvals" / "email.json").symlink_to(real)
         self.assertEqual(self.digest.main(["send", "--now"]), 1)
-        self.smtp_class.assert_not_called()
+        self.run.assert_not_called()
 
     def test_a_day_claimed_by_another_run_is_not_sent_again(self):
         self.settings(ENABLED)
         with mock.patch.object(self.digest, "claim_day", return_value=False):
             self.assertEqual(self.digest.main(["send", "--now"]), 0)
-        self.smtp_class.assert_not_called()
+        self.run.assert_not_called()
         self.assertTrue(self.digest.claim_day(self.state / "digest" / DAY))
         self.assertFalse(self.digest.claim_day(self.state / "digest" / DAY))
 
-    def test_the_marker_exists_before_the_connection_opens_and_goes_when_the_send_fails(self):
+    def test_the_marker_exists_before_the_call_starts(self):
         self.settings(ENABLED)
         marker = self.state / "digest" / DAY / "sent.json"
         seen = []
-
-        def refuse_connection(*_args, **_kwargs):
-            seen.append(marker.exists())
-            raise OSError("down")
-
-        self.smtp_class.side_effect = refuse_connection
-        self.assertEqual(self.digest.main(["send", "--now"]), 1)
+        original = self.fake_claude
+        self.run.side_effect = lambda argv, **kw: (seen.append(marker.exists()), original(argv, **kw))[1]
+        self.assertEqual(self.digest.main(["send", "--now"]), 0)
         self.assertEqual(seen, [True])
-        self.assertFalse(marker.exists())
-        self.assertIn("send failed: OSError", self.log_text())
+        self.assertTrue(marker.exists())
+
+    def assert_failed_send(self, reason):
+        """The send failed: exit 1, the marker released, the HTML kept, `send-failed <reason>` logged, no retry."""
+        self.assertEqual(self.digest.main(["send", "--now"]), 1)
+        self.assertFalse((self.state / "digest" / DAY / "sent.json").exists())
+        self.assertIn("<h1>Retro digest", (self.state / "retros" / DAY / "digest-unsent.html").read_text())
+        self.assertIn(f"send-failed {reason}", self.log_text())
+        self.assertEqual(self.sent(), 1)
+        self.assertEqual(list((self.state / "approvals").glob("digest-send-*")), [], "the run files are removed")
+
+    def test_a_guard_denial_keeps_the_digest_and_releases_the_marker(self):
+        self.settings(ENABLED)
+        self.guard_lines = ["denied: the recipients are not the owner's list"]
+        self.assert_failed_send("denied: the recipients are not the owner's list")
+
+    def test_a_guard_that_never_answered_is_a_failed_send(self):
+        self.settings(ENABLED)
+        self.guard_lines = []
+        self.assert_failed_send("no-answer-from-the-guard")
+
+    def test_a_connector_error_after_the_guard_allowed_is_a_failed_send(self):
+        self.settings(ENABLED)
+        self.guard_lines = ["allowed", "send-failed"]
+        self.assert_failed_send("not-sent")
+
+    def test_a_timeout_and_a_missing_claude_are_failed_sends(self):
+        self.settings(ENABLED)
+        self.claude_error = self.digest.subprocess.TimeoutExpired("claude", 1)
+        self.assert_failed_send("timeout")
+        self.claude_error = FileNotFoundError("claude")
+        (self.state / "retros" / DAY / "digest-unsent.html").unlink()
+        self.claude_calls.clear()
+        self.assert_failed_send("no-claude")
+
+    def test_any_other_exception_during_the_send_also_releases_the_marker(self):
+        self.settings(ENABLED)
+        self.claude_error = RuntimeError("boom")
+        self.assert_failed_send("RuntimeError")
 
     def test_send_refuses_a_report_with_a_home_path_and_logs_the_kind_not_the_text(self):
         self.settings(ENABLED)
         self.put_report("see /Users/someone/secret-project for details")
         self.assertEqual(self.digest.main(["send", "--now"]), 1)
-        self.smtp_class.assert_not_called()
+        self.run.assert_not_called()
         self.assertIn("home path", self.log_text())
         self.assertNotIn("someone", self.log_text())
 
-    def test_send_refuses_a_report_with_a_secret_before_it_reads_the_keychain(self):
+    def test_send_refuses_a_report_with_a_secret_before_it_starts_the_call(self):
         self.settings(ENABLED)
         self.put_report("token ghp_" + "a" * 30)
         self.assertEqual(self.digest.main(["send", "--now"]), 1)
-        self.keychain.assert_not_called()
+        self.run.assert_not_called()
         self.assertIn("token", self.log_text())
 
-    def test_send_refuses_when_the_keychain_has_no_password(self):
+    def test_send_makes_one_argv_call_with_the_send_tool_only_and_the_prepared_mail_on_stdin_once_a_day(self):
         self.settings(ENABLED)
-        self.keychain.return_value = None
-        self.assertEqual(self.digest.main(["send", "--now"]), 1)
-        self.smtp_class.assert_not_called()
+        self.assertEqual(self.digest.main(["send", "--now"]), 0)
+        call = self.claude_calls[0]
+        argv = call["argv"]
+        self.assertIsInstance(argv, list)
+        self.assertNotIn("shell", call)
+        self.assertEqual(argv[argv.index("--allowedTools") + 1], "mcp__claude_ai_Gmail__send_message")
+        self.assertTrue({"Bash", "Read", "Write", "Edit", "WebFetch", "WebSearch"} <= set(argv[argv.index("--disallowedTools"):]))
+        self.assertGreater(call["timeout"], 0)
+        mail = json.loads(call["input"].split("\n", 1)[1])
+        self.assertEqual(mail["to"], ["one@example.com", "two@example.com"])
+        self.assertEqual(mail["subject"], f"Retro digest {DAY}")
+        self.assertTrue(mail["body"].startswith(f"Retro digest {DAY}\nAttention "), "the KPI line comes first")
+        self.assertIn("<h1>Retro digest", mail["htmlBody"])
+        self.assertIn("sent, tokens in 3 out 4", self.log_text())
+        self.assertFalse((self.state / "retros" / DAY / "digest-unsent.html").exists())
+        self.assertEqual(self.digest.main(["send", "--now"]), 0)
+        self.assertEqual(self.sent(), 1)
 
-    def test_send_builds_one_message_for_both_recipients_with_html_and_plain_text_and_sends_once_a_day(self):
+    def test_the_prepared_hashes_match_the_mail_and_the_run_files_are_private(self):
         self.settings(ENABLED)
-        self.assertEqual(self.digest.main(["send", "--now"]), 0)
-        server = self.smtp_class.return_value.__enter__.return_value
-        server.login.assert_called_once_with("sender.example", "app-pw")
-        msg = server.send_message.call_args[0][0]
-        self.assertEqual(msg["To"], "one.example, two.example")
-        self.assertEqual({p.get_content_type() for p in msg.iter_parts()}, {"text/plain", "text/html"})
-        self.assertEqual(self.digest.main(["send", "--now"]), 0)
-        self.assertEqual(server.send_message.call_count, 1)
+        seen = {}
+        original = self.fake_claude
+
+        def look(argv, **kwargs):
+            run_id = kwargs["env"]["RETRO_DIGEST_SEND"]
+            prepared = self.state / "approvals" / f"digest-send-{run_id}.json"
+            seen["mode"] = prepared.stat().st_mode & 0o777
+            seen["hashes"] = json.loads(prepared.read_text())
+            return original(argv, **kwargs)
+
+        self.run.side_effect = look
+        self.digest.main(["send", "--now"])
+        mail = json.loads(self.claude_calls[0]["input"].split("\n", 1)[1])
+        sha = self.digest.gmail_send_guard.sha256
+        self.assertEqual(seen["mode"], 0o600)
+        self.assertEqual(seen["hashes"], {f: sha(mail[f]) for f in ("subject", "body", "htmlBody")})
 
     def test_send_without_now_waits_for_a_digest_of_today(self):
         self.settings(ENABLED)
         self.assertEqual(self.digest.main(["send"]), 0)
-        self.smtp_class.assert_not_called()
+        self.run.assert_not_called()
 
 
 class DailyLauncherTests(unittest.TestCase):
@@ -402,7 +473,9 @@ class DailyLauncherTests(unittest.TestCase):
 
     def test_setup_prints_the_owner_steps_with_placeholders_only(self):
         digest = load("retro-digest")
-        self.assertIn("security add-generic-password -a <sender address> -s software-factory-mail -w", digest.SETUP)
+        self.assertIn("Gmail connector", digest.SETUP)
+        for gone in ("app password", "Keychain", "security add", "smtp", '"from"'):
+            self.assertNotIn(gone, digest.SETUP.replace("No password and no app password", ""))
         self.assertIn("approvals/email.json", digest.SETUP)
         self.assertIn("denyWrite", digest.SETUP)
         self.assertNotRegex(digest.SETUP, r"[\w.+-]+@[\w-]+\.")
@@ -477,7 +550,7 @@ class MeetingBlockTests(DigestTestCase):
         self.assertEqual(self.digest.main(["send", "--now"]), 1)
         self.assertFalse((self.state / "digest" / DAY / "digest.html").exists())
         self.assertFalse((self.state / "p.html").exists())
-        self.smtp_class.assert_not_called()
+        self.run.assert_not_called()
         self.assertIn("not final", self.log_text())
 
     def test_a_status_file_that_is_missing_or_damaged_counts_as_running(self):

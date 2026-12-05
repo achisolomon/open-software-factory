@@ -32,6 +32,16 @@
         ]
       },
       {
+        "matcher": "mcp__claude_ai_Gmail__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/gmail_send_guard.py\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
         "matcher": "Write|Edit|NotebookEdit",
         "hooks": [
           {
@@ -86,6 +96,16 @@
     ],
     "PostToolUse": [
       {
+        "matcher": "mcp__claude_ai_Gmail__send_message",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/gmail_send_guard.py\"",
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "hooks": [
           {
             "type": "command",
@@ -96,6 +116,16 @@
       }
     ],
     "PostToolUseFailure": [
+      {
+        "matcher": "mcp__claude_ai_Gmail__send_message",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/gmail_send_guard.py\"",
+            "timeout": 5
+          }
+        ]
+      },
       {
         "hooks": [
           {

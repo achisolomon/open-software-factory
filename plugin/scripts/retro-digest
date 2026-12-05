@@ -6,24 +6,26 @@ chart per group, and the full report. It refuses to build while the meeting's st
   retro-digest build [--day D]            write <state>/digest/<D>/digest.html from the KPI store (kpi_store.py) and the
                                           day's reports
   retro-digest preview [--day D] [--out F]  write the HTML to <state>/digest/preview.html (or F) and print that path.
-                                          Sends nothing and reads no Keychain: this is what the owner looks at first
+                                          Sends nothing: this is what the owner looks at first
   retro-digest send [--now]               mail the digest. Does nothing (exit 0) unless "enabled" is true in
                                           <state>/approvals/email.json. Refuses when the sandbox may write that folder, when
                                           there are more than 3 recipients, when the strict scrub (with the private words,
-                                          but the day's factory project names allowed, #456) finds anything or the
-                                          Keychain item is missing. One mail per day (a sent.json marker made before the send)
+                                          but the day's factory project names allowed, #456) finds anything. One mail per
+                                          day (a sent.json marker made before the send). A failed send leaves the HTML in
+                                          <state>/retros/<day>/digest-unsent.html and releases the marker
   retro-digest setup                      print the one-time owner setup steps
 
-Only this script opens a mail connection (D-14). It runs in the launcher, never inside a model run. Recipients and the
-sender are read from <state>/approvals/email.json only, a folder the owner's settings keep out of the sandbox's reach
-(a session could otherwise add an address); no address is stored in the repo. Every state-folder write and read refuses
-a link (#454). Stdlib only, Python 3.9+.
+The mail goes out through the owner's Gmail connector (claude.ai): one headless `claude -p` call that may use
+send_message only, started by this script in the launcher. The PreToolUse hook gmail_send_guard.py denies the call
+unless the recipients, subject and body are the ones prepared here. No password or secret is stored. Recipients are read
+from <state>/approvals/email.json only, a folder the owner's settings keep out of the sandbox's reach (a session could
+otherwise add an address); no address is stored in the repo. Every state-folder write and read refuses a link (#454).
+Stdlib only, Python 3.9+.
 """
 
 import argparse
 import collections
 import datetime
-import email.message
 import html
 import importlib.util
 from importlib.machinery import SourceFileLoader
@@ -31,22 +33,27 @@ import json
 import os
 from pathlib import Path
 import re
-import smtplib
-import ssl
 import subprocess
 import sys
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import approval_ledger  # noqa: E402
+import gmail_send_guard  # noqa: E402
 import overlay  # noqa: E402
 import kpi_store  # noqa: E402
 import retro_kpi  # noqa: E402
 from retro_scrub import scrub_text  # noqa: E402
 
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
-KEYCHAIN_SERVICE = "software-factory-mail"
-SMTP_HOST, SMTP_PORT, SMTP_TIMEOUT = "smtp.gmail.com", 465, 60
+SEND_TIMEOUT = 240  # seconds for the one headless call
+SEND_MODEL = "haiku"
+SEND_DENIED_TOOLS = ["Bash", "Read", "Write", "Edit", "WebFetch", "WebSearch"]
+# The call may use the one send tool; --plugin-dir loads the guard hook that checks its arguments.
+SEND_PROMPT = ("Call the tool mcp__claude_ai_Gmail__send_message exactly once, with exactly these arguments and no "
+               "others. Every value must stay unchanged, character for character. Call no other tool and write no "
+               "other text. The arguments, as one JSON object:\n")
 CHART_POINTS = 14
 CHART_HEIGHT_PX = 40
 MAX_RECIPIENTS = 3
@@ -61,17 +68,15 @@ MEETING_STATES = ("running", "done", "partial", "failed", "not-held", "off")
 REASON_WORD = re.compile(r"[a-z-]{1,20}")  # a status reason is a fixed word; anything else is not shown
 SETUP = """Owner setup for the daily digest, once. Each step is yours; no agent runs them.
 1. Run `retro-digest preview`, open the HTML it prints and say yes (or what to change).
-2. In the Google account that sends: turn on 2-step verification and create an app password named for the factory.
-   (A work-domain account may forbid app passwords; then send from a personal account to both recipients.)
-3. Store it in the Keychain, typing the password at the prompt, never on the command line:
-   security add-generic-password -a <sender address> -s software-factory-mail -w
-4. Add `~/.software-factory/approvals` to sandbox.filesystem.denyWrite in ~/.claude/settings.json (the send refuses
+2. Connect the Gmail connector in your claude.ai account (Settings, Connectors). The mail is sent from that account
+   through one headless Claude call. No password and no app password is stored on this machine.
+3. Add `~/.software-factory/approvals` to sandbox.filesystem.denyWrite in ~/.claude/settings.json (the send refuses
    without it), so no session can add an address. Then write <state>/approvals/email.json yourself, in a Terminal
    window (a local file, not in any repo; the folder and the file must be yours alone, mode 700 and 600). At most 3
    recipients. Keep enabled false until step 1 is done:
-   {"enabled": true, "from": "<sender>", "to": ["<recipient 1>", "<recipient 2>"]}
-5. Run `retro-digest send --now` once in a Terminal window and choose "Always Allow" if the Keychain asks, so the
-   unattended run is not blocked by a dialog."""
+   {"enabled": true, "to": ["<recipient 1>", "<recipient 2>"]}
+4. Run `retro-digest send --now` once in a Terminal window. If the send fails, the digest is saved as
+   <state>/retros/<day>/digest-unsent.html and retro.log says why."""
 
 
 class DigestError(Exception):
@@ -310,13 +315,6 @@ def cmd_preview(state, day, out):
     return target
 
 
-def keychain_password(sender):
-    """The app password from the macOS Keychain, or None. The password is never printed or logged."""
-    run = subprocess.run(["security", "find-generic-password", "-a", sender, "-s", KEYCHAIN_SERVICE, "-w"],
-                         capture_output=True, text=True, timeout=30)
-    return run.stdout.strip() if run.returncode == 0 and run.stdout.strip() else None
-
-
 def load_check():
     """retro-check as a module (its file name has a dash): it owns the private word list."""
     loader = SourceFileLoader("retro_check_for_digest", str(Path(__file__).with_name("retro-check")))
@@ -335,13 +333,49 @@ def scrub_hits(day, *bodies):
     return hits
 
 
-def message(sender, recipients, snap, page, plain):
-    msg = email.message.EmailMessage()
-    msg["Subject"] = f"Retro digest {snap['day']}"
-    msg["From"], msg["To"] = sender, ", ".join(recipients)
-    msg.set_content(plain)
-    msg.add_alternative(page, subtype="html")
-    return msg
+def read_verdict(path):
+    """The lines the guard hook wrote for the run, [] when it wrote none."""
+    try:
+        return approval_ledger.read_safe(path).splitlines()
+    except (OSError, approval_ledger.Unsafe):
+        return []
+
+
+def deliver(subject, recipients, plain, page):
+    """Send the mail through the Gmail connector with one headless call. Raises DigestError(reason word) unless the
+    guard hook allowed the call and the connector took it. Returns the usage of the call, for the log."""
+    run_id = uuid.uuid4().hex
+    approvals = approval_ledger.approvals_dir()
+    prepared, verdict = approvals / f"digest-send-{run_id}.json", approvals / f"digest-send-{run_id}.verdict"
+    fields = {"subject": subject, "body": plain, "htmlBody": page}
+    fd = os.open(prepared, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump({name: gmail_send_guard.sha256(text) for name, text in fields.items()}, handle)
+    plugin_root = Path(__file__).resolve().parents[1]
+    # The prompt goes in on stdin: --disallowedTools takes every word after it, and a large body would hit the argv limit.
+    argv = ["claude", "-p", "--model", SEND_MODEL, "--output-format", "json", "--plugin-dir", str(plugin_root),
+            "--allowedTools", "mcp__claude_ai_Gmail__send_message", "--disallowedTools", *SEND_DENIED_TOOLS]
+    prompt = SEND_PROMPT + json.dumps({"to": recipients, **fields}, ensure_ascii=False)
+    try:
+        try:
+            run = subprocess.run(argv, input=prompt, capture_output=True, text=True, timeout=SEND_TIMEOUT,
+                                 env={**os.environ, gmail_send_guard.MARKER_ENV: run_id})
+        except subprocess.TimeoutExpired:
+            raise DigestError("timeout") from None
+        except OSError:
+            raise DigestError("no-claude") from None
+        lines = read_verdict(verdict)
+        if lines[:1] != ["allowed"]:
+            raise DigestError(lines[0] if lines else "no-answer-from-the-guard")
+        if run.returncode != 0 or "sent" not in lines:
+            raise DigestError("not-sent")
+        try:
+            return json.loads(run.stdout).get("usage", {})
+        except ValueError:
+            return {}
+    finally:
+        prepared.unlink(missing_ok=True)
+        verdict.unlink(missing_ok=True)
 
 
 def email_settings():
@@ -370,9 +404,17 @@ def claim_day(folder):
     return True
 
 
+def keep_unsent(state, day, page):
+    """The HTML of a digest that did not go out, where the owner can open it. A fault here is logged, never raised."""
+    try:
+        overlay.write_text_safe(state / overlay.RUNS_DIR / day / "digest-unsent.html", page)
+    except Exception as err:
+        log(state, f"digest-unsent.html not written: {type(err).__name__}")
+
+
 def cmd_send(state, now):
     """Exit code. Sends nothing unless the owner's email.json says enabled, the sandbox cannot write it, the scrub is
-    clean and the Keychain has the password."""
+    clean. A failed send releases the day's marker and leaves the HTML in digest-unsent.html."""
     try:
         settings = email_settings()
     except DigestError as err:
@@ -385,10 +427,10 @@ def cmd_send(state, now):
         log(state, "send refused: add the approvals folder to sandbox.filesystem.denyWrite in ~/.claude/settings.json "
                    "(retro-digest setup, step 4)")
         return 1
-    sender, recipients = settings.get("from"), settings.get("to")
-    if (not isinstance(recipients, list) or not 0 < len(recipients) <= MAX_RECIPIENTS
-            or not all(isinstance(a, str) and re.fullmatch(r"\S+", a) for a in [sender, *recipients])):
-        log(state, f"send refused: email.json needs from and 1 to {MAX_RECIPIENTS} recipients")
+    recipients = gmail_send_guard.split_recipients(settings.get("to"))  # addresses, not list entries, are counted
+    if (recipients is None or not 0 < len(recipients) <= MAX_RECIPIENTS
+            or not all(re.fullmatch(r"\S+", address) for address in recipients)):
+        log(state, f"send refused: email.json needs 1 to {MAX_RECIPIENTS} recipients")
         return 1
     days = store_days()
     day = days[-1] if days else None
@@ -406,21 +448,18 @@ def cmd_send(state, now):
     if hits:
         log(state, "send blocked by the scrub: " + ", ".join(f"{k} x{n}" for k, n in sorted(hits.items())))
         return 1
-    password = keychain_password(sender)
-    if not password:
-        log(state, "send refused: no password in the Keychain")
-        return 1
-    mail = message(sender, recipients, snap, page, plain)
     if not claim_day(folder):  # another run took this day between the check above and now
         return 0
     try:
-        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ssl.create_default_context(), timeout=SMTP_TIMEOUT) as server:
-            server.login(sender, password)
-            server.send_message(mail)
-    except OSError as err:  # includes every smtplib error; the marker goes so a later run can try again
+        usage = deliver(f"Retro digest {snap['day']}", recipients, plain, page)
+    except Exception as err:  # any fault: the marker goes so a later run can try again, and the digest is kept
         (folder / "sent.json").unlink(missing_ok=True)
-        log(state, f"send failed: {type(err).__name__}")
+        reason = str(err) if isinstance(err, DigestError) else type(err).__name__
+        keep_unsent(state, day, page)
+        log(state, f"send-failed {reason}")
         return 1
+    log(state, f"sent, tokens in {usage.get('input_tokens', 0)} out {usage.get('output_tokens', 0)} "
+               f"cache {usage.get('cache_read_input_tokens', 0) + usage.get('cache_creation_input_tokens', 0)}")
     return 0
 
 
