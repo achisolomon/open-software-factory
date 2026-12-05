@@ -139,12 +139,45 @@ class RetroDailyTests(unittest.TestCase):
             step = next(s for s in steps if sub in s and s[:2] in ("2.", "3."))
             self.assertIn(rule, step)
 
-    def test_a_project_path_that_cannot_be_quoted_safely_is_refused_with_bad_project(self):  # RT-001
-        for bad in ('/w/a"b', "/w/a$b", "/w/a`b", "/w/a\nb"):
-            with mock.patch.object(self.daily.subprocess, "run") as run:
-                word = self.daily.run_agent(Path("/opt/plugin"), self.state, self.base, {"project": bad}, "x", self.base / "log")
-            self.assertEqual(word, "bad-project", repr(bad))
+    def test_a_project_path_with_a_character_outside_the_allow_list_is_refused_with_bad_project(self):  # RT-001, #417 #418 #419
+        for char in ('"', "$", "`", "\n", ")", "(", "*", "?", "[", "]", "\\", "#", ";", "'", "|", "&", "<", ",", "{", "~"):
+            with self.subTest(char=repr(char)), mock.patch.object(self.daily.subprocess, "run") as run:
+                word = self.daily.run_agent(Path("/opt/plugin"), self.state, self.base, {"project": f"/w/a{char}b"},
+                                            "x", self.base / "log")
+            self.assertEqual(word, "bad-project")
             run.assert_not_called()
+
+    def test_a_path_made_only_of_allowed_characters_is_accepted(self):  # RT-001
+        self.prompt_of_run_agent("/w/Acme web 2.0-x@y+z")  # asserts the run started (None means no failure word)
+
+    def test_a_spaced_path_has_only_the_quoted_spelling_and_a_plain_path_has_four(self):  # RT-001
+        plain = self.daily.check_commands(Path("/opt/plugin"), RUN_H, "/w/alpha", "alpha")
+        spaced = self.daily.check_commands(Path("/opt/plugin"), RUN_H, "/w/acme web", "alpha")
+        self.assertEqual({sub: len(forms) for sub, forms in plain.items()}, {"verdicts": 4, "trend": 4})
+        self.assertEqual({sub: len(forms) for sub, forms in spaced.items()}, {"verdicts": 2, "trend": 2})
+        for forms in spaced.values():
+            self.assertTrue(all('--project "/w/acme web"' in form for form in forms))
+
+    @staticmethod
+    def cli_split(text):
+        """The Claude Code tool-list splitter: space or comma outside parentheses ends an item (on/off flag)."""
+        items, current, inside = [], "", False
+        for char in text:
+            if char == "(":
+                inside = True
+            elif char == ")":
+                inside = False
+            if char in " ," and not inside:
+                items.append(current)
+                current = ""
+            else:
+                current += char
+        return [*items, current]
+
+    def test_the_rule_list_survives_the_cli_split_unchanged(self):  # RT-001, #417
+        for project in ("/w/alpha", "/w/acme web"):
+            rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, project, "alpha")
+            self.assertEqual(self.cli_split(" ".join(rules)), rules, project)
 
     def test_no_read_rule_covers_the_home_folder_or_a_secret_folder_and_nothing_is_unscoped(self):  # #197
         rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha", "alpha")

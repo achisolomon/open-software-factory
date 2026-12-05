@@ -33,7 +33,9 @@ SECRET_PROJECT_GLOBS = ("**/.env*", "**/*.pem", "**/*.key", "**/*.tfstate*", "**
                         "**/.netrc", "**/.pypirc", "**/id_*", "**/*.p12", "**/*.jks", ".git/config")
 MARKETPLACE = "software-factory-marketplace"  # the plugin is taken from this marketplace's cache only, never a lookalike
 CHECK_SUBS = ("verdicts", "trend")  # the retro-check commands that take one project's path and scan file
-UNQUOTABLE = ('"', "$", "`", "\n")  # a project path holding one cannot go safely in a double-quoted rule or line
+# The only characters a project path may hold. Anything else (a quote, `$`, a glob character, a parenthesis, a
+# backslash, `#`, `;`, a newline) can change a permission rule or the command it matches, so such a path is refused.
+SAFE_PROJECT = re.compile(r"[A-Za-z0-9 ._/@+-]+")
 MAX_PROJECTS_PER_DAY = 5
 LOG_LIMIT = 1_000_000  # bytes; a bigger retro.log moves to retro.log.1
 NO_ACCESS = "Operation not permitted"  # the EPERM text macOS privacy gives a process without access to a folder
@@ -79,11 +81,21 @@ def read_rule(folder):
     return f"Read(/{folder}/**)"  # absolute paths in permission rules take a leading '//'; others are cwd-relative
 
 
+def check_commands(root, run_dir, project, slug):
+    """{sub: every accepted spelling of that retro-check command line}. The double-quoted one is last: it is the line
+    the prompt gives the agent, and the one allow rule per sub that always exists. A path with a space has no unquoted
+    spelling, because the shell would split it into more arguments than the rule names. The one source for the prompt
+    lines and the allow rules, so they cannot drift (D-1)."""
+    def spellings(path):
+        return [f'"{path}"'] if " " in path else [path, f'"{path}"']
+    metrics = f"{run_dir}/{slug}.json"
+    return {sub: [f"python3 {root}/scripts/retro-check {sub} --project {p} --metrics {m}"
+                  for m in spellings(metrics) for p in spellings(project)] for sub in CHECK_SUBS}
+
+
 def check_lines(root, run_dir, project, slug):
-    """The lines the prompt gives the agent, one per per-project retro-check command, paths in double quotes (a path
-    with a space needs them). Each is matched by one of the allowed_tools() rules."""
-    return [f'python3 {root}/scripts/retro-check {sub} --project "{project}" --metrics "{run_dir}/{slug}.json"'
-            for sub in CHECK_SUBS]
+    """The lines the prompt gives the agent: the double-quoted spelling of each command."""
+    return [spellings[-1] for spellings in check_commands(root, run_dir, project, slug).values()]
 
 
 def allowed_tools(root, state, run_dir, project, slug):
@@ -91,14 +103,13 @@ def allowed_tools(root, state, run_dir, project, slug):
     cover <run>/work and upstream/ and nothing else, so the launcher's files stay out of reach (#154, #172, #192).
     Reads cover only this run, overlay/ and upstream/, the plugin and the due project (#197). Claude Code checks Grep and
     Glob against Read rules, so they get no rule of their own. verdicts and trend are exact argv (no other project), in
-    four forms: each path unquoted or in double quotes, so the agent's own quoting still matches (D-1)."""
+    up to four spellings (see check_commands), so the agent's own quoting still matches (D-1). The project path must
+    match SAFE_PROJECT (run_agent checks): it goes into the rules as written."""
     check = f"Bash(python3 {root}/scripts/retro-check"
-    metrics = f"{run_dir}/{slug}.json"
     rules = [read_rule(folder) for folder in (run_dir, state / "overlay", state / "upstream", root, project)]
     rules.append(f"{check} apply *)")
-    for sub in CHECK_SUBS:
-        forms = [(project, metrics), (f'"{project}"', metrics), (project, f'"{metrics}"'), (f'"{project}"', f'"{metrics}"')]
-        rules += [f"{check} {sub} --project {p} --metrics {m})" for p, m in dict.fromkeys(forms)]
+    for spellings in check_commands(root, run_dir, project, slug).values():
+        rules += [f"Bash({line})" for line in spellings]
     rules += [f"{check} lessons)",
               f"{check} scrub *)",
               f"{check} publish *)"]
@@ -225,7 +236,7 @@ def too_broad(project):
 
 def run_agent(root, state, run_dir, project, slug, log):
     """Failure word, or None when the headless run succeeded."""
-    if too_broad(project["project"]) or any(c in project["project"] for c in UNQUOTABLE):
+    if too_broad(project["project"]) or not SAFE_PROJECT.fullmatch(project["project"]):
         return "bad-project"  # a read rule on the whole home folder or disk would defeat the scoping (#197)
     problem = scan_project(root, run_dir, project, slug)
     if problem:
