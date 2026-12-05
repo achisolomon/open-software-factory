@@ -8,9 +8,11 @@ Each PATH is resolved (symlinks followed) and must lie strictly inside $FACTORY_
 Anything else (the root itself, a path outside, a symlink that escapes, both variables unset) is refused with
 exit 2 and nothing at all is deleted. A registered git worktree is removed with `git worktree remove` and
 pruned (REPO is the main repository; without --worktree-of it is found from the worktree itself). A path is
-kept and named, and the exit code is 3, when it is a worktree with uncommitted changes, holds one anywhere
-below it, or has git state that cannot be read (timeout included), unless --discard-changes is given (only
-for a throwaway worktree made in this run). Other paths are deleted. A missing path is reported and skipped.
+kept and named with its reason, and the exit code is 3, when it is a worktree with uncommitted changes, holds
+one anywhere below it, has git state that cannot be read (a failed call, a timeout, a locked worktree), or
+cannot be scanned completely (over 100,000 entries, over 5 seconds, an unreadable subfolder; a clean worktree
+with an installed dependency tree can hit this limit). --discard-changes skips these checks (only for a
+throwaway worktree or folder made in this run). Other paths are deleted. A missing path is reported and skipped.
 Stdlib only, Python 3.9+.
 """
 
@@ -58,7 +60,8 @@ def explain(reason):
 
 
 def remove(raw, repo, discard_changes):
-    """Remove one path. Returns True when it was kept because deleting it could lose work."""
+    """Remove one path. Returns True when it was kept: a dirty or unreadable git folder in it, git refused
+    (locked), or the folder could not be fully scanned."""
     path = Path(os.path.realpath(raw))
     if not path.exists() and not os.path.lexists(raw):
         print(f"scratch-clean: {raw} does not exist, skipped")
@@ -71,7 +74,8 @@ def remove(raw, repo, discard_changes):
         os.unlink(raw)
         removed, reason = True, ""
     else:
-        # A plain folder, or a worktree whose git state cannot be read: keep it when any git folder in it is dirty.
+        # A plain folder, or a worktree whose git state cannot be read: keep it when any git folder in it is
+        # dirty or unreadable, or the scan cannot finish.
         reason = None if discard_changes else worktree_safety.kept_reason(path)
         removed = not reason
         if removed:

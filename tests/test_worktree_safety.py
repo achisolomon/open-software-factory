@@ -20,7 +20,11 @@ SCRIPT = ROOT / "plugin" / "scripts" / "scratch-clean"
 sys.path.insert(0, str(ROOT / "plugin" / "hooks"))
 import worktree_safety  # noqa: E402
 
-DISCARD_SENTENCE = "pass `--discard-changes` only for a throwaway worktree you made in this run"
+DISCARD_SENTENCE = (
+    "scratch-clean keeps a worktree with uncommitted changes, and any folder it cannot fully check "
+    "(exit 3, the reason is printed); pass `--discard-changes` only for a throwaway worktree or folder "
+    "you made in this run"
+)
 EXIT_REFUSED = 2
 EXIT_KEPT = 3
 
@@ -191,8 +195,9 @@ class UnreadableGitStateTests(WorktreeFixture):
         wt = self.add_worktree("t-014")
         shutil.rmtree(self.repo / ".git" / "worktrees")
         reason = worktree_safety.worktree_dirty(wt)
-        self.assertTrue(reason.startswith(worktree_safety.STATUS_FAILED), reason)
+        self.assertTrue(reason.startswith("git rev-parse failed"), reason)
         self.assertIn("not a git repository", reason)
+        self.assertNotIn("\n", reason)
 
     def test_failing_status_with_empty_output_is_not_read_as_clean(self):
         wt = self.add_worktree("t-014")
@@ -251,12 +256,77 @@ class NestedWorktreeTests(WorktreeFixture):
         self.assertIn("nested in", reason)
         self.assertTrue(outer.exists())
 
-    def test_walk_over_the_entry_budget_keeps_the_folder(self):
+    def test_walk_over_the_entry_budget_keeps_the_folder_with_its_own_reason(self):
         parent = self.scratch / "tmpabc"
         (parent / "a").mkdir(parents=True)
         (parent / "a" / "f.txt").write_text("x")
         with mock.patch.object(worktree_safety, "WALK_ENTRY_LIMIT", 1):
+            reason = worktree_safety.kept_reason(parent)
+        self.assertEqual(reason, worktree_safety.WALK_LIMIT)
+        self.assertNotEqual(reason, worktree_safety.TIMEOUT)
+
+    def test_walk_over_the_time_budget_keeps_the_folder(self):
+        parent = self.scratch / "tmpabc"
+        parent.mkdir()
+        (parent / "f.txt").write_text("x")
+        clock = iter([0.0, worktree_safety.WALK_SECONDS + 1.0])
+        with mock.patch.object(worktree_safety.time, "monotonic", lambda: next(clock)):
             self.assertEqual(worktree_safety.kept_reason(parent), worktree_safety.TIMEOUT)
+
+    def test_walk_inside_the_time_budget_finishes(self):
+        parent = self.scratch / "tmpabc"
+        parent.mkdir()
+        with mock.patch.object(worktree_safety.time, "monotonic", lambda: 0.0):
+            self.assertIsNone(worktree_safety.kept_reason(parent))
+
+    def test_scratch_clean_names_the_entry_limit_and_keeps_the_folder(self):
+        parent = self.scratch / "tmpabc"
+        (parent / "a").mkdir(parents=True)
+        (parent / "a" / "f.txt").write_text("x")
+        module = load_scratch_clean()
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {"FACTORY_TMP": str(self.scratch)}), \
+                mock.patch.object(worktree_safety, "WALK_ENTRY_LIMIT", 1), redirect_stdout(output):
+            code = module.main([str(parent)])
+        self.assertEqual(code, EXIT_KEPT)
+        self.assertIn(f"kept {parent}, {worktree_safety.WALK_LIMIT}", output.getvalue())
+        self.assertTrue(parent.exists())
+
+    def test_clean_registered_worktree_over_the_entry_limit_is_kept_not_removed(self):
+        # Accepted trade-off of the nested scan: a worktree too large to scan is kept (exit 3), never guessed clean.
+        wt = self.add_worktree("t-014")
+        with mock.patch.object(worktree_safety, "WALK_ENTRY_LIMIT", 1):
+            self.assertEqual(worktree_safety.remove_worktree(wt, self.common), (False, worktree_safety.WALK_LIMIT))
+        self.assertTrue(wt.exists())
+        self.assertEqual(worktree_safety.remove_worktree(wt, self.common, discard_changes=True)[0], True)
+
+    def test_dirty_nested_standalone_clone_is_kept(self):
+        parent = self.scratch / "tmpabc"
+        parent.mkdir()
+        clone = parent / "clone"
+        git("clone", "-q", str(self.repo), str(clone), cwd=self.base)
+        (clone / "notes.txt").write_text("keep\n")
+        result = run_clean(parent, scratch=self.scratch)
+        self.assertEqual(result.returncode, EXIT_KEPT, result.stderr)
+        self.assertTrue((clone / "notes.txt").exists())
+
+    def test_link_to_a_dirty_repository_outside_the_target_is_not_followed(self):
+        self.make_dirty(self.repo)
+        parent = self.scratch / "tmpabc"
+        parent.mkdir()
+        (parent / "link").symlink_to(self.repo)
+        result = run_clean(parent, scratch=self.scratch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(parent.exists())
+        self.assertEqual((self.repo / "app.txt").read_text(), "changed\n")
+
+    def test_upper_case_git_entry_marks_a_nested_git_folder(self):
+        parent = self.scratch / "tmpabc"
+        (parent / "odd").mkdir(parents=True)
+        (parent / "odd" / ".GIT").write_text("gitdir: /nonexistent\n")
+        roots, problem = worktree_safety.git_roots(parent)
+        self.assertEqual((roots, problem), ([parent / "odd"], None))
+        self.assertTrue(worktree_safety.kept_reason(parent))
 
     def test_unreadable_subfolder_keeps_the_folder(self):
         parent = self.scratch / "tmpabc"
@@ -351,43 +421,116 @@ class FilterDriverTests(WorktreeFixture):
         (self.repo / ".gitattributes").write_text("*.txt filter=demo\n")
         git("add", ".gitattributes", cwd=self.repo)
         git("commit", "-q", "-m", "attributes", cwd=self.repo)
-        git("config", "filter.demo.clean", str(script), cwd=self.repo)
-        git("config", "filter.demo.process", str(script), cwd=self.repo)
+        self.script = str(script)
 
-    def touched_worktree(self):
-        wt = self.add_worktree("t-014")
-        self.marker.unlink(missing_ok=True)  # the checkout itself ran the process filter
+    def configure(self, *settings, **extra):
+        """Set `filter.demo.<setting>` to the marker script for each setting, in the main repository config."""
+        for setting in settings:
+            git("config", f"filter.demo.{setting}", self.script, cwd=self.repo)
+        for key, value in extra.items():
+            git("config", f"filter.demo.{key}", value, cwd=self.repo)
+
+    def touched_worktree(self, name="t-014", branch=None):
+        args = ["-b", branch] if branch else ["--detach"]
+        wt = self.scratch / name
+        git("worktree", "add", "-q", *args, str(wt), "HEAD", cwd=self.repo)
+        self.marker.unlink(missing_ok=True)  # the checkout itself may have run a filter
         os.utime(wt / "app.txt", (1, 1))  # stat differs from the index, so git re-hashes the file
         return wt
 
+    def assert_no_driver_runs(self, wt):
+        self.assertIsNone(worktree_safety.worktree_dirty(wt))
+        self.assertFalse(self.marker.exists(), "dirty check ran a filter driver")
+        removed, reason = worktree_safety.remove_worktree(wt, self.common)
+        self.assertTrue(removed, reason)
+        self.assertFalse(self.marker.exists(), "removal ran a filter driver")
+
     def test_control_plain_git_runs_the_filter(self):
+        self.configure("clean")
         wt = self.touched_worktree()
         git("status", cwd=wt)
         self.assertTrue(self.marker.exists())
 
-    def test_dirty_check_never_runs_a_filter_driver(self):
-        wt = self.touched_worktree()
-        self.assertIsNone(worktree_safety.worktree_dirty(wt))
-        self.assertFalse(self.marker.exists())
+    def test_clean_driver_alone_never_runs(self):
+        self.configure("clean")
+        self.assert_no_driver_runs(self.touched_worktree())
 
-    def test_worktree_removal_never_runs_a_filter_driver(self):
-        wt = self.touched_worktree()
-        removed, _ = worktree_safety.remove_worktree(wt, self.common)
-        self.assertTrue(removed)
-        self.assertFalse(wt.exists())
-        self.assertFalse(self.marker.exists())
+    def test_process_driver_alone_never_runs(self):
+        self.configure("process")
+        self.assert_no_driver_runs(self.touched_worktree())
+
+    def test_required_driver_never_runs_and_does_not_fail_the_check(self):
+        wt = self.touched_worktree()  # created first: a required driver without smudge would fail the checkout
+        self.configure("clean", required="true")
+        self.assert_no_driver_runs(wt)
 
     def test_forced_removal_never_runs_a_filter_driver(self):
+        self.configure("clean", "process")
         wt = self.touched_worktree()
         removed, _ = worktree_safety.remove_worktree(wt, self.common, discard_changes=True)
         self.assertTrue(removed)
         self.assertFalse(self.marker.exists())
 
+    def test_overrides_blank_every_setting_of_every_configured_driver(self):
+        git("config", "filter.demo.smudge", "x", cwd=self.repo)
+        git("config", "filter.My.Dr.required", "true", cwd=self.repo)
+        overrides, failure = worktree_safety.filter_overrides(([], str(self.repo)))
+        self.assertIsNone(failure)
+        expected = {f"filter.{name}.{setting}={value}" for name in ("My.Dr", "demo")
+                    for setting, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false"))}
+        self.assertLessEqual(expected, set(overrides[1::2]))  # the user's own config may define more drivers
+
+    def test_driver_in_the_per_worktree_config_never_runs(self):
+        git("config", "extensions.worktreeConfig", "true", cwd=self.repo)
+        wt = self.touched_worktree()
+        git("config", "--worktree", "filter.demo.clean", self.script, cwd=wt)
+        git("status", cwd=wt)
+        self.assertTrue(self.marker.exists(), "control: plain git must run the per-worktree driver")
+        for discard in (False, True):
+            with self.subTest(discard_changes=discard):
+                wt = self.touched_worktree(name=f"t-015-{discard}")
+                git("config", "--worktree", "filter.demo.clean", self.script, cwd=wt)
+                os.utime(wt / "app.txt", (1, 1))
+                self.marker.unlink(missing_ok=True)
+                removed, reason = worktree_safety.remove_worktree(wt, self.common, discard_changes=discard)
+                self.assertTrue(removed, reason)
+                self.assertFalse(self.marker.exists())
+
+    def test_driver_from_an_include_that_matches_the_worktree_branch_never_runs(self):
+        included = self.base / "branch-filter.cfg"
+        included.write_text(f"[filter \"demo\"]\n\tclean = {self.script}\n")
+        git("config", "includeIf.onbranch:topic-*.path", str(included), cwd=self.repo)
+        for discard in (False, True):
+            with self.subTest(discard_changes=discard):
+                wt = self.touched_worktree(name=f"t-016-{discard}", branch=f"topic-{discard}")
+                git("status", cwd=wt)
+                self.assertTrue(self.marker.exists(), "control: plain git must run the included driver")
+                os.utime(wt / "app.txt", (2, 2))  # the control status refreshed the index for mtime 1
+                self.marker.unlink()
+                removed, reason = worktree_safety.remove_worktree(wt, self.common, discard_changes=discard)
+                self.assertTrue(removed, reason)
+                self.assertFalse(self.marker.exists())
+
+    def test_unreadable_worktree_config_keeps_the_worktree_even_when_discarding(self):
+        wt = self.add_worktree("t-014")
+        real_git = worktree_safety.git
+        failed = subprocess.CompletedProcess([], 128, "", "fatal: bad config\nsecond line")
+
+        def failing_in_the_worktree(args, **kwargs):
+            if "config" in args and kwargs.get("cwd") == str(wt):
+                return failed
+            return real_git(args, **kwargs)
+
+        with mock.patch.object(worktree_safety, "git", failing_in_the_worktree):
+            result = worktree_safety.remove_worktree(wt, self.common, discard_changes=True)
+        self.assertEqual(result, (False, "git config failed: fatal: bad config"))
+        self.assertTrue(wt.exists())
+
     def test_unreadable_config_keeps_the_worktree(self):
         wt = self.add_worktree("t-014")
         failed = subprocess.CompletedProcess([], 128, "", "fatal: bad config")
         with mock.patch.object(worktree_safety, "git", return_value=failed):
-            self.assertIn("git status failed", worktree_safety.filter_overrides([], str(wt))[1])
+            self.assertEqual(worktree_safety.filter_overrides(([], str(wt)))[1], "git config failed: fatal: bad config")
 
     def test_failed_filter_listing_keeps_the_worktree_in_the_dirty_check_and_in_removal(self):
         wt = self.add_worktree("t-014")
@@ -401,7 +544,7 @@ class FilterDriverTests(WorktreeFixture):
         wt = self.add_worktree("t-014")
         listing = subprocess.CompletedProcess([], 0, "filter.a=b.clean\0", "")
         with mock.patch.object(worktree_safety, "git", return_value=listing):
-            self.assertEqual(worktree_safety.filter_overrides([], str(wt))[1], "unsafe filter name in git config")
+            self.assertEqual(worktree_safety.filter_overrides(([], str(wt)))[1], "unsafe filter name in git config")
 
 
 class RuleSentenceTests(unittest.TestCase):
