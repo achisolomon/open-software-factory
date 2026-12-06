@@ -45,6 +45,7 @@ WORKTREE_FIELD = "worktree "  # a field of `git worktree list --porcelain -z`
 NOT_A_REPO = "not a git repository"
 ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
 SWEEP_SECONDS = 4  # the SessionStart hook times out at 10 s
+FAILURES = (OSError, RecursionError)  # a folder is kept, not deleted, when a check or delete raises one
 
 UNCOMMITTED = "uncommitted"
 TIMEOUT = "timeout"
@@ -63,8 +64,23 @@ def clean_env() -> dict:
     }
 
 
-def git(args, cwd=None, timeout: int = GIT_TIMEOUT_SECONDS) -> subprocess.CompletedProcess:
-    """Run git with the hardened prefix and env. A timeout is returned as TIMEOUT_EXIT."""
+def time_left(deadline) -> float:
+    """Seconds until a time.monotonic() deadline; unlimited for None."""
+    return float("inf") if deadline is None else deadline - time.monotonic()
+
+
+def describe(error) -> str:
+    """A short reason for a failure that keeps a folder."""
+    return (error.strerror or str(error)) if isinstance(error, OSError) else "too deep to check"
+
+
+def git(args, cwd=None, timeout: float = GIT_TIMEOUT_SECONDS, deadline=None) -> subprocess.CompletedProcess:
+    """Run git with the hardened prefix and env. A timeout, or a deadline already passed, is returned as
+    TIMEOUT_EXIT; a deadline also caps the timeout."""
+    left = time_left(deadline)
+    if left <= 0:
+        return subprocess.CompletedProcess(list(args), TIMEOUT_EXIT, "", TIMEOUT)
+    timeout = min(timeout, left)
     try:
         return subprocess.run(
             [*GIT_PREFIX, *args], cwd=cwd, env=clean_env(), capture_output=True, text=True, timeout=timeout
@@ -81,7 +97,7 @@ def failure_reason(result: subprocess.CompletedProcess, command: str) -> str:
     return f"git {command} failed: {lines[0] if lines else 'no message'}"
 
 
-def filter_overrides(*contexts) -> tuple[list[str], str | None]:
+def filter_overrides(*contexts, deadline=None) -> tuple[list[str], str | None]:
     """`-c` overrides that switch off every filter driver defined in any of the given contexts, or a keep reason.
 
     A context is (git_args, cwd). A .gitattributes entry in the tree picks a driver by name, so each
@@ -90,7 +106,7 @@ def filter_overrides(*contexts) -> tuple[list[str], str | None]:
     """
     names: set[str] = set()
     for git_args, cwd in contexts:
-        listing = git([*git_args, "config", "--list", "--name-only", "-z"], cwd=cwd)
+        listing = git([*git_args, "config", "--list", "--name-only", "-z"], cwd=cwd, deadline=deadline)
         if listing.returncode != 0:
             return [], failure_reason(listing, "config")
         names |= {m.group(1) for key in listing.stdout.split("\0") if (m := FILTER_KEY.fullmatch(key))}
@@ -103,46 +119,52 @@ def filter_overrides(*contexts) -> tuple[list[str], str | None]:
     return overrides, None
 
 
-def worktree_dirty(path) -> str | None:
+def worktree_dirty(path, deadline=None) -> str | None:
     """Why this worktree must be kept (uncommitted, timeout, a failed git call), or None when it is clean.
 
     Fails closed: a status that cannot be read, or a folder that is not the top of its own work tree,
-    counts as a reason to keep.
+    counts as a reason to keep. No git call outlasts a time.monotonic() deadline.
     """
-    top = git(["rev-parse", "--show-toplevel"], cwd=str(path))
+    top = git(["rev-parse", "--show-toplevel"], cwd=str(path), deadline=deadline)
     if top.returncode != 0:
         return failure_reason(top, "rev-parse")
     if os.path.realpath(top.stdout.strip()) != os.path.realpath(path):
         return f"{path} is not the top of a git work tree"
-    overrides, failure = filter_overrides(([], str(path)))
+    overrides, failure = filter_overrides(([], str(path)), deadline=deadline)
     if failure:
         return failure
-    result = git([*overrides, *STATUS_ARGS], cwd=str(path))
+    result = git([*overrides, *STATUS_ARGS], cwd=str(path), deadline=deadline)
     if result.returncode != 0:
         return failure_reason(result, "status")
     return UNCOMMITTED if result.stdout else None
 
 
-def bounded_walk(path, visit) -> str | None:
-    """Call visit(top, dirs, files) for every folder at or below path, never following links, within a budget.
+def bounded_walk(path, visit, deadline=None) -> str | None:
+    """Call visit(top, dirs, files) for every folder at or below path, never following links, within a budget
+    (entries, WALK_SECONDS, and a time.monotonic() deadline when given).
 
-    Returns the reason the walk stopped early (WALK_LIMIT, TIMEOUT) or could not read a folder
-    (SCAN_INCOMPLETE), else None. visit may prune dirs in place.
+    Returns the reason the walk stopped early (WALK_LIMIT, TIMEOUT) or could not read a folder, or was too
+    deep to read (SCAN_INCOMPLETE), else None. visit may prune dirs in place.
     """
     unreadable: list[OSError] = []
-    deadline = time.monotonic() + WALK_SECONDS
+    limit = time.monotonic() + WALK_SECONDS
+    if deadline is not None:
+        limit = min(limit, deadline)
     seen = 0
-    for top, dirs, files in os.walk(path, onerror=unreadable.append):
-        seen += len(dirs) + len(files)
-        if seen > WALK_ENTRY_LIMIT:
-            return WALK_LIMIT
-        if time.monotonic() > deadline:
-            return TIMEOUT
-        visit(top, dirs, files)
+    try:
+        for top, dirs, files in os.walk(path, onerror=unreadable.append):
+            seen += len(dirs) + len(files)
+            if seen > WALK_ENTRY_LIMIT:
+                return WALK_LIMIT
+            if time.monotonic() > limit:
+                return TIMEOUT
+            visit(top, dirs, files)
+    except RecursionError:
+        return SCAN_INCOMPLETE  # os.walk recurses on Python 3.9
     return SCAN_INCOMPLETE if unreadable else None
 
 
-def git_roots(path) -> tuple[list[Path], str | None]:
+def git_roots(path, deadline=None) -> tuple[list[Path], str | None]:
     """Every folder at or below path that holds a .git entry, and the reason the scan stopped early, if it did.
     The name is compared in lower case for case-insensitive volumes."""
     roots: list[Path] = []
@@ -152,10 +174,10 @@ def git_roots(path) -> tuple[list[Path], str | None]:
             roots.append(Path(top))
         dirs[:] = [name for name in dirs if name.lower() != GIT_DIR_NAME]
 
-    return roots, bounded_walk(path, visit)
+    return roots, bounded_walk(path, visit, deadline)
 
 
-def newest_mtime(folder) -> tuple[float, str | None]:
+def newest_mtime(folder, deadline=None) -> tuple[float, str | None]:
     """The newest mtime of the folder and of everything in it (a link counts as itself), and the reason the
     scan stopped early, if it did. An entry that vanishes mid-scan counts as touched now."""
     newest = os.lstat(folder).st_mtime
@@ -168,18 +190,19 @@ def newest_mtime(folder) -> tuple[float, str | None]:
             except OSError:
                 newest = time.time()
 
-    problem = bounded_walk(folder, visit)
+    problem = bounded_walk(folder, visit, deadline)
     return newest, problem
 
 
-def kept_reason(path) -> str | None:
-    """Why deleting path is unsafe: a git folder at or below it that is dirty or unreadable, or a scan that
-    could not finish. None when it is safe."""
-    roots, problem = git_roots(path)
+def kept_reason(path, deadline=None) -> str | None:
+    """Why deleting path is unsafe: a git folder at or below it that is dirty or unreadable (a broken .git
+    pointer included), or a scan that could not finish, also within a time.monotonic() deadline.
+    None when it is safe."""
+    roots, problem = git_roots(path, deadline)
     if problem:
         return problem
     for root in roots:
-        reason = worktree_dirty(root)
+        reason = worktree_dirty(root, deadline)
         if reason:
             return reason if root == Path(path) else f"{reason} (nested in {root})"
     return None
@@ -244,28 +267,38 @@ def remove_dir(parent_fd, name, expected=None) -> None:
     """Delete the folder name inside parent_fd: its children relative to its own descriptor, then the folder.
     A link is removed, never followed. shutil.rmtree has no dir_fd on Python 3.9."""
     with folder_fd(name, parent_fd, expected) as fd:
+        device = os.fstat(fd).st_dev
         for child in os.listdir(fd):
-            remove_at(fd, child)
+            remove_at(fd, child, device)
     os.rmdir(name, dir_fd=parent_fd)
 
 
-def remove_at(parent_fd, name) -> None:
-    if stat.S_ISDIR(os.stat(name, dir_fd=parent_fd, follow_symlinks=False).st_mode):
+def child_stat(parent_fd, name, device) -> os.stat_result:
+    """lstat of a child, refusing one on another filesystem than its parent (a mount point is not ours)."""
+    info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    if info.st_dev != device:
+        raise OSError(errno.EXDEV, "other filesystem")
+    return info
+
+
+def remove_at(parent_fd, name, device) -> None:
+    if stat.S_ISDIR(child_stat(parent_fd, name, device).st_mode):
         remove_dir(parent_fd, name)
     else:
         os.unlink(name, dir_fd=parent_fd)
 
 
-def sweep_folder(base_fd, folder: Path, now: float) -> tuple[bool, str | None]:
+def sweep_folder(base_fd, folder: Path, now: float, deadline) -> tuple[bool, str | None]:
     """Delete one folder of base when it is stale and holds no uncommitted work. Returns (removed, why it was
-    left alone). A live folder is skipped on its own mtime, before any deep walk."""
+    left alone). A live folder is skipped on its own mtime, before any deep walk; every check stops at the
+    time.monotonic() deadline and keeps the folder."""
     planned = os.stat(folder.name, dir_fd=base_fd, follow_symlinks=False)
     if not stat.S_ISDIR(planned.st_mode) or now - planned.st_mtime <= STALE_SECONDS:
         return False, None
-    newest, reason = newest_mtime(folder)
+    newest, reason = newest_mtime(folder, deadline)
     if not reason and now - newest <= STALE_SECONDS:
         return False, None
-    reason = reason or kept_reason(folder)
+    reason = reason or kept_reason(folder, deadline)
     if reason:
         return False, reason
     remove_dir(base_fd, folder.name, (planned.st_dev, planned.st_ino))
@@ -291,35 +324,47 @@ def sweep_stale(base, project, keep, seconds: float = SWEEP_SECONDS) -> list[tup
                 if folder == Path(keep) or time.monotonic() > deadline:
                     continue
                 try:
-                    removed, reason = sweep_folder(base_fd, folder, now)
+                    removed, reason = sweep_folder(base_fd, folder, now, deadline)
                 except FileNotFoundError:
                     continue  # it vanished: another session ended
-                except OSError as error:
-                    removed, reason = False, error.strerror or str(error)
+                except FAILURES as error:
+                    removed, reason = False, describe(error)
                 removed_any = removed_any or removed
                 if reason:
                     kept.append((folder, reason))
     except FileNotFoundError:
         return kept
-    except OSError as error:
-        return [(Path(base), error.strerror or str(error))]
+    except FAILURES as error:
+        return [(Path(base), describe(error))]
     if removed_any:
         git(["worktree", "prune"], cwd=str(project))
     return kept
 
 
-def remove_except(dir_fd, keep, here=()) -> None:
+def remove_except(dir_fd, keep, judge, here=()) -> list[tuple[tuple, str]]:
     """Delete everything in the folder dir_fd refers to except the keep paths (tuples of names below the
-    top folder) and the folders on the way to them."""
+    top folder) and the folders on the way to them. A folder for which judge(path) gives a reason, one on
+    another filesystem, and one that cannot be deleted (or is too deep) is kept as well. Returns (path, reason)
+    for each of those."""
+    held = []
+    device = os.fstat(dir_fd).st_dev
     for name in os.listdir(dir_fd):
         path = (*here, name)
         if path in keep:
             continue
-        if any(kept[:len(path)] == path for kept in keep):
-            with folder_fd(name, dir_fd) as child:
-                remove_except(child, keep, path)
-        else:
-            remove_at(dir_fd, name)
+        try:
+            if any(kept[:len(path)] == path for kept in keep):
+                with folder_fd(name, dir_fd) as child:
+                    held += remove_except(child, keep, judge, path)
+                continue
+            reason = judge(path) if stat.S_ISDIR(child_stat(dir_fd, name, device).st_mode) else None
+            if reason:
+                held.append((path, reason))
+            else:
+                remove_at(dir_fd, name, device)
+        except FAILURES as error:
+            held.append((path, describe(error)))
+    return held
 
 
 def worktrees_inside(project, top: Path):
@@ -340,15 +385,20 @@ def worktrees_inside(project, top: Path):
 
 
 def remove_session_folder(folder, project) -> list[tuple[Path, str]]:
-    """Delete a session's scratch folder, except registered worktrees of the project's repository inside it
-    that cannot be removed safely (uncommitted changes, an unreadable state, too large to scan). Returns
-    (path, reason) for each one kept. Only worktrees strictly inside this folder are touched. When git
-    cannot answer, or the folder is a link or changes under us, nothing more is deleted and the folder is
-    named with the reason. A missing folder is not an error."""
+    """Delete a session's scratch folder, except what is not safe to delete. The project's registered
+    worktrees inside it are removed unless they cannot be removed safely (uncommitted changes, an unreadable
+    state, too large to scan); every other folder is judged by kept_reason, like start and scratch-clean do,
+    so a dirty clone, another repository's worktree and a broken .git pointer are kept. Returns (path,
+    reason) for each one kept. When git cannot answer, or the folder is a link, changes under us or is not
+    the folder that was resolved by name, nothing more is deleted and the folder is named with the reason.
+    A missing folder is not an error."""
     folder = Path(folder)
     top = Path(os.path.realpath(folder))
     try:
         with folder_fd(folder.parent) as base_fd, folder_fd(folder.name, base_fd) as fd:
+            opened, resolved = os.fstat(fd), os.stat(top)
+            if (opened.st_dev, opened.st_ino) != (resolved.st_dev, resolved.st_ino):
+                return [(folder, "folder changed")]  # top, and so the worktrees found inside it, is not this folder
             worktrees, common, failure = worktrees_inside(project, top)
             if failure:
                 return [(folder, failure)]
@@ -357,12 +407,14 @@ def remove_session_folder(folder, project) -> list[tuple[Path, str]]:
                 removed, reason = remove_worktree(worktree, common)
                 if not removed:
                     kept.append((worktree, reason))
-            remove_except(fd, {path.relative_to(top).parts for path, _ in kept})
+            held = remove_except(fd, {path.relative_to(top).parts for path, _ in kept},
+                                 lambda path: kept_reason(top.joinpath(*path)))
+            kept += [(top.joinpath(*path), reason) for path, reason in held]
             git(["worktree", "prune"], cwd=str(project))
             if not kept:
                 os.rmdir(folder.name, dir_fd=base_fd)
             return kept
     except FileNotFoundError:
         return []
-    except OSError as error:
-        return [(folder, error.strerror or str(error))]
+    except FAILURES as error:
+        return [(folder, describe(error))]
