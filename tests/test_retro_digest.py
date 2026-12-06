@@ -1,6 +1,7 @@
 """RT-010: the daily digest. No mail is ever sent: the headless claude call is faked."""
 import importlib.machinery
 import importlib.util
+import datetime
 import io
 import json
 import os
@@ -576,6 +577,79 @@ Last commitments: kept 1, missed 0, no data 0.
 |---|---|---|---|---|---|
 | software-developer | Name the facts file in every brief. | questions | down | brain | commitment only |
 """
+
+
+class ScorecardRowsTests(DigestTestCase):
+    """Daily rows only in the day scorecard, the newest row as a fallback, and a week section (F-1, RF-15)."""
+    NEXT = "2026-12-05"
+
+    def put_week(self, project, attention, until=DAY):
+        end = datetime.date.fromisoformat(until)
+        window = {"since": f"{end - datetime.timedelta(days=7)}T10:00:00+00:00", "until": f"{until}T10:00:00+00:00"}
+        store = self.digest.kpi_store
+        store.append(store.make_record(dict(scan(project, attention), window=window), "week"))
+
+    def attention_cell(self, page, section="Scorecard"):
+        body = page.split(f"<h2>{section}</h2>")[1]
+        return re.search(r"Owner attention \(minutes\)</td><td [^>]*>([^<]*)</td><td [^>]*>([^<]*)</td>", body).groups()
+
+    def test_a_week_row_on_the_same_day_does_not_replace_the_daily_numbers_in_the_scorecard(self):
+        self.put_scan("a", scan("/p/a", 10.0))
+        self.put_week("/p/a", 70.0)
+        self.assertEqual(self.attention_cell(self.page())[0], "10")
+
+    def test_last_period_of_the_meeting_reads_the_daily_numbers_not_the_week_row(self):
+        self.put_scan("a", scan("/p/a", 10.0))
+        self.put_week("/p/a", 70.0)
+        last = load("retro-meeting").last_period(list(self.digest.kpi_store.read()), self.NEXT)
+        self.assertEqual(last["attention"]["attention_min"], 10.0)
+
+    def test_a_day_with_no_row_falls_back_to_the_projects_newest_row_labelled_as_of(self):
+        self.put_scan("a", scan("/p/a", 10.0), "2026-12-05")
+        self.digest.main(["build", "--day", "2026-12-06"])
+        page = (self.state / "digest" / "2026-12-06" / "digest.html").read_text()
+        self.assertIn("<p>1 project(s) this period.</p>", page)
+        self.assertIn("<p>as of 2026-12-05</p>", page)
+        self.assertEqual(self.attention_cell(page)[0], "10")
+        self.assertRegex(page, r"Questions asked</td><td [^>]*>2</td>")
+
+    def test_a_row_older_than_the_lookback_is_not_used(self):
+        self.put_scan("a", scan("/p/a", 10.0), "2026-11-20")
+        self.digest.main(["build", "--day", "2026-12-06"])
+        page = (self.state / "digest" / "2026-12-06" / "digest.html").read_text()
+        self.assertIn("<p>0 project(s) this period.</p>", page)
+
+    def test_a_week_row_alone_gives_no_daily_number_and_fills_the_week_section(self):
+        self.put_week("/p/a", 70.0)
+        page = self.page()
+        self.assertIn("<p>0 project(s) this period.</p>", page)
+        self.assertTrue(self.attention_cell(page)[0].startswith("n/m"))
+        self.assertEqual(self.attention_cell(page, "This week"), ("70", "no earlier week"))
+
+    def test_the_week_section_compares_with_last_weeks_row(self):
+        self.put_week("/p/a", 50.0, "2026-11-27")
+        self.put_week("/p/a", 70.0)
+        self.put_scan("a", scan("/p/a", 10.0))
+        self.assertEqual(self.attention_cell(self.page(), "This week"), ("70", "50"))
+
+    def test_no_week_row_means_no_week_section(self):
+        self.put_scan("a", scan("/p/a", 10.0))
+        self.assertNotIn("This week", self.page())
+
+    def test_rows_for_two_days_give_one_chart_point_per_day_and_no_repeat(self):
+        self.put_scan("a", scan("/p/a", 4.0), "2026-12-04")
+        self.put_scan("a", scan("/p/a", 5.0), "2026-12-05")
+        earlier, _snap = self.digest.load_periods(self.state, "2026-12-06")
+        self.assertEqual([s["day"] for s in earlier], ["2026-12-04"])
+        values = self.digest.trend_series("2026-12-06")[0]["values"]
+        self.assertEqual(values[-3:], [4.0, 5.0, None])
+
+    def test_newest_rows_returns_each_projects_newest_non_week_row_with_its_day(self):
+        self.put_scan("a", scan("/p/a", 4.0), "2026-12-03")
+        self.put_scan("a", scan("/p/a", 5.0), "2026-12-05")
+        self.put_week("/p/a", 70.0, "2026-12-05")
+        rows = self.digest.retro_kpi.newest_rows(list(self.digest.kpi_store.read()), "2026-12-06")
+        self.assertEqual([(d, r["groups"]["attention"]["attention_min"]) for d, r in rows], [("2026-12-05", 5.0)])
 
 
 class MeetingBlockTests(DigestTestCase):

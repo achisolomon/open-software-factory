@@ -4,6 +4,7 @@ Scorecard keys stay flat and unrenamed; a group only says which keys belong toge
 group value of several projects is combined ("sum" for counts, "mean" for ratios and medians). Stdlib only.
 """
 
+import datetime
 import re
 
 KPI_GROUPS = (
@@ -44,14 +45,40 @@ def day_of(record):
     return day if DAY.fullmatch(day) else None
 
 
-def day_rows(records, day):
-    """(groups, whys) of the day's newest record of each project: the store is the one source (RT-015)."""
+def is_day_row(record):
+    """False for a 7-day week row: its sums are not one day's numbers (F-1)."""
+    return record.get("kind") != "week" and record.get("window_days") != 7
+
+
+def newest_per_project(records, keep):
+    """{slug: newest record by `at`} over the day rows that `keep` accepts."""
     newest = {}
     for record in records:
         slug = record.get("project_slug")
-        if day_of(record) == day and (slug not in newest or str(record.get("at")) >= str(newest[slug].get("at"))):
+        if is_day_row(record) and keep(record) and (
+                slug not in newest or str(record.get("at")) >= str(newest[slug].get("at"))):
             newest[slug] = record
-    return [(r["groups"], r.get("whys") or {}) for r in newest.values()]
+    return newest
+
+
+def day_rows(records, day):
+    """(groups, whys) of the day's newest daily record of each project: the store is the one source (RT-015)."""
+    return [(r["groups"], r.get("whys") or {}) for r in newest_per_project(records, lambda r: day_of(r) == day).values()]
+
+
+def newest_rows(records, day, lookback_days=7):
+    """[(row day, record)] of each project's newest daily record that ended on or before `day`, at most
+    `lookback_days` earlier. A project with none in that span is left out."""
+    oldest = (datetime.date.fromisoformat(day) - datetime.timedelta(days=lookback_days)).isoformat()
+    newest = {}
+    for record in records:
+        slug, row_day = record.get("project_slug"), day_of(record)
+        if not (is_day_row(record) and row_day and oldest <= row_day <= day):
+            continue
+        held = newest.get(slug)
+        if held is None or (row_day, str(record.get("at"))) >= (held[0], str(held[1].get("at"))):
+            newest[slug] = (row_day, record)
+    return list(newest.values())
 
 
 def combine(values, how):
