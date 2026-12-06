@@ -459,7 +459,7 @@ class SendTests(DigestTestCase):
         self.assertTrue({"Bash", "Read", "Write", "Edit", "WebFetch", "WebSearch"} <= set(argv[argv.index("--disallowedTools"):]))
         self.assertGreater(call["timeout"], 0)
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
-        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
         self.assertTrue({"Glob", "Grep", "Agent", "Task", "NotebookEdit"} <= set(argv[argv.index("--disallowedTools"):]))
         # the guard loads as a hook of the plugin, which --plugin-dir brings in even with project-only settings
         plugin = Path(argv[argv.index("--plugin-dir") + 1])
