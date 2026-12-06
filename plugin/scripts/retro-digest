@@ -57,6 +57,7 @@ SEND_PROMPT = ("Call the tool mcp__claude_ai_Gmail__send_message exactly once, w
 CHART_POINTS = 14
 TREND_DAYS = 30  # one point per calendar day in the trend charts
 COMPARE_DAYS = 7  # the trend line compares today with this many days ago
+WEEK_FIRST = "no earlier week"
 BETTER = "down"  # for all four headline KPIs a lower number is better
 SPARK = "▁▂▃▄▅▆▇█"
 SPARK_GAP = "·"
@@ -113,11 +114,38 @@ def snapshot(day, rows):
     return {"day": day, "projects": len(rows), "groups": groups, "whys": whys}
 
 
+def pairs(records):
+    return [(r["groups"], r.get("whys") or {}) for r in records]
+
+
+def week_snapshots(records, day):
+    """(this week's snapshot, last week's snapshot or None) from each project's newest week rows ended by `day`, or
+    None when no project has a readable week row."""
+    by_project = collections.defaultdict(list)
+    for record in sorted(records, key=lambda r: str(r.get("until"))):
+        ended = day_of(record)
+        if retro_kpi.is_week_row(record) and ended and ended <= day:
+            by_project[record.get("project_key")].append(record)
+    newest = [rows[-1] for rows in by_project.values()]
+    if not newest:
+        return None
+    before = [rows[-2] for rows in by_project.values() if len(rows) > 1]
+    return (snapshot(max(map(day_of, newest)), pairs(newest)),
+            snapshot(max(map(day_of, before)), pairs(before)) if before else None)
+
+
 def load_periods(state, day):
-    """(snapshots of earlier days oldest first, this day's snapshot), all read from kpi_store."""
+    """(snapshots of earlier days oldest first, this period's snapshot), all read from kpi_store. This period is each
+    project's newest daily row up to 7 days back (`as_of` lists the older days). The earlier days are exact days built
+    from the rows this period does not use, so no row shows twice and no other project's point is lost."""
     records = list(kpi_store.read())
-    days = sorted({d for d in map(day_of, records) if d and d < day})[-(CHART_POINTS - 1):]
-    return [snapshot(d, day_rows(records, d)) for d in days], snapshot(day, day_rows(records, day))
+    found = retro_kpi.newest_rows(records, day)
+    unused = [r for r in records if not any(r is used for _d, used in found)]
+    days = sorted({d for r in unused if retro_kpi.is_day_row(r) and (d := day_of(r)) and d < day})[-(CHART_POINTS - 1):]
+    snap = snapshot(day, pairs([r for _d, r in found]))
+    snap["as_of"] = sorted({d for d, _r in found} - {day})
+    snap["week"] = week_snapshots(records, day)
+    return [snapshot(d, day_rows(unused, d)) for d in days], snap
 
 
 def report_texts(state, day):
@@ -145,7 +173,7 @@ def arrow(now, before):
     return "same" if now == before else ("up" if now > before else "down")
 
 
-def kpi_rows(snap, last):
+def kpi_rows(snap, last, first="first digest"):
     """[(group title, [(label, this, last, arrow, why)])] in the order of KPI_GROUPS."""
     out = []
     for group, title, kpis in retro_kpi.KPI_GROUPS:
@@ -153,7 +181,7 @@ def kpi_rows(snap, last):
         for key, label, _how in kpis:
             now = snap["groups"][group][key]
             before = last["groups"][group][key] if last else None
-            rows.append((label, number(now), number(before) if last else "first digest", arrow(now, before),
+            rows.append((label, number(now), number(before) if last else first, arrow(now, before),
                          snap["whys"].get(key, "") if now is None else ""))
         out.append((title, rows))
     return out
@@ -331,21 +359,33 @@ def meeting_text(main, other):
     return "\n".join(lines)
 
 
-def html_body(snaps, texts, meeting, trend):
-    """The digest HTML: scorecard, the meeting block, one chart block per group, the full report."""
-    snap, last = snaps[-1], (snaps[-2] if len(snaps) > 1 else None)
+def scorecard_html(snap, last, first="first digest", heads=("This period", "Last period")):
     cell = 'style="padding:3px 10px;border-bottom:1px solid #ddd"'
-    parts = [f"<html><body style=\"font-family:sans-serif\"><h1>Retro digest {html.escape(snap['day'])}</h1>",
-             f"<p><b>{html.escape(headline(snap, last))}</b></p>",
-             f"<p>{snap['projects']} project(s) this period.</p><h2>Scorecard</h2>"]
-    for title, rows in kpi_rows(snap, last):
-        parts.append(f"<h3>{title}</h3><table cellspacing=\"0\"><tr><th {cell}>KPI</th><th {cell}>This period</th>"
-                     f"<th {cell}>Last period</th><th {cell}></th></tr>")
+    parts = []
+    for title, rows in kpi_rows(snap, last, first):
+        parts.append(f"<h3>{title}</h3><table cellspacing=\"0\"><tr><th {cell}>KPI</th><th {cell}>{heads[0]}</th>"
+                     f"<th {cell}>{heads[1]}</th><th {cell}></th></tr>")
         for label, now, before, change, why in rows:
             note = f" ({html.escape(why)})" if why else ""
             parts.append(f"<tr><td {cell}>{html.escape(label)}</td><td {cell}>{now}{note}</td><td {cell}>{before}</td>"
                          f"<td {cell}>{change}</td></tr>")
         parts.append("</table>")
+    return parts
+
+
+def html_body(snaps, texts, meeting, trend):
+    """The digest HTML: scorecard, the week scorecard when a week row exists, the meeting block, one chart block per
+    group, the full report."""
+    snap, last = snaps[-1], (snaps[-2] if len(snaps) > 1 else None)
+    parts = [f"<html><body style=\"font-family:sans-serif\"><h1>Retro digest {html.escape(snap['day'])}</h1>",
+             f"<p><b>{html.escape(headline(snap, last))}</b></p>",
+             f"<p>{snap['projects']} project(s) this period.</p>"]
+    parts += [f"<p>as of {day}</p>" for day in snap["as_of"]]
+    parts += ["<h2>Scorecard</h2>"] + scorecard_html(snap, last)
+    if snap["week"]:
+        week, last_week = snap["week"]
+        parts += [f"<h2>This week</h2><p>Week ended {week['day']}.</p>"]
+        parts += scorecard_html(week, last_week, WEEK_FIRST, ("This week", "Last week"))
     parts.append(meeting_html(*meeting))
     parts.append(f"<h2>Trend, last {TREND_DAYS} days</h2>")
     parts += trend_html(trend)
@@ -356,10 +396,13 @@ def html_body(snaps, texts, meeting, trend):
 
 def text_body(snaps, texts, meeting, trend):
     snap, last = snaps[-1], (snaps[-2] if len(snaps) > 1 else None)
-    lines = [f"Retro digest {snap['day']}", headline(snap, last), ""]
-    for title, rows in kpi_rows(snap, last):
-        lines.append(title)
-        lines += [f"  {label}: {now} | {before} | {change}" + (f" ({why})" if why else "") for label, now, before, change, why in rows]
+    lines = [f"Retro digest {snap['day']}", headline(snap, last), ""] + [f"as of {day}" for day in snap["as_of"]]
+    scorecards = [(snap, last, "first digest", "")] + ([(*snap["week"], WEEK_FIRST, "This week: ")] if snap["week"] else [])
+    for card, before_card, first, prefix in scorecards:
+        for title, rows in kpi_rows(card, before_card, first):
+            lines.append(prefix + title)
+            lines += [f"  {label}: {now} | {before} | {change}" + (f" ({why})" if why else "")
+                      for label, now, before, change, why in rows]
     return "\n".join(lines + ["", trend_text(trend), "", meeting_text(*meeting), "", *texts])
 
 
