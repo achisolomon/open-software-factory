@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "lint": {
+    "paths": ["infra"],
+    "skip_dirs": [".terraform", ".git", ".claude", "node_modules"],
+    "env_suffixes": ["dev", "prod"],
+    "dev_paths": ["infra/dev"],
+    "channels": {
+      "p1": ["\\blocal\\.p1_channels\\b"],
+      "p2": ["\\blocal\\.p2_channels\\b"],
+      "p3": ["\\blocal\\.p3_channels\\b"],
+      "dev": ["\\blocal\\.dev_channels\\b"]
+    },
+    "traffic_metrics": ["run\\.googleapis\\.com/request_count"],
+    "allowlist": "docs/operations/alerts/lint-allowlist.txt",
+    "issue_url": "https://github\\.com/example-org/example-project/issues/\\d+",
+    "extra_checks": []
+  },
+  "route": {
+    "paths": ["^infra/.*alert.*\\.tf$"],
+    "lines": ["alert_level"]
+  },
+  "review": {
+    "every_days": 7,
+    "history_script": "scripts/alert-history",
+    "read_identity": "READ_ONLY_SERVICE_ACCOUNT_EMAIL",
+    "dev_identity": "DEV_SERVICE_ACCOUNT_EMAIL"
+  },
+  "p3": {
+    "route": "github-issue",
+    "label": "p3-alert"
+  }
+}

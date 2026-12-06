@@ -788,7 +788,7 @@ class CheckCliTests(unittest.TestCase):
         roles = load_check().REVIEWER_ROLES
         agents = {p.stem for p in (ROOT / "agents").glob("*.md")}
         wanted = {"security-engineer", "test-automation-engineer", "software-architect", "finops-engineer",
-                  "devops-engineer", "exploratory-qa-engineer", "performance-engineer", "ux-ui-designer"}
+                  "devops-engineer", "exploratory-qa-engineer", "performance-engineer", "ux-ui-designer", "sre-engineer"}
         self.assertEqual(roles, wanted)
         self.assertLessEqual(roles, agents)
 
@@ -1297,6 +1297,21 @@ class CheckCliTests(unittest.TestCase):
         self.assertIsNone(module.metric_value(metrics, "sandbox_off.rtk  gh"))
         self.publish(changes=self.changes([{"id": "c", "metric": "sandbox_off.typo"}]))
         self.assertIsNone(overlay.read_jsonl(self.state / "retro-metrics.jsonl")[-1]["changes"][0]["baseline"])
+
+    def test_a_role_input_metric_resolves_from_the_scan_shape_without_dividing_by_sessions(self):
+        module = load_check()
+        scan = {"sessions": 4, "role_inputs": {"sre-engineer": {"noise_fires": 6, "incidents_without_root_cause": 0}}}
+        self.assertEqual(module.metric_value(scan, "role_inputs.sre-engineer.noise_fires"), 6)
+        self.assertEqual(module.metric_value(scan, "role_inputs.sre-engineer.incidents_without_root_cause"), 0)
+
+    def test_a_missing_role_or_key_or_a_short_role_input_name_is_unknown(self):
+        module = load_check()
+        scan = {"sessions": 4, "role_inputs": {"sre-engineer": {"noise_fires": 6}}}
+        for name in ("role_inputs.devops-engineer.noise_fires", "role_inputs.sre-engineer.typo",
+                     "role_inputs.sre-engineer", "role_inputs.", "role_inputs"):
+            with self.subTest(name=name):
+                self.assertIsNone(module.metric_value(scan, name))
+        self.assertIsNone(module.metric_value({"sessions": 1}, "role_inputs.sre-engineer.noise_fires"))
 
     def history_rows(self):
         return overlay.read_jsonl(self.state / "retro-metrics.jsonl")

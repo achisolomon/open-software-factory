@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Check a branch for private words, em dashes and secret shapes before it goes public.
+
+    private-check --words <list file> --base <ref> [--exclude <glob> ...]
+    private-check --words <list file> --text-file <file>
+
+Scans the added lines of `git diff <ref>...HEAD`, of the staged diff and of the working-tree diff (all with
+`--text`, so binary content counts), the content of untracked non-ignored files, added or renamed paths,
+commit messages, author and committer names since <ref>, and the branch name. Runs from any folder of the repo.
+A hit prints `<where>: private word (list line <n>)` or `<where>: <pattern name>`, never the matched text, and
+a path that holds a private word is printed as `file name (path hidden)`, so the output is safe to paste into
+a report. `--exclude` skips untracked files only (working notes); tracked and committed changes are always
+scanned. Author and committer lines get the full line scan unless `--allow-identity` names them exactly.
+Binary content is decided by content, never by .gitattributes: a file whose added lines hold a NUL byte (for an
+untracked file, a NUL in the first 8000 bytes) skips only the tilde path, email and em dash rules, which random
+bytes trip. The word check and every other secret shape still run.
+Exit 0 clean, 1 hit, 2 bad input. Stdlib only.
+"""
+
+import argparse
+import fnmatch
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin" / "hooks"))
+import overlay  # noqa: E402
+import retro_scrub  # noqa: E402
+
+EM_DASH = chr(0x2014)
+HIDDEN_PATH = "file name (path hidden)"
+# Only the exact local part `noreply` or `no-reply` is a tool address; `jane+noreply@...` reaches a person.
+NOREPLY = re.compile(r"(?<![\w.+-])no-?reply@[\w-]+(?:\.[\w-]+)+", re.I)
+HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@")
+ORIGIN = re.compile(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
+# --no-ext-diff and --no-textconv: a configured diff driver must not rewrite or hide what is added.
+DIFF_OPTIONS = ("-U0", "--no-color", "--text", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/")
+QUOTE_ESCAPES = {'"': '"', "\\": "\\", "t": "\t", "n": "\n", "r": "\r"}
+RANDOM_BYTE_RULES = ("tilde path", "email")  # random bytes match these by chance
+BINARY_SNIFF_BYTES = 8000  # git's own rule: a NUL byte in the first 8000 bytes means binary
+
+
+class InputError(Exception):
+    """Bad input: exit 2."""
+
+
+def git(top, *args):
+    done = subprocess.run(["git", "-C", top, "-c", "core.quotepath=off", *args], capture_output=True, text=True,
+                          errors="replace")
+    if done.returncode != 0:
+        raise InputError(f"git {args[0]} failed: {done.stderr.strip()}")
+    return done.stdout
+
+
+def repo_top():
+    done = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if done.returncode != 0:
+        raise InputError("not inside a git repository")
+    return done.stdout.strip()
+
+
+def load_words(path):
+    """Compiled (list line, pattern) pairs. Blank lines and # comments are skipped."""
+    try:
+        lines = Path(path).read_text().splitlines()
+    except (OSError, ValueError) as error:
+        raise InputError(f"cannot read the word list: {error.__class__.__name__}")
+    words = [(n, line.strip()) for n, line in enumerate(lines, 1) if line.strip() and not line.lstrip().startswith("#")]
+    if not words:
+        raise InputError("the word list has no words")
+    return [(n, word_pattern(w)) for n, w in words]
+
+
+def word_pattern(word):
+    """Letters on either side make a larger word (acmesque). Digits, `_`, `-`, a capital after the word
+    (AcmeApp) and a camelCase hump before it (getAcmeClient) do not."""
+    hump = re.escape(word[:1].upper() + word[1:].lower())
+    return re.compile(r"(?:(?<![A-Za-z])(?i:" + re.escape(word) + r")|(?<=[a-z])" + hump + r")(?![a-z])")
+
+
+def repo_coordinates(top=None):
+    """Pattern for the repo's own public strings (`github.com/o/r`, `o/r`), or None without an origin."""
+    args = ["git", "-C", top] if top else ["git"]
+    done = subprocess.run([*args, "remote", "get-url", "origin"], capture_output=True, text=True)
+    match = ORIGIN.search(done.stdout.strip()) if done.returncode == 0 else None
+    if not match:
+        return None
+    slug = re.escape("/".join(match.groups()))
+    return re.compile(r"github\.com[/:]" + slug + r"(?![\w-])|(?<![\w/.-])" + slug + r"(?![\w-])", re.I)
+
+
+class Scanner:
+    def __init__(self, words, coordinates):
+        self.words, self.coordinates, self.hits, self.labels = words, coordinates, [], {}
+
+    def add(self, where, what):
+        hit = f"{where}: {what}"
+        if hit not in self.hits:
+            self.hits.append(hit)
+
+    def word_lines(self, text):
+        seen = overlay.squash(text)
+        if self.coordinates:
+            seen = self.coordinates.sub(" ", seen)
+        return [number for number, rx in self.words if rx.search(seen)]
+
+    def label(self, path):
+        """The path, or a neutral label when the path itself holds a private word."""
+        if path not in self.labels:
+            self.labels[path] = HIDDEN_PATH if self.word_lines(path) else path
+        return self.labels[path]
+
+    def name(self, where, text):
+        for number in self.word_lines(text):
+            self.add(where, f"private word (list line {number})")
+
+    def line(self, where, text):
+        if EM_DASH in text:
+            self.add(where, "em dash")
+        self.binary_line(where, text, retro_scrub.SCRUB_PATTERNS)
+
+    def binary_line(self, where, text, patterns=None):
+        """The word check and the secret shapes that random bytes do not trip (not tilde path, email, em dash)."""
+        patterns = patterns or [p for p in retro_scrub.SCRUB_PATTERNS if p[0] not in RANDOM_BYTE_RULES]
+        self.name(where, text)
+        for hit in retro_scrub.scrub_text(where, NOREPLY.sub("", text), patterns):
+            self.add(where, hit["pattern"])
+
+
+def added_lines(diff):
+    """(path, line number, text) for each added line of a `-U0` diff."""
+    path, number, remaining = None, 0, 0
+    for raw in diff.splitlines():
+        if remaining and raw.startswith("+"):
+            if path is None:
+                raise InputError("cannot read a file path in the diff")
+            yield path, number, raw[1:]
+            number, remaining = number + 1, remaining - 1
+        elif raw.startswith("+++ "):
+            path = diff_path(raw)
+        elif HUNK.match(raw):
+            start, count = HUNK.match(raw).groups()
+            number, remaining = int(start), 1 if count is None else int(count)
+
+
+def diff_path(header):
+    """The new path of a `+++ ` header: git quotes names with a quote or backslash and ends a spaced name with a tab."""
+    name = header[4:].rstrip("\t")
+    if name.startswith('"'):
+        name = re.sub(r'\\(["\\tnr]|[0-7]{3})', lambda m: QUOTE_ESCAPES.get(m.group(1)) or chr(int(m.group(1), 8)),
+                      name[1:-1])
+    return name[2:] if name.startswith("b/") else None
+
+
+def scan_branch(scanner, top, base, excludes=(), identities=()):
+    for revisions in ((f"{base}...HEAD",), ("--cached", base), (base,)):
+        added = list(added_lines(git(top, "diff", *DIFF_OPTIONS, *revisions)))
+        binary = {path for path, _, text in added if "\0" in text}  # by content: .gitattributes cannot switch it off
+        for path, number, text in added:
+            check = scanner.binary_line if path in binary else scanner.line
+            check(f"{scanner.label(path)}:{number}", text)
+    for revisions in ((f"{base}...HEAD",), ("--cached", base), (base,)):
+        for path in filter(None, git(top, "diff", "--name-only", "-z", "--diff-filter=AR", *revisions).split("\0")):
+            scanner.name(HIDDEN_PATH, path)
+    untracked = git(top, "ls-files", "-z", "--others", "--exclude-standard").split("\0")
+    for path in untracked:  # --exclude skips untracked working notes only
+        if path and not any(fnmatch.fnmatch(path, glob) for glob in excludes):
+            scanner.name(HIDDEN_PATH, path)
+            file_path = Path(top, path)
+            if file_path.is_file() and not file_path.is_symlink():
+                scan_file(scanner, file_path, scanner.label(path))
+    log = git(top, "log", f"{base}..HEAD", "--format=%h%x1f%an <%ae>%n%cn <%ce>%n%B%x1e")
+    for entry in filter(str.strip, log.split("\x1e")):
+        short, _, rest = entry.strip().partition("\x1f")
+        lines = rest.splitlines()
+        for text in filter(lambda identity: identity not in identities, lines[:2]):
+            scanner.line(f"commit {short} author", text)
+        for text in lines[2:]:
+            scanner.line(f"commit {short}", text)
+    scanner.name("branch name", git(top, "rev-parse", "--abbrev-ref", "HEAD").strip())
+
+
+def scan_file(scanner, path, label):
+    try:
+        data = Path(path).read_bytes()
+    except OSError as error:
+        raise InputError(f"cannot read {label}: {error.__class__.__name__}")
+    check = scanner.binary_line if b"\0" in data[:BINARY_SNIFF_BYTES] else scanner.line
+    for number, text_line in enumerate(data.decode(errors="replace").splitlines(), 1):
+        check(f"{label}:{number}", text_line)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--words", required=True, help="private word list, one word per line")
+    parser.add_argument("--base", help="base ref of the branch")
+    parser.add_argument("--text-file", help="scan this file instead of the branch")
+    parser.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                        help="skip untracked paths matching this glob (repeatable); tracked changes are always scanned")
+    parser.add_argument("--allow-identity", action="append", default=[], metavar="'NAME <EMAIL>'",
+                        help="an author or committer the owner publishes on purpose (exact text, repeatable)")
+    args = parser.parse_args(argv)
+    if not (args.base or args.text_file):
+        parser.error("give --base or --text-file")
+    try:
+        words = load_words(args.words)
+        if args.text_file:
+            scanner = Scanner(words, repo_coordinates())
+            scan_file(scanner, args.text_file, scanner.label(Path(args.text_file).name))
+        else:
+            top = repo_top()
+            scanner = Scanner(words, repo_coordinates(top))
+            scan_branch(scanner, top, args.base, args.exclude, args.allow_identity)
+    except InputError as error:
+        print(f"private-check: {error}", file=sys.stderr)
+        return 2
+    print("\n".join(scanner.hits) if scanner.hits else "private-check: clean")
+    return 1 if scanner.hits else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -185,7 +185,7 @@ class DeployPhaseTests(unittest.TestCase):
         self.assertIn("removes only the user's yes for a non-prod apply, never the reviewed plan: every apply keeps every other step, whether its target is prod or non-prod", line)
 
     def test_a_non_prod_apply_needs_no_user_yes_in_every_gate_step_449(self):
-        step4 = line_with(self.gate, "4. Once all three approve")
+        step4 = line_with(self.gate, "4. Once every reviewer approves")
         step5 = line_with(self.gate, "5. On the user's explicit approval")
         self.assertIn("for a non-prod apply freed by rule 9.7, state it in your status instead and skip the ask", step4)
         self.assertIn("a non-prod apply freed by rule 9.7 needs no user yes", step5)
