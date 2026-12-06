@@ -102,37 +102,59 @@ class RosterTests(MeetingTestCase):
     PLUGIN_AGENTS = Path(__file__).resolve().parents[1] / "plugin" / "agents"
 
     def real_roster(self):
-        return sorted(p.stem for p in self.PLUGIN_AGENTS.glob("*.md") if p.stem not in ("retro", "triage-classifier", "team-lead"))
+        return sorted(p.stem for p in self.PLUGIN_AGENTS.glob("*.md") if p.stem not in self.meet.NOT_ROLES + (self.meet.LEAD_ROLE,))
+
+    def prepare_quiet(self, scans, root, **kw):
+        """prepare with stdout captured: a meeting step prints nothing (F-14)."""
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            out = self.meet.prepare(DAY, scans, root, self.meeting, today=TODAY, **kw)
+        self.assertEqual(printed.getvalue(), "")
+        return out
+
+    def assemble_minutes(self, heard):
+        (self.meeting / "work").mkdir(exist_ok=True)
+        (self.meeting / "work" / "meeting.md").write_text(AssembleTests.LEAD)
+        for role in heard:
+            self.meet.validate(self.meeting, role, json.dumps(reply()))
+        self.meet.assemble(DAY, self.meeting)
+        return (self.meeting / "minutes.md").read_text()
 
     def test_the_real_roster_is_invited_in_dispatch_then_name_order_and_retro_never(self):
-        tables = [{"software-developer": dispatch_row()}]
-        heard, not_heard = self.meet.pick_roles(tables, self.PLUGIN_AGENTS.parent)
+        out = self.prepare_quiet([self.scan_file(roles=("software-developer",))], self.PLUGIN_AGENTS.parent)
         expected = ["software-developer"] + [r for r in self.real_roster() if r != "software-developer"]
-        self.assertEqual((heard, not_heard), (["team-lead"] + expected, []))
-        self.assertTrue(set(heard).isdisjoint({"retro", "triage-classifier"}))
-        self.assertGreater(len(heard), 9)
+        self.assertEqual((out["heard"], out["not_heard"]), (["team-lead"] + expected, []))
+        self.assertTrue(set(out["heard"]).isdisjoint({"retro", "triage-classifier"}))
 
     def test_a_cap_of_three_invites_the_lead_plus_three_and_lists_the_rest_over_cap(self):
         for name in ("security-engineer", "devops-engineer"):
             (self.root / "agents" / f"{name}.md").write_text("x")
-        tables = [{"software-architect": dispatch_row(2)}]
-        heard, not_heard = self.meet.pick_roles(tables, self.root, max_roles=3)
-        self.assertEqual(heard, ["team-lead", "software-architect", "devops-engineer", "security-engineer"])
-        self.assertEqual(not_heard, [("software-developer", "over-cap")])
+        out = self.prepare_quiet([self.scan_file(roles=("software-architect",))], self.root, max_roles=3)
+        self.assertEqual(out["heard"], ["team-lead", "software-architect", "devops-engineer", "security-engineer"])
+        self.assertEqual(list(map(tuple, out["not_heard"])), [("software-developer", "over-cap")])
+        minutes = self.assemble_minutes(out["heard"])
+        self.assertIn("software-developer (over-cap)", minutes)
+        self.assertIn("over-cap", minutes)
 
-    def test_prepare_clamps_max_roles_to_one_through_twelve(self):
+    def test_prepare_clamps_max_roles_to_one_and_twelve(self):
         for index in range(15):
             (self.root / "agents" / f"role-{index:02d}.md").write_text("x")
+        scan = self.scan_file(roles=("software-developer",))
+        names = sorted(["software-architect", "software-developer"] + [f"role-{i:02d}" for i in range(15)])
+        by_dispatch = ["software-developer"] + [n for n in names if n != "software-developer"]
         for asked, invited in ((0, 1), (-4, 1), (99, 12)):
             with self.subTest(asked=asked):
-                out = self.prepare(max_roles=asked)
-                self.assertEqual(len(out["heard"]) - 1, invited)
+                out = self.prepare_quiet([scan], self.root, max_roles=asked)
+                self.assertEqual(out["heard"], ["team-lead"] + by_dispatch[:invited])
+
+    def test_a_day_without_dispatches_invites_nobody(self):
+        self.assertEqual(self.meet.pick_roles([{}, {"ghost": dispatch_row()}], self.root), ([], []))
 
     def test_an_agent_file_whose_name_is_not_a_role_name_is_not_invited(self):
         (self.root / "agents" / "Bad Role.md").write_text("x")
-        heard, _ = self.meet.pick_roles([], self.root)
+        heard, _ = self.meet.pick_roles([{"software-developer": dispatch_row()}], self.root)
         self.assertNotIn("Bad Role", heard)
-        self.assertEqual(heard, ["team-lead", "software-architect", "software-developer"])
+        self.assertEqual(heard, ["team-lead", "software-developer", "software-architect"])
 
     def test_an_idle_role_gets_an_input_with_a_null_dispatch(self):
         self.meet.prepare(DAY, [self.scan_file(roles=("software-developer",))], self.root, self.meeting, today=TODAY)
@@ -146,8 +168,9 @@ class RosterTests(MeetingTestCase):
         bad.parent.mkdir(parents=True)
         bad.write_text("{not json")
         self.assertTrue(bad.is_file())
-        self.meet.prepare(DAY, [good, str(bad)], self.root, self.meeting, today=TODAY)
+        out = self.prepare_quiet([good, str(bad)], self.root)
         self.assertEqual(json.loads((self.meeting / "discussed.json").read_text()), [[DAY, "alpha"]])
+        self.assertIn("Projects discussed: 1", self.assemble_minutes(out["heard"]))
 
     def test_heard_active_counts_only_heard_roles_that_had_dispatches(self):
         self.meet.prepare(DAY, [self.scan_file(roles=("software-developer",))], self.root, self.meeting, today=TODAY)

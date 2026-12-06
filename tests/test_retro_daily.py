@@ -1165,7 +1165,8 @@ class MeetingLauncherTests(unittest.TestCase):
         return done(self.lead_code)
 
     def roster(self):
-        return sorted(p.stem for p in (ROOT / "agents").glob("*.md") if p.stem not in ("retro", "triage-classifier", "team-lead"))
+        meeting = load("retro-meeting")
+        return sorted(p.stem for p in (ROOT / "agents").glob("*.md") if p.stem not in meeting.NOT_ROLES + (meeting.LEAD_ROLE,))
 
     def run_meeting(self, day=MEETING_DAY):
         with mock.patch.object(self.daily.subprocess, "run", side_effect=self.fake_run):
@@ -1445,6 +1446,14 @@ class MeetingLauncherTests(unittest.TestCase):
         overlay = mock.Mock()
         overlay.settings.return_value = {"meeting": {}}
         self.assertEqual(self.daily.meeting_settings(overlay)["max_roles"], 12)
+
+    def test_the_role_calls_leave_the_lead_call_its_full_timeout(self):
+        self.put_scan("alpha", self.factory)
+        with mock.patch.object(self.daily, "MEETING_TIMEOUT", self.daily.LEAD_TIMEOUT + 100):
+            self.run_meeting()
+        timeouts = {("--tools" in c): kw["timeout"] for c, kw in zip(self.calls, self.call_kwargs)}
+        self.assertLessEqual(timeouts[True], 100)
+        self.assertGreater(timeouts[False], self.daily.LEAD_TIMEOUT - 5)
 
     def test_the_meeting_deadline_is_forty_minutes(self):
         self.assertEqual(self.daily.MEETING_TIMEOUT, 2400)

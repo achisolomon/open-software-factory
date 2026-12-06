@@ -640,17 +640,17 @@ def hold_meeting(root, state, day, scans, settings, log, mod):
     meeting.mkdir(parents=True, exist_ok=True)
     mod.write_status(meeting, "running")
     deadline = time.monotonic() + MEETING_TIMEOUT
-    left = lambda cap: min(cap, deadline - time.monotonic())  # noqa: E731
+    left = lambda cap, reserve=0: min(cap, deadline - reserve - time.monotonic())  # noqa: E731
     roles = mod.prepare(day, [str(s) for s in scans], root, meeting, settings["max_roles"])
     if not roles["heard"]:
         mod.write_status(meeting, "not-held", "no-roles")
         return "not-held", "no-roles"
     for role in roles["heard"]:
-        if left(ROLE_TIMEOUT) <= 0:
+        if left(ROLE_TIMEOUT, LEAD_TIMEOUT) <= 0:  # the lead call keeps its share of the deadline
             mod.reject(meeting, role, "timeout")
             continue
         code, out = call_model(meeting_agent_command(root, meeting, "role", role_prompt(meeting, role), settings, role=role),
-                               left(ROLE_TIMEOUT), ROLE_OUTPUT_TOKENS, log)
+                               left(ROLE_TIMEOUT, LEAD_TIMEOUT), ROLE_OUTPUT_TOKENS, log)
         if code is None:  # out is the fixed word "timeout" or "error"
             mod.reject(meeting, role, out)
         elif code:

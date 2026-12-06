@@ -220,7 +220,7 @@ class MainEndToEndTests(HeadlessBase):
             self.addCleanup(patch.stop)
 
     def write_scan(self, root, run_dir, project, slug):
-        (run_dir / f"{slug}.json").write_text(json.dumps({"project": project["project"]}))
+        (run_dir / f"{slug}.json").write_text(json.dumps({"project": project["project"], "dispatches": {"software-developer": {"n": 1}}}))
 
     def failed(self):
         return (self.state / "retro-failed").read_text()

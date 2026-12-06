@@ -14,7 +14,8 @@
 
 The meeting invites the Team Lead plus every roster role (an agent file of plugins/agents/, not retro or triage-classifier),
 at most 12 roles besides the lead (owner setting meeting.max_roles, 1 to 12); roles with dispatches come first, so the
-cap and the deadline cut idle roles first.
+cap and the deadline cut idle roles first. A day with no dispatches invites nobody (not held). Raising the cap
+is a FinOps decision: the roster equals it today, so a new agent file is listed as over-cap until the cap moves.
 
 A role reply is untrusted data: one JSON object with fixed keys, capped texts, a scorecard KPI and an expected move.
 Improvements and commitments live in kpi_store.py (D-21); the overlay is written only by `retro-check apply`.
@@ -132,7 +133,7 @@ def roster(root):
 
 
 def pick_roles(tables, root, max_roles=MAX_ROLES):
-    """(heard, not_heard): the Team Lead, then every roster role, most dispatches first, then by name, capped. Idle
+    """(heard, not_heard): the Team Lead, then every roster role, most dispatches first, then by name, capped. No dispatch at all: ([], []). Idle
     roles come last, so the cap cuts them first. The scan's agentType is transcript data, so only a roster name counts.
     not_heard is [(role, "over-cap")]."""
     counts = collections.Counter()
@@ -142,6 +143,8 @@ def pick_roles(tables, root, max_roles=MAX_ROLES):
             if role is not None:
                 counts[role] += row.get("n", 0) if isinstance(row, dict) else 0
     ordered = sorted(roster(root), key=lambda r: (-counts[r], r))
+    if not any(counts[r] for r in ordered):  # no roster dispatch today: twelve idle role calls would carry no signal
+        return [], []
     lead = [LEAD_ROLE] if (root / "agents" / f"{LEAD_ROLE}.md").is_file() else []
     return lead + ordered[:max_roles], [(r, "over-cap") for r in ordered[max_roles:]]
 
