@@ -1333,14 +1333,29 @@ class UnscopedDueTests(unittest.TestCase):
 
     def test_the_skip_report_caps_project_lines_and_never_prints_a_path(self):  # RF-07
         skipped = [{"project": f"{self.base}/work/acme-{n}", "reason": "main-unchanged"} for n in range(100)]
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            self.scan.print_skip_report([], skipped)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(self.scan, "due", return_value=([], skipped)):
+            code = self.scan.main(["--due"])
         lines = err.getvalue().splitlines()
-        self.assertEqual(len(lines), 22)
+        self.assertEqual((code, out.getvalue(), len(lines)), (0, "[]\n", 22))
         self.assertEqual(lines[20], "retro-scan: and 80 more")
         self.assertEqual(lines[21], "retro-scan: due 0 of 100 (main-unchanged 100, sessions-below-2 0, remote-error 0, refused 0)")
         self.assertNotIn(str(self.base), err.getvalue())
+
+    def test_refused_roots_share_the_line_cap_and_are_counted_in_the_summary(self):  # RF-07
+        for n in range(25):  # each suite spans the repo below it, so the suite is refused and the repo is kept
+            suite = self.base / "work" / f"suite-{n:02d}"
+            self.project(suite / "acme-a")
+            self.project(suite)
+        code, out, err = self.due_cli(lambda project: ("abc", None))
+        lines = err.splitlines()
+        self.assertEqual((code, len(json.loads(out))), (0, 25))
+        self.assertEqual(len([l for l in lines if l.startswith("retro-scan: refused ")]), 20)
+        self.assertLessEqual(len([l for l in lines if ": skipped " in l or ": refused " in l]), 20)
+        self.assertIn("retro-scan: and 5 more", lines)
+        self.assertTrue(lines[-1].endswith("refused 25)"), lines[-1])
+        self.assertNotIn(str(self.base), err)
 
     def test_an_ancestor_that_spans_repos_is_refused_and_the_repos_below_are_kept(self):
         suite = self.base / "work" / "suite"

@@ -115,17 +115,38 @@ class RetroDailyTests(unittest.TestCase):
 
     def test_due_projects_already_claimed_today_log_one_line_and_start_nothing(self):  # RF-07
         self.state.mkdir()
-        self.assertTrue(self.daily.claim(self.state, self.daily.datetime.date.today().isoformat(), "/w/alpha"))
+        today = self.daily.datetime.date.today().isoformat()
+        self.assertEqual(self.daily.claim(self.state, today, "/w/alpha"), self.daily.CLAIMED)
         code, calls = self.run_main(["/w/alpha"], [])
         self.assertEqual((code, calls, self.scans), (0, [], []))
         self.assertTrue(self.read_log().endswith("retro: due projects already ran today\n"))
+        self.assertFalse((self.state / "retro-failed").exists())
 
     def test_an_unscoped_bad_project_path_is_not_claimed_and_does_not_fail_the_run(self):  # RF-07, S-3
         code, calls = self.run_main(["/w/al*pha"], [])
         self.assertEqual((code, calls), (0, []))
-        self.assertEqual(self.read_log().count("retro: skipped al-pha: bad-project\n"), 1)
+        self.assertEqual(self.read_log().count("retro: skipped al_pha: bad-project\n"), 1)
         self.assertFalse((self.state / "retro-started").exists())
         self.assertFalse((self.state / "retro-failed").exists())
+
+    def test_a_bad_project_path_takes_no_daily_slot_from_good_ones(self):  # RF-07, CWE-400
+        good = [f"/w/acme-{n}" for n in range(self.daily.MAX_PROJECTS_PER_DAY)]
+        code, calls = self.run_main(["/w/al*pha", *good], [0] * len(good))
+        self.assertEqual((code, len(calls)), (0, len(good)))
+        self.assertEqual(len(os.listdir(self.state / "retro-started")), len(good))
+
+    def test_the_log_slug_spells_a_name_as_retro_scan_does(self):  # RF-07
+        scan = load("retro-scan")
+        for path in ("/w/al*pha", "/w/Acme Notes", "/w/" + "x" * 80):
+            self.assertEqual(self.daily.log_slug(path), scan.slug_of(path))
+
+    def test_a_planted_claims_link_fails_the_run_with_claim_refused_not_already_ran(self):  # RF-07, CWE-778
+        self.planted_claims_link()
+        code, calls = self.run_main(["/w/alpha"], [])
+        self.assertEqual((code, calls, self.scans), (1, [], []))
+        self.assertEqual((self.state / "retro-failed").read_text(encoding="utf-8"), "claim-refused\n")
+        self.assertIn("retro: claim refused: OSError\n", self.read_log())
+        self.assertNotIn("already ran today", self.read_log())
 
     def planted_claims_link(self):
         """<state>/retro-started as a link to a folder holding one file, as a hostile process could plant it."""
@@ -138,14 +159,14 @@ class RetroDailyTests(unittest.TestCase):
 
     def test_a_claim_through_a_planted_link_is_refused_with_one_log_line(self):  # RF-07, CWE-59
         target = self.planted_claims_link()
-        self.assertFalse(self.daily.claim(self.state, "2026-12-06", "/w/alpha"))
+        self.assertEqual(self.daily.claim(self.state, "2026-12-06", "/w/alpha"), self.daily.REFUSED)
         self.assertEqual(os.listdir(target), ["keep"])
         self.assertEqual((target / "keep").read_text(encoding="utf-8"), "mine")
         self.assertEqual(self.read_log(), "retro: claim refused: OSError\n")
 
     def test_a_meeting_claim_through_a_planted_link_is_refused_with_one_log_line(self):  # RF-07, CWE-59
         target = self.planted_claims_link()
-        self.assertFalse(self.daily.claim_meeting(self.state, "2026-12-06", "meeting"))
+        self.assertEqual(self.daily.claim_meeting(self.state, "2026-12-06", "meeting"), self.daily.REFUSED)
         self.assertEqual(os.listdir(target), ["keep"])
         self.assertEqual(self.read_log(), "retro: claim refused: OSError\n")
 
@@ -154,7 +175,7 @@ class RetroDailyTests(unittest.TestCase):
         (self.state / "retro-started").mkdir()
         target = self.base / "victim"
         (self.state / "retro-started" / "2026-12-06-meeting").symlink_to(target)
-        self.assertFalse(self.daily.claim_meeting(self.state, "2026-12-06", "meeting"))
+        self.assertEqual(self.daily.claim_meeting(self.state, "2026-12-06", "meeting"), self.daily.REFUSED)
         self.assertFalse(target.exists())
 
     def test_nothing_due_end_to_end_with_a_bare_environment(self):
@@ -1045,6 +1066,14 @@ class MeetingLauncherTests(unittest.TestCase):
         self.assertTrue(self.calls)
         for kw in self.call_kwargs:
             self.assertIs(kw.get("stdin"), subprocess.DEVNULL)
+
+    def test_a_planted_claims_link_makes_the_meeting_return_claim_refused_and_start_no_call(self):  # RF-07, CWE-778
+        self.put_scan("alpha", self.factory)
+        target = self.base / "elsewhere"
+        target.mkdir()
+        (self.state / "retro-started").symlink_to(target)
+        self.assertEqual(self.run_meeting(), "claim-refused")
+        self.assertEqual((self.calls, os.listdir(target)), ([], []))
 
     def test_an_unsafe_rule_path_raises_a_real_error_not_an_assert(self):  # F5
         with self.assertRaises(ValueError):

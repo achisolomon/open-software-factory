@@ -1450,7 +1450,8 @@ def refusal(root, home, roots, check_home=True):
 def due(under=None):
     """(projects due for a retro, projects skipped with a reason). Scans transcripts once for all projects. With under,
     only the projects that folder covers are checked, so no other project's git is run. Every root must pass refusal() first
-    (the home check only without it): stderr gets one "retro-scan: refused <slug>: <word>" line per refused root."""
+    (the home check only without it): stderr gets one "retro-scan: refused <slug>: <word>" line per refused root, the first
+    MAX_SKIP_LINES of them (print_skip_report counts the rest)."""
     sessions = list(main_sessions(scan_floor()))
     wanted = scope(under) if under else None
     found = discover(sessions)
@@ -1462,7 +1463,8 @@ def due(under=None):
             continue
         word = refusal(root, home, roots, check_home=wanted is None)
         if word:
-            print(f"retro-scan: refused {slug_of(root)}: {word}", file=sys.stderr)
+            if sum(1 for s in skipped if s["reason"] == "refused") < MAX_SKIP_LINES:
+                print(f"retro-scan: refused {slug_of(root)}: {word}", file=sys.stderr)
             skipped.append({"project": root, "reason": "refused"})
             continue
         row, reason = due_row(root, sessions)
@@ -1474,14 +1476,17 @@ def due(under=None):
 
 
 def print_skip_report(rows, skipped):
-    """stderr: at most MAX_SKIP_LINES "<slug>: <word>" lines for projects not due (refused ones were named by due()), then
-    "and <k> more", then one summary. Slugs and fixed words only, never a path."""
-    shown = [s for s in skipped if s["reason"] != "refused"]
-    for item in shown[:MAX_SKIP_LINES]:
-        print(f"retro-scan: skipped {slug_of(item['project'])}: {item['reason']}", file=sys.stderr)
-    if len(shown) > MAX_SKIP_LINES:
-        print(f"retro-scan: and {len(shown) - MAX_SKIP_LINES} more", file=sys.stderr)
+    """stderr: with the refused lines due() printed, at most MAX_SKIP_LINES per-project lines in all: "<slug>: <word>" for
+    projects not due, then "and <k> more", then one summary. Slugs and fixed words only, never a path."""
     count = lambda word: sum(1 for s in skipped if s["reason"] == word)  # noqa: E731
+    named = min(count("refused"), MAX_SKIP_LINES)
+    shown = [s for s in skipped if s["reason"] != "refused"]
+    room = MAX_SKIP_LINES - named
+    for item in shown[:room]:
+        print(f"retro-scan: skipped {slug_of(item['project'])}: {item['reason']}", file=sys.stderr)
+    unnamed = count("refused") - named + max(0, len(shown) - room)
+    if unnamed:
+        print(f"retro-scan: and {unnamed} more", file=sys.stderr)
     print(f"retro-scan: due {len(rows)} of {len(rows) + len(skipped)} (main-unchanged {count('main-unchanged')}, "
           f"sessions-below-2 {count('sessions-below-2')}, remote-error {count('remote-error')}, "
           f"refused {count('refused')})", file=sys.stderr)

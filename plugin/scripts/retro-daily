@@ -27,6 +27,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -65,6 +66,8 @@ SAFE_PROJECT = re.compile(r"[A-Za-z0-9 ._/@+-]+")
 MAX_PROJECTS_PER_DAY = 5
 LOG_LIMIT = 1_000_000  # bytes; a bigger retro.log moves to retro.log.1
 NO_ACCESS = "Operation not permitted"  # the EPERM text macOS privacy gives a process without access to a folder
+CLAIMED, EXISTS, REFUSED = "claimed", "exists", "refused"  # the three results of a claim
+CLAIM_REFUSED = "claim-refused"  # the fixed word retro-failed holds when a claim was refused
 CLAIMS = "retro-started"  # in <state>: <day>-project-<hash> is made by the day's first run of a project (the
 # SessionStart hook keeps its per-folder stamps here too and removes older days)
 
@@ -192,21 +195,23 @@ def path_hash(project):
 
 
 def claim_file(state, name):
-    """True for the first run to make <state>/retro-started/<name>. The state folder is sandbox-writable and this launcher
-    is not: a link planted as the claims folder or the stamp is refused (one log line, nothing created through it)."""
+    """CLAIMED for the first run to make <state>/retro-started/<name>, EXISTS for a later one, REFUSED when a link or
+    another error stands in the way. The state folder is sandbox-writable and this launcher is not: a link planted as the
+    claims folder or the stamp is refused (one log line, nothing created through it). REFUSED is told apart from EXISTS so
+    a planted link shows as a failure and not as "already ran today" (CWE-778)."""
     try:
         fd = os.open(safe_overlay().make_dir(state / CLAIMS), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as err:
         return claim_refused(state, err)
     try:
         os.close(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd))
-    except FileExistsError:
-        return False
+    except FileExistsError as err:  # O_EXCL also reports a planted link here, even a dangling one
+        return claim_refused(state, err) if stat.S_ISLNK(os.lstat(name, dir_fd=fd).st_mode) else EXISTS
     except OSError as err:
         return claim_refused(state, err)
     finally:
         os.close(fd)
-    return True
+    return CLAIMED
 
 
 def claim_refused(state, err):
@@ -214,12 +219,27 @@ def claim_refused(state, err):
         log_line(state / "retro.log", f"claim refused: {type(err).__name__}")
     except OSError:
         pass  # the log is as unreachable as the claims folder: the refusal still starts nothing
-    return False
+    return REFUSED
 
 
 def claim(state, day, project):
-    """True for the first run of the day for this project. Two sessions starting at once must not run it twice."""
+    """CLAIMED for the first run of the day for this project. Two sessions starting at once must not run it twice."""
     return claim_file(state, f"{day}-project-{path_hash(project)[:16]}")
+
+
+def log_slug(path):
+    """The folder name for a log line, spelled as retro-scan's slug_of spells it (keep in step), so one project reads the
+    same in the scan's lines and the launcher's. slug_map names run folders and stays as it is."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", Path(path).name)[:60]
+
+
+def drop_unsafe(due, log):
+    """The rows whose path passes safe_project(), one log line for each other row. Done before the cap and the claim, so a
+    bad path takes no daily slot and no claim (S-3, CWE-400)."""
+    for row in due:
+        if not safe_project(row["project"]):
+            log_line(log, f"skipped {log_slug(row['project'])}: bad-project")
+    return [row for row in due if safe_project(row["project"])]
 
 
 def fail(state, words):
@@ -676,17 +696,21 @@ def run_meeting(root, state, day, log):
         scans = mod.unlisted_scans(state)
         factory = [s for s in scans if is_factory_scan(s)]
         report_only = [s for s in day_scans(day_dir) if s in scans and s not in factory]
-        word = None
-        if factory and claim_meeting(state, day, "meeting"):
-            result, reason = hold_meeting(root, state, day, factory, settings, log, mod)
-            if result == "failed":
-                word = f"meeting-failed {reason}"
-        elif not factory and not (meeting / "status.json").is_file():
+        word, claims = None, []
+        if factory:
+            claims.append(claim_meeting(state, day, "meeting"))
+            if claims[-1] == CLAIMED:
+                result, reason = hold_meeting(root, state, day, factory, settings, log, mod)
+                if result == "failed":
+                    word = f"meeting-failed {reason}"
+        elif not (meeting / "status.json").is_file():
             meeting.mkdir(parents=True, exist_ok=True)
             mod.write_status(meeting, "not-held", "no-projects")
-        if report_only and claim_meeting(state, day, "meeting-report-only"):
-            hold_report_only_meeting(root, state, day, report_only, settings, log, mod)
-        return word
+        if report_only:
+            claims.append(claim_meeting(state, day, "meeting-report-only"))
+            if claims[-1] == CLAIMED:
+                hold_report_only_meeting(root, state, day, report_only, settings, log, mod)
+        return word or (CLAIM_REFUSED if REFUSED in claims else None)
     except Exception as err:  # noqa: BLE001 - one failed meeting must not stop the digest
         log_line(log, f"{type(err).__name__} while running the meeting")
         stop_running_meetings(state, day)
@@ -707,7 +731,7 @@ def stop_running_meetings(state, day):
 
 def claim_meeting(state, day, name):
     """True for the first run of the day to hold this meeting (a second launcher run holds none)."""
-    return claim_file(state, f"{day}-{name}")
+    return claim_file(state, f"{day}-{name}")  # CLAIMED, EXISTS or REFUSED
 
 
 def start_log(log):
@@ -753,23 +777,25 @@ def main():
     if problem:
         return fail(state, [problem])
     if not due:
-        log_line(log, f"nothing due (scope {slug_map([under])[under] if under else 'all'})")
+        log_line(log, f"nothing due (scope {log_slug(under) if under else 'all'})")
         # shortcut: retro-failed holds the last run's result, so a clean run for one project clears another's failure
         # (already shown at a session start); keep a line per project if that hides failures
         (state / "retro-failed").unlink(missing_ok=True)
         return 0
     today = datetime.date.today().isoformat()
     # factory first (stable), so the cap never drops one for a report-only row; report-only rows by most sessions
-    due = sorted(due, key=lambda d: (is_report_only(d), -d.get("sessions", 0) if is_report_only(d) else 0))
-    due = due[:MAX_PROJECTS_PER_DAY]
-    if not under:  # a bad path is dropped before the claim, so it does not fail every day (S-3)
-        for d in [d for d in due if not safe_project(d["project"])]:
-            log_line(log, f"skipped {slug_map([d['project']])[d['project']]}: bad-project")
-        due = [d for d in due if safe_project(d["project"])]
+    if not under:  # a bad path is dropped before the sort, the cap and the claim: no slot, no daily failure (S-3)
+        due = drop_unsafe(due, log)
         if not due:
             return 0
-    due = [d for d in due if claim(state, today, d["project"])]
-    if not due:  # another run today has these projects; its result stays in retro-failed
+    due = sorted(due, key=lambda d: (is_report_only(d), -d.get("sessions", 0) if is_report_only(d) else 0))
+    due = due[:MAX_PROJECTS_PER_DAY]
+    claims = {d["project"]: claim(state, today, d["project"]) for d in due}
+    refused = REFUSED in claims.values()
+    due = [d for d in due if claims[d["project"]] == CLAIMED]
+    if not due and refused:  # a link or error at the claims folder: say so at the next session start
+        return fail(state, [CLAIM_REFUSED])
+    if not due:  # every claim hit an existing stamp: another run today has these projects; its result stays in retro-failed
         log_line(log, "due projects already ran today")
         return 0
     day_dir = state / "retros" / today
@@ -779,7 +805,7 @@ def main():
     meeting_word = run_meeting(root, state, today, log)
     digest_word = run_digest(root, log)
     failures = [f"{word} {slugs[d['project']]}" for d, word in results if word]
-    failures += [w for w in (meeting_word, digest_word) if w]
+    failures += [w for w in (CLAIM_REFUSED if refused else None, meeting_word, digest_word) if w]
     if failures:
         return fail(state, failures)
     (state / "retro-failed").unlink(missing_ok=True)
