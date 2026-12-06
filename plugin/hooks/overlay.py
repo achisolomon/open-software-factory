@@ -152,6 +152,16 @@ def check_headless_parent(parent):
     return os.path.realpath(parent)
 
 
+def system_temp():
+    """The system temp folder (TMPDIR or the default) as a real path, refused when it is the state folder or inside it.
+    Only that rule applies here: /tmp is a link on macOS and owned by root on Linux, and mkdtemp makes a 0700 folder."""
+    temp = tempfile.gettempdir()
+    if _inside_state(temp):
+        print("retro: the temp folder is the state folder or inside it; refusing", file=sys.stderr)
+        raise OSError(errno.EINVAL, "the temp folder is refused", temp)
+    return os.path.realpath(temp)
+
+
 def _inside_state(parent):
     """True when parent is the state folder or inside it, compared by file identity on each ancestor."""
     real = Path(os.path.realpath(parent))
@@ -162,7 +172,7 @@ def _inside_state(parent):
 def headless_folder():
     """A fresh private (0700) working folder for one headless call, removed afterwards with rmdir only: rmtree is not
     safe against a link swapped in during the call. HeadlessFolderError if something is left in it."""
-    parent = check_headless_parent(HEADLESS_PARENT if HEADLESS_PARENT is not None else tempfile.gettempdir())
+    parent = check_headless_parent(HEADLESS_PARENT) if HEADLESS_PARENT is not None else system_temp()
     folder = tempfile.mkdtemp(prefix="sf-retro-", dir=parent)
     try:
         yield Path(folder)
