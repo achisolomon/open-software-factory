@@ -59,9 +59,13 @@ def assert_paths_absolute(test, argv):
             test.assertTrue(inner.startswith("//"), rule)
 
 
-def assert_prompt_paths_absolute(test, prompt):
+def assert_prompt_paths_absolute(test, prompt, given):
+    """Every token with a slash starts with one of the paths the builder was given, and each given path is named."""
+    given = [str(p) for p in given]
     for token in (t.strip("\"'[]{},.;:") for t in prompt.split() if "/" in t):
-        test.assertTrue(token.startswith("/"), token)
+        test.assertTrue(any(token.startswith(p) for p in given), token)
+    for path in given:
+        test.assertIn(path, prompt)
 
 
 class HeadlessBase(unittest.TestCase):
@@ -168,14 +172,21 @@ class PrivateFolderTests(HeadlessBase):
     def test_the_prompts_name_every_file_and_folder_by_absolute_path(self):
         scan = self.base / "scan.json"
         row = {"project": "/w/alpha", "report_only": True}
-        prompts = (self.daily.prompt_for(PLUGIN, self.state, self.run_dir, row, "alpha"),
-                   self.daily.prompt_for(PLUGIN, self.state, self.run_dir, {"project": "/w/alpha"}, "alpha"),
-                   self.daily.lead_prompt(PLUGIN, self.meeting),
-                   self.daily.report_only_prompt(PLUGIN, self.meeting, [scan]))
-        for prompt in prompts:
-            assert_prompt_paths_absolute(self, prompt)
-        with self.assertRaises(AssertionError):  # negative control: a relative path is caught
-            assert_prompt_paths_absolute(self, "Plugin root: plugin/x.")
+        agent_paths = (PLUGIN, self.state, self.run_dir, "/w/alpha")
+        prompts = ((self.daily.prompt_for(PLUGIN, self.state, self.run_dir, row, "alpha"), agent_paths),
+                   (self.daily.prompt_for(PLUGIN, self.state, self.run_dir, {"project": "/w/alpha"}, "alpha"), agent_paths),
+                   (self.daily.lead_prompt(PLUGIN, self.meeting), (PLUGIN, self.meeting)),
+                   (self.daily.report_only_prompt(PLUGIN, self.meeting, [scan]), (PLUGIN, self.meeting, scan)))
+        for prompt, given in prompts:
+            assert_prompt_paths_absolute(self, prompt, given)
+
+    def test_the_prompt_check_fails_on_a_relative_path_or_a_bare_folder_token(self):
+        given = (PLUGIN, self.meeting)
+        for bad in ("runs/day.jsonl", "plugin/", f"{PLUGIN}/x.jsonl runs/day.jsonl"):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                assert_prompt_paths_absolute(self, f"Plugin root: {PLUGIN}. Folder: {self.meeting}/. Also {bad}", given)
+        with self.assertRaises(AssertionError):  # a given path the prompt never names
+            assert_prompt_paths_absolute(self, f"Plugin root: {PLUGIN}.", given)
 
     def test_every_call_limits_git_to_the_private_folder_and_refuses_bare_repos_by_default(self):
         stray = {"GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_2": "core.sshCommand", "GIT_DIR": "/x", "GIT_WORK_TREE": "/y"}
@@ -245,6 +256,24 @@ class MainEndToEndTests(HeadlessBase):
         self.assertEqual(self.failed(), "meeting-failed lead-failed\n")
 
 
+class HoldMeetingRefusedFolderTests(HeadlessBase):
+    def test_a_refused_folder_in_a_role_call_rejects_the_role_and_fails_the_meeting(self):
+        mod = mock.MagicMock()
+        mod.MEETING_DIR = "meeting"
+        mod.prepare.return_value = {"heard": ["architect"]}
+        meeting = self.state / "retros" / "2026-12-06" / "meeting"
+        (meeting / "inputs").mkdir(parents=True)
+        (meeting / "inputs" / "architect.json").write_text("{}")
+        plant(self.parent, ".mcp.json")
+        settings = dict(self.daily.MEETING_DEFAULTS)
+        with mock.patch.object(self.daily.subprocess, "run", side_effect=self.fake_run):
+            result = self.daily.hold_meeting(PLUGIN, self.state, "2026-12-06", [], settings, self.log, mod)
+        self.assertEqual(self.calls, [])
+        mod.reject.assert_called_once_with(meeting, "architect", "error")
+        mod.write_status.assert_called_with(meeting, "failed", "lead-failed")
+        self.assertEqual(result, ("failed", "lead-failed"))
+
+
 class PlantedStartTests(HeadlessBase):
     def test_a_planted_file_in_the_parent_refuses_the_start_for_every_kind(self):
         for name, kind_of_entry in PLANTS:
@@ -307,6 +336,13 @@ class CleanupTests(HeadlessBase):
         self.assertEqual([p.name for p in left.iterdir()], ["left.txt"])
         self.assertEqual(self.start("role"), (None, "error"))
 
+    def test_a_settings_file_planted_in_the_folder_itself_fails_the_run_as_cwd_not_empty(self):
+        self.during = lambda cwd: plant(cwd, ".mcp.json")
+        self.assertEqual(self.start("agent"), "cwd-not-empty")  # the leftover wins over cwd-planted-after
+        self.assertIn("retro: headless run failed: cwd-not-empty\n", self.log_text())
+        (left,) = self.parent.iterdir()
+        self.assertEqual([p.name for p in left.iterdir()], [".mcp.json"])
+
     def test_a_parent_that_is_a_link_is_refused(self):
         real = self.base / "real"
         real.mkdir()
@@ -356,6 +392,17 @@ class PlantedFolderTests(unittest.TestCase):
                 plant(self.home, name)
                 self.assertEqual(self.found(), [name])
                 (self.home / name).unlink()
+
+    def test_a_name_that_cannot_be_looked_up_is_reported_fail_closed(self):
+        real_lstat = os.lstat
+
+        def deny_memory_file(path, *args, **kw):
+            if Path(path).name == "CLAUDE.md":
+                raise PermissionError(13, "denied", str(path))
+            return real_lstat(path, *args, **kw)
+
+        with mock.patch.object(os, "lstat", side_effect=deny_memory_file):
+            self.assertEqual(self.found(), ["CLAUDE.md"])
 
     def test_a_link_named_claude_in_another_ancestor_is_reported_and_not_followed(self):
         (self.base / ".claude").symlink_to(self.base / "nowhere")  # dangling: following it would find nothing
