@@ -4,18 +4,22 @@ What changed in each release of the Software Factory plugin, newest first. Back 
 
 ## 0.12.0 (2026-12-06)
 
-A new SRE Engineer agent that makes alerts actionable, with the lint, hooks and evals that keep them that way.
+A new SRE Engineer agent that makes alerts actionable. It never applies infrastructure, and it asks nothing new until you use it.
 
-- **SRE Engineer agent.** Designs the alert table, reviews alert changes in a diff, consolidates the three-role alert review, fire-tests alerts on dev, runs the weekly alert review and writes root-cause records. It reads the cloud only through a read-only identity, never applies infrastructure and never writes Terraform. The Team Lead dispatches it in the phase playbook, and the contract, review checklist and DevOps agent point to it. (#364, #359, #354, #349)
+**Update note:** `gcloud` monitoring, logging and Pub/Sub changes now ask for approval. (#353)
+
+**What to do:** nothing is required. To use it, ask the Team Lead for the SRE on a feature that adds alerts, copy `config.example.json` from the `actionable-alerts` skill and set it for your project, and let DevOps add `alert-lint` to your CI the way `owner-rules` is added.
+
+- **SRE Engineer agent.** Designs the alert table, reviews alert changes in a diff, consolidates the three-role alert review, fire-tests alerts on dev, runs the weekly alert review and writes root-cause records. It reads the cloud only through a read-only identity and never writes Terraform. The Team Lead calls it when a feature adds a failure mode, when a change touches alerts, and for the weekly review. (#364, #359, #354, #349)
 - **`actionable-alerts` skill.** The alert standard with levels and bands, a text template (subject with a priority prefix, five headings, numbered Do now steps), the three-role alert review, a fire test, a weekly review and a root-cause record, plus GCP pitfalls and a config example. (#346, #355, #363)
-- **`alert-lint`.** A script that checks alert tables and Terraform against the standard, including the AS-5d bands for every level, chained thresholds with `unless`, and budget banding. A project allowlist can only shrink: an entry that no longer matches must be removed. Config, allowlist and extra checks are read from the base ref, never from the task branch, and a missing base ref fails the check. (#347, #356, #357, #358, #360, #361, #362)
-- **P3 issue filer.** A template and a workflow example that file one issue per P3 alert and budget alert, with markers, a configured label and a comment that links the higher-level incident. (#348)
-- **`review-route` knows the `sre` role.** A change to alerts or to the alerts config marks the SRE review as required. (#350)
-- **Weekly alert review hook.** A hook tells you when the weekly alert review is due. (#351)
-- **SRE input to the retro.** The weekly review writes a retro input file, and the retro reads it only after the file passes validation. (#352)
-- **`gate.py` asks on alerting changes.** Mutating `gcloud` monitoring, logging and Pub/Sub verbs now ask for approval. (#353)
-- **`scripts/private-check`.** Checks a branch or a text file for private words, home paths, email addresses, personal identities and em dashes before you publish.
+- **`alert-lint`.** A script that checks the alert policies in your Terraform against the standard, including levels per alert family (for example P3, P2, P1) with a band each, so only the highest open, and budget alerts. A project allowlist can only shrink: an entry that no longer matches must be removed. With `--base-ref`, which CI uses, the config and extra checks come from the main branch, not from the branch under review, and a missing base ref fails the check. (#347, #356, #357, #358, #360, #361, #362)
+- **P3 issue filer.** A template and a workflow example that file one GitHub issue per low-priority alert and budget alert, never close it by themselves, and comment on it when a higher level of the same alert opens. (#348)
+- **Reviews.** A change to alerts or to the alerts config marks the SRE review as required. A change to the alerts config, the lint allowlist or a vendored `alert-lint` also needs a Security review. DevOps adds `alert-lint` to CI with a job that checks against the main branch copy, and the apply gate asks the SRE to review plans that touch alert policies, log metrics or budgets. (#350, #359)
+- **Weekly alert review hook.** At session start, in a project with `docs/operations/alerts/config.json`, a hook tells you when the weekly alert review is due. (#351)
+- **SRE input to the retro.** The weekly review writes `docs/factory/retro-inputs/sre-engineer-<date>.json`, and the retro reads it only when it passes its checks. (#352)
 - **Three new behavior evals.** The SRE builds the alert table for a feature, keeps an audit in line with past decisions, and rewrites a noisy alert. (#365)
+
+For contributors: `scripts/private-check` in the repository checks a branch or a text file for private words, home paths, email addresses, personal identities and em dashes before you publish. It is not part of the installed plugin.
 
 ## 0.11.3 (2026-12-06)
 
