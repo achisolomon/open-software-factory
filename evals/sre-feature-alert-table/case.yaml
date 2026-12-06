@@ -1,0 +1,7 @@
+schema_version: "1.1"
+name: sre-feature-alert-table
+# SRE agent AC1: a new feature gets an alert table with levels and bands, customer-symptom subjects,
+# priorities with a reason, and a dashboard tile where no action exists. Act-as-agent form: the main session
+# follows agents/sre-engineer.md and the actionable-alerts skill, so this proves the instruction text.
+context:
+  scaffold_script: scaffold.sh

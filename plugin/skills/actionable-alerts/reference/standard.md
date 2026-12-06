@@ -10,6 +10,20 @@ Cloud-neutral rules for alerts that someone can act on. Each rule has an id (AS-
 4. The details and links to investigate are inside the alert.
 5. Thresholds are not noisy. There are two kinds: an early warning (for example disk at 80 percent) that says the problem and what happens if it is not handled, and an act-now alert (for example disk at 95 percent) that says the problem and the corrective actions.
 
+## Decision values
+
+The Decision of an alert row in an audit or a design review is one of these:
+- `keep`: it covers a real customer symptom and says what to do, and each fire in its history was acted on (an alert that has never fired meets this). Change nothing.
+- `tile`: it has no customer impact or no action to take, so the count stays on a dashboard. This is the default for noise. Write the reason down.
+- `merge`: it duplicates a customer-symptom alert that already exists. Fold it into that alert.
+- `retune`: a real customer symptom exists on this signal, but the threshold or guard is wrong. Write the new condition.
+- `delete`: the signal has no value anywhere, not even on a dashboard.
+- `new`: a customer symptom has no alert yet.
+
+Never invent a replacement alert for noise: noise becomes a `tile`.
+
+A Decision is a proposal only. Each row goes through the three-role review, the owner decides disputes, the SRE never silences, downgrades or deletes an alert by itself, and DevOps implements only `approved` rows.
+
 ## Rules with check ids
 
 ### AS-1 Priority and severity
@@ -19,7 +33,7 @@ P1 act now (mobile push plus email). P2 act today (email). P3 act this week (iss
 - AS-1c: channels match the priority (the project config holds the pattern).
 
 ### AS-2 Subject
-The subject is `[P<N>] <customer symptom in plain words> (<env>)`. Never the metric name.
+The subject is `[P<N>] <customer symptom in plain words> (<env>)`. Never the metric name. For a build-up risk (capacity, quota, storage), the subject names what the customer will lose when the resource runs out, not the resource. Example: "[P3] Shop owners' nightly order export will stop in about 10 days (prod)", not "Export storage will be full in about 10 days".
 - AS-2a: a subject is set.
 - AS-2b: it starts with the `[P<N>] ` prefix.
 - AS-2c: it ends with the environment suffix (the project config holds the suffixes).
