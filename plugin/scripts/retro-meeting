@@ -461,6 +461,8 @@ def assemble(day, meeting, extra_scrub=None):
         minutes.unlink(missing_ok=True)
         write_status(meeting, "failed", "scrub")
         return "failed", "scrub"
+    # A lead-only (no-roles) meeting still has clean minutes, so its commitments, outcomes and covered folders are kept:
+    # the lead's own voice is real, and leaving folders undiscussed would make the next run repeat the same day.
     now_flat = read_json(meeting / "kpis.json", {})
     for item in judged:
         if item.get("close"):

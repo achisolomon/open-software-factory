@@ -414,7 +414,15 @@ class AssembleTests(MeetingTestCase):
         self.assertEqual((mine[0]["baseline"], mine[0]["kpi"], mine[0]["expected"]), (10, "questions", "down"))
         self.assertIn((DAY, "alpha"), self.kpi_store.read_discussed())
 
-    def test_a_role_that_timed_out_or_was_rejected_makes_the_meeting_partial_and_is_listed(self):
+    def assemble_quietly(self):
+        """assemble in process; the stdout guard: it must print nothing."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = self.meet.assemble(DAY, self.meeting)
+        self.assertEqual(out.getvalue(), "")
+        return result
+
+    def test_a_role_with_a_timeout_and_a_rejected_role_leave_the_lead_alone_so_the_meeting_is_partial_with_no_roles_and_listed(self):
         self.meet.reject(self.meeting, "software-architect", "timeout")
         self.meet.validate(self.meeting, "software-developer", "not json")
         self.assertEqual(self.meet.assemble(DAY, self.meeting), ("partial", "no-roles"))
@@ -533,7 +541,35 @@ class AssembleTests(MeetingTestCase):
 
     def test_one_role_besides_the_lead_is_enough_to_not_be_no_roles(self):
         self.meet.reject(self.meeting, "software-architect", "timeout")
-        self.assertEqual(self.meet.assemble(DAY, self.meeting), ("partial", None))
+        self.assertEqual(self.assemble_quietly(), ("partial", None))
+        roles = self.roles_json()
+        self.assertEqual(self.accepted_on_disk(), {"team-lead", "software-developer"})
+        self.assertEqual(set(roles["heard"]), self.accepted_on_disk())
+        self.assertEqual(roles["not_heard"], [["software-architect", "timeout"]])
+
+    def test_nine_invited_and_seven_accepted_list_the_seven_on_disk_and_the_other_two_with_their_words(self):
+        names = ["team-lead"] + [f"role-{n}" for n in range(8)]
+        (self.meeting / "roles.json").write_text(json.dumps({"invited": names, "heard": [], "not_heard": []}))
+        for role in names[:7]:
+            self.meet.validate(self.meeting, role, json.dumps(reply()))
+        self.meet.reject(self.meeting, names[7], "timeout")
+        for stale in ("software-architect", "software-developer"):
+            (self.meeting / "replies" / f"{stale}.json").unlink()
+        self.assertEqual(self.assemble_quietly(), ("partial", None))
+        roles = self.roles_json()
+        self.assertEqual(len(self.accepted_on_disk()), 7)
+        self.assertEqual(set(roles["heard"]), self.accepted_on_disk())
+        self.assertEqual(sorted(roles["not_heard"]), [[names[7], "timeout"], [names[8], "no-reply"]])
+
+    def test_assemble_on_a_0_12_0_folder_with_heard_only_writes_invited_and_heard(self):
+        (self.meeting / "roles.json").write_text(json.dumps({"heard": ["team-lead", "software-developer"], "not_heard": []}))
+        for stale in ("software-architect",):
+            (self.meeting / "replies" / f"{stale}.json").unlink()
+        self.assertEqual(self.assemble_quietly(), ("done", None))
+        roles = self.roles_json()
+        self.assertEqual(roles["invited"], ["team-lead", "software-developer"])
+        self.assertEqual(set(roles["heard"]), {"team-lead", "software-developer"})
+        self.assertEqual(roles["not_heard"], [])
 
     def test_assemble_twice_gives_the_same_roles_json_and_commitment_rows(self):
         self.prepare(max_roles=1)
