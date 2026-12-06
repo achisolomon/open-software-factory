@@ -5,7 +5,8 @@ when the session ends.
                              keep .software-factory-tmp out of git, and delete folders crashed sessions left behind.
                              It creates no folder: a session that never needs scratch leaves the project untouched.
   python3 scratch.py end     SessionEnd: delete this session's folder (and .software-factory-tmp once it is empty),
-                             except a worktree with uncommitted changes, which is kept and named in one line.
+                             except a worktree with uncommitted changes, or a folder it cannot fully check, which is
+                             kept and named in one line.
 
 A linked .software-factory-tmp or session folder is never entered. Folders are judged by the newest mtime inside.
 
@@ -16,11 +17,10 @@ import json
 import os
 from pathlib import Path
 import shlex
-import shutil
 import subprocess
 import sys
 
-from worktree_safety import explain, printable, real_folder, remove_session_folder, sweep_stale
+from worktree_safety import explain, folder_fd, printable, remove_session_folder, sweep_stale
 
 IGNORE = ".software-factory-tmp/"
 
@@ -34,8 +34,16 @@ def scratch_paths(payload):
 
 def remove_if_empty(base):
     # .gitignore is what 0.7.3 and 0.7.4 wrote there; nothing else is left once the session folders are gone
-    if real_folder(base) and {p.name for p in base.iterdir()} <= {".gitignore"}:
-        shutil.rmtree(base, ignore_errors=True)
+    try:
+        with folder_fd(base) as fd:
+            names = os.listdir(fd)
+            if set(names) - {".gitignore"}:
+                return
+            for name in names:
+                os.unlink(name, dir_fd=fd)
+        os.rmdir(base)
+    except OSError:
+        pass  # missing, a link, or filled in meanwhile
 
 
 def ignore_in_git(project):
@@ -56,22 +64,25 @@ def start(payload):
     project, base, folder = scratch_paths(payload)
     if folder is None:
         return
-    sweep_stale(base, project, folder)
-    remove_if_empty(base)
     ignore_in_git(project)
     env_file = os.environ.get("CLAUDE_ENV_FILE")
     if env_file:
         with open(env_file, "a") as f:
             f.write(f"export FACTORY_TMP={shlex.quote(str(folder))}\n")
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": (
-        f"Scratch folder for this session: {folder} (also $FACTORY_TMP in Bash). It does not exist until you "
-        f"need it: create it then (mkdir -p \"$FACTORY_TMP\"). Put every scratch file, export, fake HOME and "
-        f"throwaway worktree there, never outside the project; it is deleted when the session ends.")}}))
+    try:  # the export above and the context below must survive a sweep that fails or runs long
+        sweep_stale(base, project, folder)
+        remove_if_empty(base)
+    finally:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": (
+            f"Scratch folder for this session: {folder} (also $FACTORY_TMP in Bash). It does not exist until you "
+            f"need it: create it then (mkdir -p \"$FACTORY_TMP\"). Put every scratch file, export, fake HOME and "
+            f"throwaway worktree there, never outside the project; it is deleted when the session ends, except "
+            f"a worktree with uncommitted changes, which is kept and named.")}}))
 
 
 def end(payload):
     project, base, folder = scratch_paths(payload)
-    if folder is not None and real_folder(base) and real_folder(folder):
+    if folder is not None:
         for path, reason in remove_session_folder(folder, project):
             print(printable(f"scratch: kept {path}, {explain(reason)}"))
     remove_if_empty(base)
