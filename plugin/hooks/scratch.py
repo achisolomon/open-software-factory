@@ -5,7 +5,7 @@ when the session ends.
                              keep .software-factory-tmp out of git, and delete folders crashed sessions left behind.
                              It creates no folder: a session that never needs scratch leaves the project untouched.
   python3 scratch.py end     SessionEnd: delete this session's folder (and .software-factory-tmp once it is empty),
-                             except a worktree with uncommitted changes, or a folder it cannot fully check, which is
+                             except a git folder with uncommitted changes, or a folder it cannot fully check, which is
                              kept and named in one line.
 
 A linked .software-factory-tmp or session folder is never entered. Folders are judged by the newest mtime inside.
@@ -77,7 +77,7 @@ def start(payload):
             f"Scratch folder for this session: {folder} (also $FACTORY_TMP in Bash). It does not exist until you "
             f"need it: create it then (mkdir -p \"$FACTORY_TMP\"). Put every scratch file, export, fake HOME and "
             f"throwaway worktree there, never outside the project; it is deleted when the session ends, except "
-            f"a worktree with uncommitted changes, which is kept and named.")}}))
+            f"a git folder with uncommitted changes, or a folder it cannot fully check, which is kept and named.")}}))
 
 
 def end(payload):

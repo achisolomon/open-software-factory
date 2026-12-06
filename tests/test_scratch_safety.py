@@ -1,6 +1,7 @@
 """The session scratch hook never follows a link out of the project and never deletes uncommitted work (T-C02)."""
 
 from contextlib import redirect_stdout
+import errno
 import io
 import json
 import os
@@ -310,6 +311,85 @@ class ScratchSafetyTests(WorktreeFixture):
         self.assertFalse((self.session / "loose.txt").exists())
         self.assertEqual(len(result.stdout.splitlines()), 1)
         self.assertIn(f"scratch: kept {clone}, uncommitted", result.stdout)
+
+    def test_end_keeps_a_session_folder_that_is_itself_a_dirty_worktree(self):
+        git("worktree", "add", "-q", "--detach", str(self.session), "HEAD", cwd=self.repo)
+        self.make_dirty(self.session)
+        result = self.run_hook("end")
+        self.assertEqual((self.session / "app.txt").read_text(), "changed\n")
+        self.assertTrue((self.session / ".git").exists())
+        self.assertEqual(result.stdout.splitlines(), [f"scratch: kept {self.session}, uncommitted changes"])
+
+    def test_end_keeps_a_session_folder_that_is_itself_a_dirty_repository(self):
+        self.session.mkdir(parents=True)
+        git("init", "-q", cwd=self.session)
+        (self.session / "notes.txt").write_text("keep me\n")
+        result = self.run_hook("end")
+        self.assertEqual((self.session / "notes.txt").read_text(), "keep me\n")
+        self.assertEqual(result.stdout.splitlines(), [f"scratch: kept {self.session}, uncommitted changes"])
+
+    def test_end_keeps_a_dirty_clone_that_holds_a_kept_worktree(self):
+        clone = self.clone_into(self.session)
+        (clone / "notes.txt").write_text("keep me\n")
+        inner = self.worktree_in(clone, "wt")
+        self.make_dirty(inner)
+        result = self.run_hook("end")
+        self.assertEqual((clone / "notes.txt").read_text(), "keep me\n")
+        self.assertTrue((clone / ".git").exists())
+        self.assertEqual((inner / "app.txt").read_text(), "changed\n")
+        self.assertIn(f"scratch: kept {clone}, uncommitted changes", result.stdout.splitlines())
+
+    def test_end_with_a_past_deadline_deletes_nothing_and_names_the_folder(self):
+        (self.session).mkdir(parents=True)
+        (self.session / "loose.txt").write_text("x")
+        kept = worktree_safety.remove_session_folder(self.session, self.repo, seconds=-1)
+        self.assertEqual(kept, [(self.session, worktree_safety.TIMEOUT)])
+        self.assertTrue((self.session / "loose.txt").exists())
+
+    def test_kept_reason_hands_the_deadline_to_every_git_call(self):
+        self.worktree_in(self.session)
+        with spied_git_runs() as recorded:
+            self.assertIsNone(worktree_safety.kept_reason(self.session, time.monotonic() + 2))
+        self.assertTrue(recorded)
+        self.assertTrue(all(kwargs["timeout"] <= 2 for _, kwargs in recorded))
+
+    def test_remove_worktree_hands_its_deadline_to_the_keep_check(self):
+        deadline = time.monotonic() + 2
+        with mock.patch.object(worktree_safety, "kept_reason", return_value=worktree_safety.TIMEOUT) as judged:
+            removed, reason = worktree_safety.remove_worktree(self.session, self.repo, deadline=deadline)
+        judged.assert_called_once_with(self.session, deadline)
+        self.assertEqual((removed, reason), (False, worktree_safety.TIMEOUT))
+
+    def test_a_folder_too_deep_to_check_is_kept_by_the_sweep(self):
+        stale = self.stale_folder()
+        age(stale)
+        with mock.patch.object(worktree_safety, "sweep_folder", side_effect=RecursionError):
+            kept = worktree_safety.sweep_stale(self.tmp_base, self.repo, self.session)
+        self.assertEqual(kept, [(stale, "too deep to check")])
+
+    def test_a_session_folder_too_deep_to_check_is_kept_by_end(self):
+        self.session.mkdir(parents=True)
+        with mock.patch.object(worktree_safety, "worktrees_inside", side_effect=RecursionError):
+            kept = worktree_safety.remove_session_folder(self.session, self.repo)
+        self.assertEqual(kept, [(self.session, "too deep to check")])
+        self.assertTrue(self.session.exists())
+
+    def test_describe_names_a_recursion_error_and_an_os_error(self):
+        self.assertEqual(worktree_safety.describe(RecursionError()), "too deep to check")
+        self.assertEqual(worktree_safety.describe(OSError(errno.ENOENT, "gone")), "gone")
+
+    def test_git_output_that_is_not_utf8_is_kept_not_a_crash(self):
+        result = worktree_safety.git(["-c", "alias.bad=!printf '\\377'", "bad"])
+        self.assertEqual(result.stdout, "\udcff")
+        self.assertEqual(worktree_safety.printable(result.stdout), "\\udcff")
+
+    def test_the_kept_sentence_is_the_same_in_the_contract_and_the_start_context(self):
+        sentence = "except a git folder with uncommitted changes, or a folder it cannot fully check, which is kept and named"
+        self.assertIn(sentence, (ROOT / "plugin" / "reference" / "handoff-contract.md").read_text(encoding="utf-8"))
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(self.repo)}), redirect_stdout(output):
+            scratch.start({"session_id": SESSION})
+        self.assertIn(sentence, json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"])
 
     def test_end_removes_a_clean_unregistered_clone(self):
         clone = self.clone_into(self.session)
