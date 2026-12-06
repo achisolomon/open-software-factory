@@ -107,6 +107,8 @@ class StoreTests(unittest.TestCase):
         self.add_row(until="2026-12-08T00:00:00+00:00")
         key = self.store.project_key("/work/Alpha")
         utc = datetime.timezone.utc
+        self.assertTrue(self.store.has_recent_week(key, datetime.datetime(2026, 12, 11, tzinfo=utc)))  # 3 days
+        self.assertTrue(self.store.has_recent_week(key, datetime.datetime(2026, 12, 14, tzinfo=utc)))  # 6 days
         self.assertTrue(self.store.has_recent_week(key, datetime.datetime(2026, 12, 14, 23, 59, tzinfo=utc)))
         self.assertFalse(self.store.has_recent_week(key, datetime.datetime(2026, 12, 15, tzinfo=utc)))  # exactly 7 days
         self.assertFalse(self.store.has_recent_week(key, datetime.datetime(2026, 12, 20, tzinfo=utc)))
