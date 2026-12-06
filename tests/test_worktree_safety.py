@@ -328,6 +328,16 @@ class NestedWorktreeTests(WorktreeFixture):
         self.assertEqual((roots, problem), ([parent / "odd"], None))
         self.assertTrue(worktree_safety.kept_reason(parent))
 
+    def test_upper_case_git_folder_is_pruned_and_its_files_are_not_counted(self):
+        parent = self.scratch / "tmpabc"
+        git_folder = parent / "odd" / ".GIT"
+        git_folder.mkdir(parents=True)
+        for number in range(10):
+            (git_folder / f"object-{number}").write_text("x")
+        with mock.patch.object(worktree_safety, "WALK_ENTRY_LIMIT", 5):
+            roots, problem = worktree_safety.git_roots(parent)
+        self.assertEqual((roots, problem), ([parent / "odd"], None))
+
     def test_unreadable_subfolder_keeps_the_folder(self):
         parent = self.scratch / "tmpabc"
         (parent / "locked").mkdir(parents=True)
@@ -355,6 +365,25 @@ class RemoveWorktreeTests(WorktreeFixture):
         self.assertFalse(wt.exists())
         removal = [argv for argv, _ in recorded if "remove" in argv][0]
         self.assertNotIn("--force", removal)
+
+    def refused_removal(self, stderr):
+        wt = self.add_worktree("t-014")
+        real_git = worktree_safety.git
+        refusal = subprocess.CompletedProcess([], 128, "", stderr)
+
+        def git_refusing_removal(args, **kwargs):
+            return refusal if "remove" in args else real_git(args, **kwargs)
+
+        with mock.patch.object(worktree_safety, "git", git_refusing_removal):
+            return worktree_safety.remove_worktree(wt, self.common)
+
+    def test_refused_removal_names_only_the_first_line_of_git_stderr(self):
+        result = self.refused_removal("fatal: is locked\nhint: second line\n")
+        self.assertEqual(result, (False, "git worktree remove failed: fatal: is locked"))
+
+    def test_refused_removal_without_a_message_still_has_a_reason(self):
+        result = self.refused_removal("")
+        self.assertEqual(result, (False, "git worktree remove failed: no message"))
 
     def test_discard_changes_runs_git_with_force(self):
         wt = self.add_worktree("t-014")
