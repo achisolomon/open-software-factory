@@ -132,13 +132,18 @@ class DiscoverTests(unittest.TestCase):
         (folder / "docs" / "factory" / "status.md").write_text("# Status\n")
         return str(folder)
 
+    def git_folder(self, folder):
+        (Path(folder) / ".git").mkdir()
+        (Path(folder) / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        return folder
+
     def edit(self, call_id, file_path, t, cwd):
         return {"type": "assistant", "timestamp": iso(t), "cwd": cwd, "message": {"content": [
             {"type": "tool_use", "id": call_id, "name": "Edit", "input": {"file_path": file_path}}]}}
 
     def test_a_parent_folder_session_counts_for_the_project_it_worked_in_most(self):
         work, repo = str(self.f.base / "work"), str(self.f.repo)
-        other = self.factory("work", "group", "other")
+        other = self.git_folder(self.factory("work", "group", "other"))
         rows = [user("start", NOW - 90, work), self.edit("e1", repo + "/README.md", NOW - 80, work),
                 self.edit("e2", other + "/a.py", NOW - 70, work), self.edit("e3", other + "/b.py", NOW - 60, work),
                 bash("b1", f'git -C "{other}" status', NOW - 50, work),
@@ -195,7 +200,7 @@ class DiscoverTests(unittest.TestCase):
 
     def test_an_even_split_between_two_projects_counts_for_neither(self):
         work, repo = str(self.f.base / "work"), str(self.f.repo)
-        other = self.factory("work", "other")
+        other = self.git_folder(self.factory("work", "other"))
         rows = [user("go", NOW - 60, work)]
         rows += [self.edit(f"e{k}", f"{(repo, other)[k % 2]}/f{k}", NOW - 50 + k, work) for k in range(6)]
         self.f.session(work, rows)
@@ -650,6 +655,8 @@ class RobustnessTests(unittest.TestCase):
         other = work / "other"
         (other / "docs" / "factory").mkdir(parents=True)
         (other / "docs" / "factory" / "status.md").write_text("# Status\n")
+        (other / ".git").mkdir()
+        (other / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         for repo in (self.repo, str(other)):
             self.f.session(repo, [user("a", NOW - 100, repo)])
             self.f.session(repo, [user("b", NOW - 50, repo)])
@@ -1071,6 +1078,8 @@ class PlainRepoTests(unittest.TestCase):
         inner = self.web / "tools" / "app"
         (inner / "docs" / "factory").mkdir(parents=True)
         (inner / "docs" / "factory" / "status.md").write_text("# Status\n")
+        (inner / ".git").mkdir()
+        (inner / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         self.session(inner)
         self.session(inner)
         self.session(self.web)
@@ -1292,11 +1301,11 @@ class UnscopedDueTests(unittest.TestCase):
             self.f.session(str(folder), [user("go", NOW - 60, str(folder))])
         return str(folder)
 
-    def due(self):
+    def due(self, under=None):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                 mock.patch.object(self.scan, "remote_main", return_value=("abc", None)):
-            rows, _skipped = self.scan.due()
+            rows, _skipped = self.scan.due(under)
         self.assertEqual(out.getvalue(), "")
         return sorted(r["project"] for r in rows), err.getvalue()
 
@@ -1322,9 +1331,8 @@ class UnscopedDueTests(unittest.TestCase):
         self.project(self.base / "work" / "acme-pointer", git="pointer")
         self.project(self.base / "work" / "acme-link", git="link")
         projects, err = self.due()
-        self.assertEqual(projects, [kept])
-        self.assertIn("retro-scan: refused acme-pointer: git-not-a-folder\n", err)
-        self.assertIn("retro-scan: refused acme-link: git-not-a-folder\n", err)
+        self.assertEqual(projects, [kept])  # a pointer or link is no factory root, so it is never discovered
+        self.assertEqual(err, "")
 
     def test_home_and_folders_above_or_outside_it_are_refused(self):
         home = self.base / "work"
@@ -1342,8 +1350,31 @@ class UnscopedDueTests(unittest.TestCase):
         (shop / "src").mkdir(parents=True)
         (shop / ".git").write_text(f"gitdir: {self.base}/gitdirs/shop\n")  # a folder not called .git
         (suite / "other").mkdir()
+        (suite / ".git").mkdir()
+        (suite / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         self.assertEqual(self.scan.project_root(str(suite / "other")), str(suite))
         self.assertIsNone(self.scan.project_root(str(shop / "src")))
+
+    def test_a_planted_ancestor_with_a_git_pointer_file_is_no_factory_root_scoped_or_not(self):
+        ancestor = self.base / "planted"
+        (ancestor / "docs" / "factory").mkdir(parents=True)
+        (ancestor / "docs" / "factory" / "status.md").write_text("# Status\n")
+        (ancestor / ".git").write_text("gitdir: ../elsewhere\n")
+        sub = ancestor / "plain" / "deep"
+        sub.mkdir(parents=True)
+        for _ in range(2):
+            self.f.session(str(sub), [user("go", NOW - 60, str(sub))])
+        self.assertIsNone(self.scan.project_root(str(sub)))
+        self.assertEqual(self.due(str(sub))[0], [])
+        self.assertEqual(self.due()[0], [])
+
+    def test_a_scoped_root_that_spans_repos_is_refused(self):
+        suite = self.base / "work" / "suite"
+        self.project(suite)
+        (suite / "libs" / "acme-shop" / ".git").mkdir(parents=True)
+        projects, err = self.due(str(suite))
+        self.assertEqual(projects, [])
+        self.assertIn("retro-scan: refused suite: spans-repos\n", err)
 
     def test_a_symlinked_home_and_its_target_both_count_as_home(self):
         real, link = self.base / "home-real", self.base / "home-link"

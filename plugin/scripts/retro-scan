@@ -248,11 +248,20 @@ def project_root(cwd):
         main = verified_main_checkout(folder, home)
         if main and is_factory(main):
             return str(main)
-        if is_factory(folder):
+        if is_factory(folder) and (main or real_git_folder(folder)):  # a planted status.md + .git pointer is no factory
             return str(folder)
         if os.path.lexists(folder / ".git"):  # a repo that is no factory project: its session is not an ancestor's
             return None
     return None
+
+
+def real_git_folder(folder):
+    """True when folder/.git is a real folder (not a link or a pointer file) that holds HEAD."""
+    git = Path(folder) / ".git"
+    try:
+        return stat.S_ISDIR(os.lstat(git).st_mode) and os.path.isfile(git / "HEAD")
+    except OSError:
+        return False
 
 
 def all_projects():
@@ -1417,17 +1426,12 @@ def due_row(root, sessions):
     return ({"project": root, "sha": sha, "since": iso(since), "sessions": n} if n >= 2 else None), None
 
 
-def refusal(root, home, roots):
-    """The fixed word for why an unscoped run must not use this root, or None. The root must sit strictly inside home
-    (anything else is "home-or-above"), hold a real .git folder with HEAD, and span no other repo below it."""
-    if overlay.is_home_or_above(Path(root), home) or not overlay.is_below_home(root, home):
+def refusal(root, home, roots, check_home=True):
+    """The fixed word for why a run must not use this root, or None. The root must hold a real .git folder with HEAD and
+    span no other repo below it; with check_home it must also sit strictly inside home (else "home-or-above")."""
+    if check_home and (overlay.is_home_or_above(Path(root), home) or not overlay.is_below_home(root, home)):
         return "home-or-above"
-    git = Path(root) / ".git"
-    try:
-        real_git_folder = stat.S_ISDIR(os.lstat(git).st_mode) and os.path.isfile(git / "HEAD")
-    except OSError:
-        real_git_folder = False
-    if not real_git_folder:
+    if not real_git_folder(root):
         return "git-not-a-folder"
     # shortcut: hidden folders, node_modules, .git files (submodules) and repos deeper than BELOW_DEPTH are not counted;
     # add them if a planted one ever matters
@@ -1438,8 +1442,8 @@ def refusal(root, home, roots):
 
 def due(under=None):
     """(projects due for a retro, projects skipped with a reason). Scans transcripts once for all projects. With under,
-    only the projects that folder covers are checked, so no other project's git is run. Without it, a root must pass
-    refusal() first: stderr gets one "retro-scan: refused <slug>: <word>" line per refused root."""
+    only the projects that folder covers are checked, so no other project's git is run. Every root must pass refusal() first
+    (the home check only without it): stderr gets one "retro-scan: refused <slug>: <word>" line per refused root."""
     sessions = list(main_sessions(scan_floor()))
     wanted = scope(under) if under else None
     found = discover(sessions)
@@ -1449,7 +1453,7 @@ def due(under=None):
         root = p["project"]
         if wanted is not None and root not in wanted:
             continue
-        word = None if wanted is not None else refusal(root, home, roots)
+        word = refusal(root, home, roots, check_home=wanted is None)
         if word:
             print(f"retro-scan: refused {re.sub(r'[^A-Za-z0-9._-]', '_', Path(root).name)[:60]}: {word}", file=sys.stderr)
             continue
