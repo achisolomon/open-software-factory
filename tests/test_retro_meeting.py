@@ -1,7 +1,9 @@
 """RT-017a: the daily retro meeting rules (retro-meeting) and the meeting stream of kpi_store. No model is started."""
+import contextlib
 import datetime
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -118,7 +120,10 @@ class ScopedNameTests(MeetingTestCase):
 
     def test_scoped_and_bare_rows_of_two_scans_make_one_invited_role_with_summed_dispatch(self):
         paths = self.scoped_scans({"software-factory:software-developer": 3}, {"software-developer": 2})
-        out = self.meet.prepare(DAY, paths, self.root, self.meeting, today=TODAY)
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            out = self.meet.prepare(DAY, paths, self.root, self.meeting, today=TODAY)
+        self.assertEqual(printed.getvalue(), "")
         self.assertEqual(out["heard"], ["team-lead", "software-developer"])
         self.assertEqual(self.input_of("software-developer")["dispatch"]["n"], 5)
         self.assertEqual(json.loads((self.meeting / "roles.json").read_text())["heard"], ["team-lead", "software-developer"])
