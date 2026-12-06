@@ -178,6 +178,21 @@ class RetroDailyTests(unittest.TestCase):
         self.assertEqual(self.daily.claim_meeting(self.state, "2026-12-06", "meeting"), self.daily.REFUSED)
         self.assertFalse(target.exists())
 
+    def test_a_stamp_removed_after_o_excl_failed_is_refused_not_a_crash(self):  # RF-07 Security F-3, CWE-367
+        self.state.mkdir()
+        (self.state / "retro-started").mkdir()
+        (self.state / "retro-started" / "2026-12-06-meeting").write_text("", encoding="utf-8")
+        real_lstat = os.lstat
+
+        def gone(path, *, dir_fd=None):
+            if dir_fd is not None:
+                raise FileNotFoundError(path)
+            return real_lstat(path)
+
+        with mock.patch.object(self.daily.os, "lstat", side_effect=gone):
+            self.assertEqual(self.daily.claim_meeting(self.state, "2026-12-06", "meeting"), self.daily.REFUSED)
+        self.assertEqual(self.read_log(), "retro: claim refused: FileNotFoundError\n")
+
     def test_nothing_due_end_to_end_with_a_bare_environment(self):
         env = dict(os.environ, SOFTWARE_FACTORY_HOME=str(self.state), CLAUDE_PROJECTS_DIR=str(self.base / "projects"),
                    HOME=str(self.base), PATH="/usr/bin:/bin")

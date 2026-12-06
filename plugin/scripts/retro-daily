@@ -206,7 +206,11 @@ def claim_file(state, name):
     try:
         os.close(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd))
     except FileExistsError as err:  # O_EXCL also reports a planted link here, even a dangling one
-        return claim_refused(state, err) if stat.S_ISLNK(os.lstat(name, dir_fd=fd).st_mode) else EXISTS
+        try:
+            is_link = stat.S_ISLNK(os.lstat(name, dir_fd=fd).st_mode)
+        except OSError as gone:  # the stamp was removed after O_EXCL failed (CWE-367): refuse, never crash
+            return claim_refused(state, gone)
+        return claim_refused(state, err) if is_link else EXISTS
     except OSError as err:
         return claim_refused(state, err)
     finally:
