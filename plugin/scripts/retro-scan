@@ -76,6 +76,7 @@ GH_WRITE = re.compile(
 QUOTED = re.compile(r'"[^"]*"|\'[^\']*\'')
 LIST_LIMIT = 50
 REMOTE_TIMEOUT = 20
+MAX_SKIP_LINES = 20  # per-project "not due" lines on stderr; the rest are counted in "and <k> more"
 MERGED_SUBJECT = re.compile(r"\(#\d+\)$|^Merge pull request #\d+")
 SKIPPED = set()  # transcript files that could not be read this run, reported so a bad file is visible
 BLOCKED = set()  # folders macOS privacy hid this run (EPERM), reported so the daily launcher can say why
@@ -1408,22 +1409,28 @@ def last_report_run(project):
     return max(listed_at, default=None)
 
 
+def slug_of(root):
+    """The folder name made safe for a log line (a name, never a path)."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", Path(root).name)[:60]
+
+
 def due_row(root, sessions):
-    """(row, None) for a project due for a retro, (None, reason) when its remote cannot be read, (None, None) when not due."""
-    if not is_factory(Path(root)):  # report-only: no remote check, the repo may have none; the launcher runs once a day
-        since = last_report_run(root) or time.time() - DAY
+    """(row, None) for a project due for a retro, else (None, word): remote-error, main-unchanged or sessions-below-2."""
+    def enough(since, **extra):
         n = sum(1 for _path, _cwd, r, modified in sessions if r == root and modified >= since)
-        return ({"project": root, "sha": None, "since": iso(since), "sessions": n, "report_only": True}
-                if n >= 2 else None), None
-    sha, reason = remote_main(root)
+        return (({"project": root, "sha": None, "since": iso(since), "sessions": n, **extra}, None) if n >= 2
+                else (None, "sessions-below-2"))
+
+    if not is_factory(Path(root)):  # report-only: no remote check, the repo may have none; the launcher runs once a day
+        return enough(last_report_run(root) or time.time() - DAY, report_only=True)
+    sha, _reason = remote_main(root)
     if not sha:
-        return None, reason
+        return None, "remote-error"
     last = last_retro(root)
     if last and last.get("sha") == sha:
-        return None, None
-    since = window_start(root)
-    n = sum(1 for _path, _cwd, r, modified in sessions if r == root and modified >= since)
-    return ({"project": root, "sha": sha, "since": iso(since), "sessions": n} if n >= 2 else None), None
+        return None, "main-unchanged"
+    row, word = enough(window_start(root))
+    return ({**row, "sha": sha}, None) if row else (None, word)
 
 
 def refusal(root, home, roots, check_home=True):
@@ -1443,7 +1450,8 @@ def refusal(root, home, roots, check_home=True):
 def due(under=None):
     """(projects due for a retro, projects skipped with a reason). Scans transcripts once for all projects. With under,
     only the projects that folder covers are checked, so no other project's git is run. Every root must pass refusal() first
-    (the home check only without it): stderr gets one "retro-scan: refused <slug>: <word>" line per refused root."""
+    (the home check only without it): stderr gets one "retro-scan: refused <slug>: <word>" line per refused root, the first
+    MAX_SKIP_LINES of them (print_skip_report counts the rest)."""
     sessions = list(main_sessions(scan_floor()))
     wanted = scope(under) if under else None
     found = discover(sessions)
@@ -1455,14 +1463,33 @@ def due(under=None):
             continue
         word = refusal(root, home, roots, check_home=wanted is None)
         if word:
-            print(f"retro-scan: refused {re.sub(r'[^A-Za-z0-9._-]', '_', Path(root).name)[:60]}: {word}", file=sys.stderr)
+            if sum(1 for s in skipped if s["reason"] == "refused") < MAX_SKIP_LINES:
+                print(f"retro-scan: refused {slug_of(root)}: {word}", file=sys.stderr)
+            skipped.append({"project": root, "reason": "refused"})
             continue
         row, reason = due_row(root, sessions)
-        if reason:
-            skipped.append({"project": root, "reason": reason})
-        elif row:
+        if row:
             out.append(row)
+        else:
+            skipped.append({"project": root, "reason": reason})
     return out, skipped
+
+
+def print_skip_report(rows, skipped):
+    """stderr: with the refused lines due() printed, at most MAX_SKIP_LINES per-project lines in all: "<slug>: <word>" for
+    projects not due, then "and <k> more", then one summary. Slugs and fixed words only, never a path."""
+    count = lambda word: sum(1 for s in skipped if s["reason"] == word)  # noqa: E731
+    named = min(count("refused"), MAX_SKIP_LINES)
+    shown = [s for s in skipped if s["reason"] != "refused"]
+    room = MAX_SKIP_LINES - named
+    for item in shown[:room]:
+        print(f"retro-scan: skipped {slug_of(item['project'])}: {item['reason']}", file=sys.stderr)
+    unnamed = count("refused") - named + max(0, len(shown) - room)
+    if unnamed:
+        print(f"retro-scan: and {unnamed} more", file=sys.stderr)
+    print(f"retro-scan: due {len(rows)} of {len(rows) + len(skipped)} (main-unchanged {count('main-unchanged')}, "
+          f"sessions-below-2 {count('sessions-below-2')}, remote-error {count('remote-error')}, "
+          f"refused {count('refused')})", file=sys.stderr)
 
 
 def out_problem(out):
@@ -1531,8 +1558,7 @@ def run(argv):
         result = discover()
     elif a.due:
         result, skipped = due(os.path.realpath(a.under) if a.under else None)
-        for item in skipped:  # stderr keeps stdout a plain list for the daily launcher
-            print(f"retro-scan: skipped {item['project']}: {item['reason']}", file=sys.stderr)
+        print_skip_report(result, skipped)  # stderr keeps stdout a plain list for the daily launcher
     else:
         root = os.path.realpath(a.project)
         if a.due_out and root not in {p["project"] for p in discover()}:
