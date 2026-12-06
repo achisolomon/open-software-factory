@@ -50,35 +50,35 @@ def is_day_row(record):
     return record.get("kind") != "week" and record.get("window_days") != 7
 
 
+def is_week_row(record):
+    """True for a 7-day week row. window_days must be the int 7: rows from before 0.12.1 have none."""
+    return record.get("kind") == "week" and type(record.get("window_days")) is int and record["window_days"] == 7
+
+
 def newest_per_project(records, keep):
-    """{slug: newest record by `at`} over the day rows that `keep` accepts."""
+    """{slug: (row day, newest record)} over the day rows whose day `keep` accepts. Newest means the latest day, then
+    the latest `at`."""
     newest = {}
     for record in records:
-        slug = record.get("project_slug")
-        if is_day_row(record) and keep(record) and (
-                slug not in newest or str(record.get("at")) >= str(newest[slug].get("at"))):
-            newest[slug] = record
+        slug, row_day = record.get("project_slug"), day_of(record)
+        if not (is_day_row(record) and row_day and keep(row_day)):
+            continue
+        held = newest.get(slug)
+        if held is None or (row_day, str(record.get("at"))) >= (held[0], str(held[1].get("at"))):
+            newest[slug] = (row_day, record)
     return newest
 
 
 def day_rows(records, day):
     """(groups, whys) of the day's newest daily record of each project: the store is the one source (RT-015)."""
-    return [(r["groups"], r.get("whys") or {}) for r in newest_per_project(records, lambda r: day_of(r) == day).values()]
+    return [(r["groups"], r.get("whys") or {}) for _d, r in newest_per_project(records, lambda d: d == day).values()]
 
 
 def newest_rows(records, day, lookback_days=7):
     """[(row day, record)] of each project's newest daily record that ended on or before `day`, at most
     `lookback_days` earlier. A project with none in that span is left out."""
     oldest = (datetime.date.fromisoformat(day) - datetime.timedelta(days=lookback_days)).isoformat()
-    newest = {}
-    for record in records:
-        slug, row_day = record.get("project_slug"), day_of(record)
-        if not (is_day_row(record) and row_day and oldest <= row_day <= day):
-            continue
-        held = newest.get(slug)
-        if held is None or (row_day, str(record.get("at"))) >= (held[0], str(held[1].get("at"))):
-            newest[slug] = (row_day, record)
-    return list(newest.values())
+    return list(newest_per_project(records, lambda d: oldest <= d <= day).values())
 
 
 def combine(values, how):

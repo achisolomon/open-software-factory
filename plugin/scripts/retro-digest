@@ -120,30 +120,32 @@ def pairs(records):
 
 def week_snapshots(records, day):
     """(this week's snapshot, last week's snapshot or None) from each project's newest week rows ended by `day`, or
-    None when no project has a week row."""
-    keys = {r.get("project_key") for r in records if r.get("kind") == "week"}
-    by_project = [[r for r in kpi_store.week_rows(key) if (day_of(r) or day) <= day] for key in keys]
-    newest = [rows[-1] for rows in by_project if rows]
+    None when no project has a readable week row."""
+    by_project = collections.defaultdict(list)
+    for record in sorted(records, key=lambda r: str(r.get("until"))):
+        ended = day_of(record)
+        if retro_kpi.is_week_row(record) and ended and ended <= day:
+            by_project[record.get("project_key")].append(record)
+    newest = [rows[-1] for rows in by_project.values()]
     if not newest:
         return None
-    before = [rows[-2] for rows in by_project if len(rows) > 1]
+    before = [rows[-2] for rows in by_project.values() if len(rows) > 1]
     return (snapshot(max(map(day_of, newest)), pairs(newest)),
             snapshot(max(map(day_of, before)), pairs(before)) if before else None)
 
 
 def load_periods(state, day):
     """(snapshots of earlier days oldest first, this period's snapshot), all read from kpi_store. This period is each
-    project's newest daily row up to 7 days back (`as_of` lists the older days); the earlier days are exact
-    days, so no row shows twice."""
+    project's newest daily row up to 7 days back (`as_of` lists the older days). The earlier days are exact days built
+    from the rows this period does not use, so no row shows twice and no other project's point is lost."""
     records = list(kpi_store.read())
     found = retro_kpi.newest_rows(records, day)
-    used = {d for d, _r in found}
-    days = sorted({d for r in records if retro_kpi.is_day_row(r) and (d := day_of(r)) and d < day and d not in used}
-                  )[-(CHART_POINTS - 1):]
+    unused = [r for r in records if not any(r is used for _d, used in found)]
+    days = sorted({d for r in unused if retro_kpi.is_day_row(r) and (d := day_of(r)) and d < day})[-(CHART_POINTS - 1):]
     snap = snapshot(day, pairs([r for _d, r in found]))
-    snap["as_of"] = sorted(used - {day})
+    snap["as_of"] = sorted({d for d, _r in found} - {day})
     snap["week"] = week_snapshots(records, day)
-    return [snapshot(d, day_rows(records, d)) for d in days], snap
+    return [snapshot(d, day_rows(unused, d)) for d in days], snap
 
 
 def report_texts(state, day):

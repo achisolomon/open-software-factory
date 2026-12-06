@@ -1,7 +1,7 @@
 """RT-010: the daily digest. No mail is ever sent: the headless claude call is faked."""
+import datetime
 import importlib.machinery
 import importlib.util
-import datetime
 import io
 import json
 import os
@@ -589,6 +589,13 @@ class ScorecardRowsTests(DigestTestCase):
         store = self.digest.kpi_store
         store.append(store.make_record(dict(scan(project, attention), window=window), "week"))
 
+    def put_bad_week(self):
+        """A week row whose `until` is not a date."""
+        store = self.digest.kpi_store
+        bad = store.make_record(dict(scan("/p/a", 99.0), window={"since": "x", "until": "garbage"}), "week")
+        bad["until"] = "garbage"
+        store.append(bad)
+
     def attention_cell(self, page, section="Scorecard"):
         body = page.split(f"<h2>{section}</h2>")[1]
         return re.search(r"Owner attention \(minutes\)</td><td [^>]*>([^<]*)</td><td [^>]*>([^<]*)</td>", body).groups()
@@ -611,6 +618,8 @@ class ScorecardRowsTests(DigestTestCase):
         self.assertIn("<p>1 project(s) this period.</p>", page)
         self.assertIn("<p>as of 2026-12-05</p>", page)
         self.assertEqual(self.attention_cell(page)[0], "10")
+        for label in (r"Tokens per PR", r"Time to done \(hours\)"):
+            self.assertNotRegex(page.split("<h2>Scorecard</h2>")[1], label + r"</td><td [^>]*>n/m")
         self.assertRegex(page, r"Questions asked</td><td [^>]*>2</td>")
 
     def test_a_row_older_than_the_lookback_is_not_used(self):
@@ -635,6 +644,52 @@ class ScorecardRowsTests(DigestTestCase):
     def test_no_week_row_means_no_week_section(self):
         self.put_scan("a", scan("/p/a", 10.0))
         self.assertNotIn("This week", self.page())
+
+    def test_a_row_dated_after_the_digest_day_is_never_used(self):
+        self.put_scan("a", scan("/p/a", 4.0), "2026-12-05")
+        self.put_scan("a", scan("/p/a", 9.0), "2026-12-08")
+        rows = self.digest.retro_kpi.newest_rows(list(self.digest.kpi_store.read()), "2026-12-06")
+        self.assertEqual([d for d, _r in rows], ["2026-12-05"])
+
+    def test_the_lookback_keeps_a_row_exactly_7_days_old_and_drops_one_8_days_old(self):
+        self.put_scan("a", scan("/p/a", 4.0), "2026-11-29")
+        self.put_scan("b", scan("/p/b", 5.0), "2026-11-28")
+        rows = self.digest.retro_kpi.newest_rows(list(self.digest.kpi_store.read()), "2026-12-06")
+        self.assertEqual([d for d, _r in rows], ["2026-11-29"])
+
+    def test_the_text_body_has_the_as_of_lines_and_the_week_scorecard(self):
+        self.put_scan("a", scan("/p/a", 10.0), "2026-12-05")
+        self.put_week("/p/a", 70.0, "2026-12-05")
+        _snap, _page, plain = self.digest.render(self.state, "2026-12-06")
+        lines = plain.splitlines()
+        self.assertIn("as of 2026-12-05", lines)
+        self.assertIn("This week: Attention", lines)
+        self.assertIn("  Owner attention (minutes): 70 | no earlier week | n/m", lines)
+
+    def test_a_week_row_with_an_unreadable_end_is_ignored_not_fatal(self):
+        self.put_scan("a", scan("/p/a", 10.0))
+        self.put_week("/p/a", 70.0)
+        self.put_bad_week()
+        self.assertEqual(self.attention_cell(self.page(), "This week"), ("70", "no earlier week"))
+
+    def test_a_week_row_alone_with_an_unreadable_end_gives_no_week_section(self):
+        self.put_bad_week()
+        self.assertNotIn("This week", self.page())
+
+    def test_another_projects_exact_point_stays_on_a_day_one_project_used_as_fallback(self):
+        self.put_scan("a", scan("/p/a", 4.0), "2026-12-05")
+        self.put_scan("b", scan("/p/b", 5.0), "2026-12-05")
+        self.put_scan("b", scan("/p/b", 6.0), "2026-12-06")
+        earlier, snap = self.digest.load_periods(self.state, "2026-12-06")
+        self.assertEqual([(s["day"], s["projects"]) for s in earlier], [("2026-12-05", 1)])
+        self.assertEqual(snap["as_of"], ["2026-12-05"])
+
+    def test_build_prints_only_the_digest_path_and_render_prints_nothing(self):
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.digest.render(self.state, DAY)
+            self.assertEqual(out.getvalue(), "")
+            self.digest.main(["build", "--day", DAY])
+        self.assertEqual(out.getvalue(), f"{self.state / 'digest' / DAY / 'digest.html'}\n")
 
     def test_rows_for_two_days_give_one_chart_point_per_day_and_no_repeat(self):
         self.put_scan("a", scan("/p/a", 4.0), "2026-12-04")
