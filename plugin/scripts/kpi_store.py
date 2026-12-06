@@ -13,7 +13,9 @@ Stdlib only, Python 3.9+.
 """
 
 import argparse
+import contextlib
 import datetime
+import fcntl
 import json
 import math
 from pathlib import Path
@@ -133,14 +135,28 @@ def append_meeting_row(row):
     overlay.append_text_safe(meetings_file(), json.dumps(dict(row, schema=SCHEMA), ensure_ascii=False) + "\n")
 
 
+@contextlib.contextmanager
+def meetings_lock():
+    """Hold an exclusive lock on <state>/kpi/meetings.lock around a read-check-append. The OS frees it if the process
+    dies, so a crash never blocks the rerun that completes the missing rows."""
+    with overlay.open_append_safe(meetings_file().with_suffix(".lock")) as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+
+
 def append_commitment(day, role, text, kpi, expected, baseline, carrier, overlay_id=None, horizon_days=7):
-    """Record one open commitment and return it. The id is stable: c-<day>-<role>-<n>."""
-    taken = sum(1 for r in read_meeting_rows() if r["type"] == "commitment" and r.get("day") == day and r.get("role") == role)
-    record = {"type": "commitment", "id": f"c-{day.replace('-', '')}-{role}-{taken + 1}", "day": day, "role": role,
-              "text": text, "kpi": kpi, "expected": expected, "baseline": baseline, "horizon_days": horizon_days,
-              "carrier": carrier, "overlay_id": overlay_id}
-    append_meeting_row(record)
-    return record
+    """Record one open commitment and return it; the stored row when the same day, role, KPI and text is already there.
+    The id is stable: c-<day>-<role>-<n>."""
+    with meetings_lock():
+        same = [r for r in read_meeting_rows() if r["type"] == "commitment" and r.get("day") == day and r.get("role") == role]
+        for row in same:
+            if row.get("kpi") == kpi and row.get("text") == text:
+                return row
+        record = {"type": "commitment", "id": f"c-{day.replace('-', '')}-{role}-{len(same) + 1}", "day": day, "role": role,
+                  "text": text, "kpi": kpi, "expected": expected, "baseline": baseline, "horizon_days": horizon_days,
+                  "carrier": carrier, "overlay_id": overlay_id}
+        append_meeting_row(record)
+        return record
 
 
 def read_commitments(only_open=False):
@@ -156,12 +172,19 @@ def read_commitments(only_open=False):
 
 
 def close_commitment(commitment_id, outcome):
-    append_meeting_row({"type": "close", "id": commitment_id, "outcome": outcome})
+    """Close one commitment; an id that already has a close row is left alone."""
+    with meetings_lock():
+        if any(r["type"] == "close" and r.get("id") == commitment_id for r in read_meeting_rows()):
+            return
+        append_meeting_row({"type": "close", "id": commitment_id, "outcome": outcome})
 
 
 def mark_discussed(day, slug):
-    """Note that one project's scan folder (day and slug) was covered by a meeting."""
-    append_meeting_row({"type": "discussed", "day": day, "slug": slug})
+    """Note that one project's scan folder (day and slug) was covered by a meeting; once only."""
+    with meetings_lock():
+        if (day, slug) in read_discussed():
+            return
+        append_meeting_row({"type": "discussed", "day": day, "slug": slug})
 
 
 def read_discussed():
