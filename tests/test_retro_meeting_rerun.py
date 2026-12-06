@@ -41,6 +41,8 @@ class RerunTests(base.MeetingTestCase):
         self.assertFalse([r for r in first if r["type"] == "commitment" and r["id"].endswith("-2")])
 
     def test_a_crash_after_the_commitments_then_a_rerun_gives_each_row_once_and_the_discussed_rows(self):
+        store = self.state / "kpi" / "meetings.jsonl"
+        before = store.read_bytes()
         with mock.patch.object(self.kpi_store, "mark_discussed", side_effect=RuntimeError("crash")):
             with self.assertRaises(RuntimeError):
                 self.assemble()
@@ -50,28 +52,35 @@ class RerunTests(base.MeetingTestCase):
         mine = [r["id"] for r in rows if r["type"] == "commitment" and r["day"] == DAY]
         self.assertEqual(len(mine), len(set(mine)))
         self.assertTrue(mine)
+        self.assertFalse([i for i in mine if i.endswith("-2")])
         self.assertEqual(sum(r["type"] == "discussed" for r in rows), 2)
         self.assertEqual(sum(r["type"] == "close" and r["id"] == self.old["id"] for r in rows), 1)
+        store.write_bytes(before)
+        self.assemble()
+        self.assertEqual(rows, self.rows())
 
-    def test_two_overlapping_appends_of_the_same_commitment_leave_one_row(self):
-        barrier = threading.Barrier(2)
+    def test_overlapping_appends_of_the_same_commitment_leave_one_row_each_round(self):
+        rounds, workers = 25, 4  # many rounds so a missing lock loses the race every run
+        barrier = threading.Barrier(workers)
         errors = []
 
-        def go():
+        def go(text):
             try:
                 barrier.wait(timeout=10)
-                self.kpi_store.append_commitment(DAY, "software-architect", "Cite the section", "questions", "down", 5, "brain")
+                self.kpi_store.append_commitment(DAY, "software-architect", text, "questions", "down", 5, "brain")
             except Exception as err:  # reported by the assertion below
                 errors.append(err)
 
-        threads = [threading.Thread(target=go) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=30)
+        for n in range(rounds):
+            threads = [threading.Thread(target=go, args=(f"Cite section {n}",)) for _ in range(workers)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
         self.assertEqual(errors, [])
-        self.assertEqual([r["id"] for r in self.rows() if r["day"] == DAY and r["role"] == "software-architect"
-                          and r["type"] == "commitment"], [f"c-20261205-software-architect-1"])
+        ids = [r["id"] for r in self.rows() if r["day"] == DAY and r["role"] == "software-architect"
+               and r["type"] == "commitment"]
+        self.assertEqual(ids, [f"c-20261205-software-architect-{i}" for i in range(1, rounds + 1)])
 
 
 if __name__ == "__main__":
