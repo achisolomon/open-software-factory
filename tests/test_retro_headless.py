@@ -96,8 +96,8 @@ class HeadlessBase(unittest.TestCase):
         self.assertEqual(self.stdout.getvalue(), "")
 
     def fake_run(self, cmd, **kw):
-        if cmd[0] != "claude":
-            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[0] != "claude":  # RF-02: the launcher's retro-check runs print JSON
+            return subprocess.CompletedProcess(cmd, 0, "[]" if cmd[1].endswith("retro-check") else "", "")
         cwd = Path(kw["cwd"])
         self.calls.append({"cwd": cwd, "mode": os.stat(cwd).st_mode & 0o777, "argv": cmd, "env": kw.get("env")})
         if self.during:

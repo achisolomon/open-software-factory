@@ -43,12 +43,22 @@ WORK_DIR = "work"  # the agent's only run subfolder; keep in step with retro-che
 # Empty on purpose: no project, user or local settings file loads into a headless call, only the --plugin-dir hooks
 # (spike on Claude Code 2.1.316: the plugin hook ran, a hook planted in the working folder did not).
 SETTING_SOURCES = ""
-DISALLOWED = ("WebFetch", "WebSearch", "Agent", "mcp__*")
+# git and gh are denied on purpose: the launcher runs every read-only check, so the agent has no Bash rule for them (S-4)
+# A rule matches the bare command name only (CWE-184), so the usual other spellings are denied too. Unproven against a
+# steered agent: only an agent with no Bash at all (apply and publish run by the launcher) closes this fully.
+GIT_SPELLINGS = tuple(f"Bash({prefix}{tool} *)" for tool in ("git", "gh")
+                      for prefix in ("", "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/", "env ", "command "))
+DISALLOWED = ("WebFetch", "WebSearch", "Agent", "mcp__*", *GIT_SPELLINGS)
 SECRET_FOLDERS = (".ssh", ".aws", ".config/gcloud")  # never readable, even if a scoped rule would cover them
 SECRET_PROJECT_GLOBS = ("**/.env*", "**/*.pem", "**/*.key", "**/*.tfstate*", "**/credentials*.json", "**/.npmrc",
                         "**/.netrc", "**/.pypirc", "**/id_*", "**/*.p12", "**/*.jks", ".git/config")
 MARKETPLACE = "software-factory-marketplace"  # the plugin is taken from this marketplace's cache only, never a lookalike
-CHECK_SUBS = ("verdicts", "trend")  # the retro-check commands that take one project's path and scan file
+# The retro-check commands the launcher runs for a factory row, and the file each one writes in the run folder (outside
+# work/, so the agent reads them and cannot write them, #192). The names come from the slug only.
+CHECK_FILES = {"verdicts": "{slug}-verdicts.json", "trend": "{slug}-trend.json", "lessons": "{slug}-lessons.json",
+               "kpis": "kpis.json"}
+SCAN_CHECKS = ("verdicts", "trend")  # these two take one project's path and scan file
+CHECK_LIMIT = 1_000_000  # bytes of a check's output; more becomes an error object
 # The only characters a project path may hold. Anything else (a quote, `$`, a glob character, a parenthesis, a
 # backslash, `#`, `;`, a newline) can change a permission rule or the command it matches, so such a path is refused.
 SAFE_PROJECT = re.compile(r"[A-Za-z0-9 ._/@+-]+")
@@ -110,12 +120,6 @@ def read_rule(folder):
     return f"Read(/{folder}/**)"  # absolute paths in permission rules take a leading '//'; others are cwd-relative
 
 
-def spellings(path):
-    """Every way the agent may write a path in a command: plain and double-quoted. A path with a space has no plain
-    spelling, because the shell would split it into more arguments than the rule names. The quoted one is last."""
-    return [f'"{path}"'] if " " in path else [path, f'"{path}"']
-
-
 def safe_rule_path(path):
     """True when the path holds only SAFE_PROJECT characters, so it cannot split a tool list into another rule (#422)."""
     return bool(SAFE_PROJECT.fullmatch(str(path)))
@@ -128,36 +132,22 @@ def report_only_tools(root, run_dir):
     return [read_rule(run_dir), read_rule(root), f"Edit(/{run_dir / WORK_DIR}/**)"]
 
 
-def check_commands(root, run_dir, project, slug):
-    """{sub: every accepted spelling of that retro-check command line}. The double-quoted one is last: it is the line
-    the prompt gives the agent, and the one allow rule per sub that always exists. The one source for the prompt
-    lines and the allow rules, so they cannot drift (D-1)."""
-    metrics = f"{run_dir}/{slug}.json"
-    return {sub: [f"python3 {root}/scripts/retro-check {sub} --project {p} --metrics {m}"
-                  for m in spellings(metrics) for p in spellings(project)] for sub in CHECK_SUBS}
+def check_files(run_dir, slug):
+    """{sub: the file the launcher writes that check's JSON to}. The one source for the writes and the prompt."""
+    return {sub: run_dir / name.format(slug=slug) for sub, name in CHECK_FILES.items()}
 
 
-def check_lines(root, run_dir, project, slug):
-    """The lines the prompt gives the agent: the double-quoted spelling of each command."""
-    return [spellings[-1] for spellings in check_commands(root, run_dir, project, slug).values()]
-
-
-def allowed_tools(root, state, run_dir, project, slug):
+def allowed_tools(root, state, run_dir, project):
     """One rule per allowed command. No network, git, MCP or scan tool. Edit rules (the only ones that grant writes)
     cover <run>/work and upstream/ and nothing else, so the launcher's files stay out of reach (#154, #172, #192).
     Reads cover only this run, overlay/ and upstream/, the plugin and the due project (#197). Claude Code checks Grep and
-    Glob against Read rules, so they get no rule of their own. verdicts and trend are exact argv (no other project), in
-    up to four spellings (see check_commands), so the agent's own quoting still matches (D-1). The project path must
-    pass safe_project() (run_agent checks): it goes into the rules as written."""
+    Glob against Read rules, so they get no rule of their own. The read-only checks (verdicts, trend, kpis, lessons)
+    have no rule: the launcher runs them (run_checks). The project path must pass safe_project() (run_agent checks): it
+    goes into the Read rule as written."""
     assert safe_project(project), "project path must pass safe_project() before it goes into a rule"
     check = f"Bash(python3 {root}/scripts/retro-check"
     rules = [read_rule(folder) for folder in (run_dir, state / "overlay", state / "upstream", root, project)]
-    rules.append(f"{check} apply *)")
-    for spellings in check_commands(root, run_dir, project, slug).values():
-        rules += [f"Bash({line})" for line in spellings]
-    rules += [f"{check} lessons)",
-              f"{check} scrub *)",
-              f"{check} publish *)"]
+    rules += [f"{check} apply *)", f"{check} scrub *)", f"{check} publish *)"]
     rules += [f"Edit(/{folder}/**)" for folder in (run_dir / WORK_DIR, state / "upstream")]
     return rules
 
@@ -275,7 +265,7 @@ def agent_command(root, state, run_dir, row, slug, prompt):
     run also loses Bash: read-only shell commands would run without an allow rule and reach past the Read rules (#422)."""
     project = row["project"]
     report_only = is_report_only(row)
-    allowed = (report_only_tools(root, run_dir) if report_only else allowed_tools(root, state, run_dir, project, slug))
+    allowed = (report_only_tools(root, run_dir) if report_only else allowed_tools(root, state, run_dir, project))
     denied = [*disallowed_tools(Path.home(), project), *(["Bash"] if report_only else [])]
     return ["claude", "-p", prompt, "--plugin-dir", str(root), "--agent", "software-factory:retro",
             "--permission-mode", "dontAsk", "--setting-sources", SETTING_SOURCES, "--strict-mcp-config",
@@ -318,9 +308,9 @@ def prompt_for(root, state, run_dir, row, slug):
     if is_report_only(row):
         return (f"Report only: yes. {head}Do the report-only steps: write the report to {run_dir}/{WORK_DIR}/{slug}.md. "
                 f"You have no Bash tool: run no command.")
-    lines = "\n".join(check_lines(root, run_dir, row["project"], slug))
-    return (f"{head}For verdicts and trend, run these command lines exactly as written, nothing added or "
-            f"re-quoted:\n{lines}")
+    files = "\n".join(f"{sub}: {path}" for sub, path in check_files(run_dir, slug).items())
+    return (f"{head}The launcher already ran the read-only checks. Read their output, never run them. Each file is "
+            f"JSON, or {{\"error\": \"<check>-failed\"}} when the check failed:\n{files}")
 
 
 def scrub_report(root, run_dir, slug, log):
@@ -338,6 +328,36 @@ def scrub_report(root, run_dir, slug, log):
     return None
 
 
+def run_check(root, sub, project, scan_file, slug, log):
+    """The text to write for one check: its stdout re-encoded as JSON, or an error object (one log line says why)."""
+    argv = [sys.executable, str(root / "scripts" / "retro-check"), sub,
+            *(["--project", project, "--metrics", str(scan_file)] if sub in SCAN_CHECKS else [])]
+    try:
+        run = subprocess.run(argv, capture_output=True, text=True, timeout=SCAN_TIMEOUT)
+        if run.returncode:
+            reason = f"exit {run.returncode}"
+        elif len(run.stdout.encode()) > CHECK_LIMIT:
+            reason = "output too large"
+        else:
+            return json.dumps(json.loads(run.stdout))
+    except subprocess.TimeoutExpired:
+        reason = "timeout"
+    except ValueError:
+        reason = "output not JSON"
+    except OSError:
+        reason = "not started"
+    log_line(log, f"check {sub} failed for {slug}: {reason}")
+    return json.dumps({"error": f"{sub}-failed"})
+
+
+def run_checks(root, run_dir, project, slug, log):
+    """Run the read-only retro-check commands for one factory project and write each result in <run>/, where the agent
+    reads it. A failed check is an error object, never a failed run."""
+    for sub, path in check_files(run_dir, slug).items():
+        text = run_check(root, sub, project["project"], run_dir / f"{slug}.json", slug, log)
+        safe_overlay().write_text_safe(path, text + "\n")
+
+
 def run_agent(root, state, run_dir, project, slug, log):
     """Failure word, or None when the headless run succeeded."""
     if too_broad(project["project"]) or not safe_project(project["project"]):
@@ -349,6 +369,8 @@ def run_agent(root, state, run_dir, project, slug, log):
     problem = scan_project(root, run_dir, project, slug)
     if problem:
         return problem
+    if not is_report_only(project):
+        run_checks(root, run_dir, project, slug, log)
     (run_dir / WORK_DIR).mkdir(exist_ok=True)
     prompt = prompt_for(root, state, run_dir, project, slug)
     try:

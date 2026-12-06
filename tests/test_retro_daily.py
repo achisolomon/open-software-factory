@@ -17,20 +17,17 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1] / "plugin"
 
 EXPECTED_DENIED = [
-    "WebFetch", "WebSearch", "Agent", "mcp__*", "Read(//h/.ssh/**)", "Read(//h/.aws/**)", "Read(//h/.config/gcloud/**)",
+    "WebFetch", "WebSearch", "Agent", "mcp__*",
+    *(f"Bash({prefix}{tool} *)" for tool in ("git", "gh")
+      for prefix in ("", "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/", "env ", "command ")),
+    "Read(//h/.ssh/**)", "Read(//h/.aws/**)", "Read(//h/.config/gcloud/**)",
     "Read(//w/alpha/**/.env*)", "Read(//w/alpha/**/*.pem)", "Read(//w/alpha/**/*.key)", "Read(//w/alpha/**/*.tfstate*)",
     "Read(//w/alpha/**/credentials*.json)", "Read(//w/alpha/**/.npmrc)", "Read(//w/alpha/**/.netrc)",
     "Read(//w/alpha/**/.pypirc)", "Read(//w/alpha/**/id_*)", "Read(//w/alpha/**/*.p12)", "Read(//w/alpha/**/*.jks)", "Read(//w/alpha/.git/config)"]
-METRICS_H = "/h/.software-factory/retros/2026-11-14/alpha/alpha.json"
 EXPECTED_TOOLS = ([
     "Read(//h/.software-factory/retros/2026-11-14/alpha/**)", "Read(//h/.software-factory/overlay/**)",
     "Read(//h/.software-factory/upstream/**)", "Read(//opt/plugin/**)", "Read(//w/alpha/**)",
     "Bash(python3 /opt/plugin/scripts/retro-check apply *)",
-    *[f"Bash(python3 /opt/plugin/scripts/retro-check {sub} --project {p} --metrics {m})"
-      for sub in ("verdicts", "trend")
-      for p, m in (("/w/alpha", METRICS_H), ('"/w/alpha"', METRICS_H), ("/w/alpha", f'"{METRICS_H}"'),
-                   ('"/w/alpha"', f'"{METRICS_H}"'))],
-    "Bash(python3 /opt/plugin/scripts/retro-check lessons)",
     "Bash(python3 /opt/plugin/scripts/retro-check scrub *)",
     "Bash(python3 /opt/plugin/scripts/retro-check publish *)",
     "Edit(//h/.software-factory/retros/2026-11-14/alpha/work/**)",
@@ -83,6 +80,8 @@ class RetroDailyTests(unittest.TestCase):
             if cmd[0] == "claude":
                 calls.append((cmd, kw))
                 return done(next(agents))
+            if cmd[1].endswith("retro-check"):
+                return done(0, "[]")
             if "--project" in cmd:
                 self.scans.append(cmd)
                 return done(self.scan_code)
@@ -104,18 +103,17 @@ class RetroDailyTests(unittest.TestCase):
         self.assertFalse((self.state / "retro-failed").exists())
 
     def test_allowed_tools_string_is_exact(self):  # R7
-        self.assertEqual(self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha", "alpha"), EXPECTED_TOOLS)
+        self.assertEqual(self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha"), EXPECTED_TOOLS)
         self.assertEqual(self.daily.disallowed_tools(Path("/h"), "/w/alpha"), EXPECTED_DENIED)
 
-    def test_verdicts_and_trend_rules_are_the_exact_argv_of_this_run_with_no_wildcard(self):  # #204, RT-001
-        rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha", "alpha")
-        for sub in ("verdicts", "trend"):
-            own = [r for r in rules if f"retro-check {sub} " in r]
-            self.assertEqual(len(own), 4)
-            for rule in own:
-                self.assertNotIn("*", rule)
-                self.assertEqual(rule.count("/w/alpha"), 1)
-                self.assertIn(METRICS_H, rule)
+    def test_the_agent_has_no_bash_rule_for_a_read_only_check_and_git_and_gh_are_denied(self):  # RF-02, S-4
+        rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha")
+        for sub in ("verdicts", "trend", "kpis", "lessons"):
+            self.assertFalse([r for r in rules if f"retro-check {sub}" in r], sub)
+        self.assertFalse([r for r in rules if r.startswith("Bash(") and "/w/alpha" in r])
+        denied = self.daily.disallowed_tools(Path("/h"), "/w/alpha")
+        self.assertIn("Bash(git *)", denied)
+        self.assertIn("Bash(gh *)", denied)
 
     def prompt_of_run_agent(self, project):
         with mock.patch.object(self.daily.subprocess, "run", return_value=done(0)) as run:
@@ -123,23 +121,13 @@ class RetroDailyTests(unittest.TestCase):
                                                    {"project": project, "report_only": False}, "alpha", self.base / "log"))
         return run.call_args_list[-1].args[0][2]  # claude -p <prompt>
 
-    def test_every_retro_check_line_in_the_prompt_matches_an_allow_rule_exactly(self):  # RT-001
+    def test_the_prompt_names_the_four_launcher_files_by_absolute_path_and_no_command_line(self):  # RF-02
         for project in ("/w/alpha", "/w/acme web"):
             prompt = self.prompt_of_run_agent(project)
-            rules = self.daily.allowed_tools(Path("/opt/plugin"), self.state, self.base, project, "alpha")
-            lines = [l for l in prompt.splitlines() if l.startswith("python3 ")]
-            self.assertEqual(len(lines), 2, project)
-            self.assertIn("run these command lines exactly as written", prompt)
-            for line in lines:
-                self.assertEqual(rules.count(f"Bash({line})"), 1, line)
-            self.assertIn(f'--project "{project}" --metrics "{self.base}/alpha.json"', lines[0])
-
-    def test_retro_agent_runs_the_prompts_exact_lines_in_the_verdicts_and_trend_steps(self):  # RT-001
-        steps = (ROOT / "agents" / "retro.md").read_text(encoding="utf-8").splitlines()
-        rule = "run the exact command line the prompt gives; do not re-quote it and do not drop `python3`"
-        for sub in ("retro-check verdicts", "retro-check trend"):
-            step = next(s for s in steps if sub in s and s[:2] in ("2.", "3."))
-            self.assertIn(rule, step)
+            self.assertFalse([l for l in prompt.splitlines() if l.startswith("python3 ")], project)
+            self.assertNotIn("retro-check", prompt)
+            for name in ("alpha-verdicts.json", "alpha-trend.json", "alpha-lessons.json", "kpis.json"):
+                self.assertIn(f"{self.base}/{name}", prompt)
 
     def test_a_project_path_with_a_character_outside_the_allow_list_is_refused_with_bad_project(self):  # RT-001, #417 #418 #419
         for char in ('"', "$", "`", "\n", ")", "(", "*", "?", "[", "]", "\\", "#", ";", "'", "|", "&", "<", ",", "{", "~"):
@@ -158,18 +146,10 @@ class RetroDailyTests(unittest.TestCase):
 
     def test_allowed_tools_asserts_the_project_path_is_safe(self):  # RT-001 F2
         with self.assertRaises(AssertionError):
-            self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/a)b", "alpha")
+            self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/a)b")
 
     def test_a_path_made_only_of_allowed_characters_is_accepted(self):  # RT-001
         self.prompt_of_run_agent("/w/Acme web 2.0-x@y+z")  # asserts the run started (None means no failure word)
-
-    def test_a_spaced_path_has_only_the_quoted_spelling_and_a_plain_path_has_four(self):  # RT-001
-        plain = self.daily.check_commands(Path("/opt/plugin"), RUN_H, "/w/alpha", "alpha")
-        spaced = self.daily.check_commands(Path("/opt/plugin"), RUN_H, "/w/acme web", "alpha")
-        self.assertEqual({sub: len(forms) for sub, forms in plain.items()}, {"verdicts": 4, "trend": 4})
-        self.assertEqual({sub: len(forms) for sub, forms in spaced.items()}, {"verdicts": 2, "trend": 2})
-        for forms in spaced.values():
-            self.assertTrue(all('--project "/w/acme web"' in form for form in forms))
 
     @staticmethod
     def cli_split(text):
@@ -189,11 +169,11 @@ class RetroDailyTests(unittest.TestCase):
 
     def test_the_rule_list_survives_the_cli_split_unchanged(self):  # RT-001, #417
         for project in ("/w/alpha", "/w/acme web"):
-            rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, project, "alpha")
+            rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, project)
             self.assertEqual(self.cli_split(" ".join(rules)), rules, project)
 
     def test_no_read_rule_covers_the_home_folder_or_a_secret_folder_and_nothing_is_unscoped(self):  # #197
-        rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha", "alpha")
+        rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha")
         for bare in ("Read", "Grep", "Glob"):
             self.assertNotIn(bare, rules)
         reads = {r for r in rules if r.startswith("Read(")}
@@ -210,7 +190,7 @@ class RetroDailyTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_allowed_tools_have_no_wildcard_check_no_network_scan_or_launcher_file_write(self):  # #172, #154, #192
-        rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha", "alpha")
+        rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha")
         self.assertNotIn("Bash(python3 /opt/plugin/scripts/retro-check *)", rules)
         self.assertFalse([r for r in rules if r.startswith("Bash(") and "retro-check" not in r])
         for banned in ("WebFetch", "WebSearch", "mcp__", "git", "gh ", "curl", "retro-scan", "Write("):
@@ -245,7 +225,7 @@ class RetroDailyTests(unittest.TestCase):
         self.assertEqual(cmd, ["claude", "-p", prompt, "--plugin-dir", "/opt/plugin", "--agent", "software-factory:retro",
                                "--permission-mode", "dontAsk", "--setting-sources", "", "--strict-mcp-config",
                                "--disallowedTools", *self.daily.disallowed_tools(Path.home(), "/w/alpha"),
-                               "--allowedTools", *self.daily.allowed_tools(Path("/opt/plugin"), self.state, run_dir, "/w/alpha", "alpha")])
+                               "--allowedTools", *self.daily.allowed_tools(Path("/opt/plugin"), self.state, run_dir, "/w/alpha")])
         self.assertTrue(all("," not in rule for rule in cmd[cmd.index("--disallowedTools") + 1:]))
         self.assertNotEqual(kw["cwd"], str(run_dir))  # RF-14: a fresh private folder, see test_retro_headless
         self.assertIn(f"Scan file (already made, read it): {run_dir}/alpha.json", prompt)
@@ -266,6 +246,124 @@ class RetroDailyTests(unittest.TestCase):
         env = calls[0][1]["env"]
         self.assertEqual(env["RETRO_HEADLESS"], "1")
         self.assertNotIn("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", env)
+
+    CHECK_JSON = {"verdicts": [{"id": "r-1"}], "trend": {"groups": 1}, "lessons": ["a"], "kpis": {"groups": []}}
+    CHECK_NAMES = {"verdicts": "alpha-verdicts.json", "trend": "alpha-trend.json", "lessons": "alpha-lessons.json",
+                   "kpis": "kpis.json"}
+
+    def run_agent_with_checks(self, check=None, row=None, plant=None):
+        """run_agent() with a fake retro-check: check(sub) is its result. Returns (word, check calls, agent argvs, the
+        files in the run folder when the agent started, run folder, log text)."""
+        run_dir = Path(tempfile.mkdtemp(dir=self.base))
+        log = self.state / f"{run_dir.name}.log"
+        if plant:
+            plant(run_dir)
+        check = check or (lambda sub: done(0, json.dumps(self.CHECK_JSON[sub])))
+        checks, agents, seen = [], [], []
+
+        def fake_run(cmd, **kw):
+            if cmd[0] == "claude":
+                agents.append(cmd)
+                seen.extend(sorted(p.name for p in run_dir.iterdir()))
+            elif cmd[1].endswith("retro-check") and cmd[2] in self.CHECK_JSON:
+                checks.append((cmd, kw))
+                return check(cmd[2])
+            return done(0)
+
+        row = row or {"project": "/w/alpha", "report_only": False}
+        out = io.StringIO()
+        with mock.patch.object(self.daily.subprocess, "run", side_effect=fake_run), contextlib.redirect_stdout(out):
+            word = self.daily.run_agent(Path("/opt/plugin"), self.state, run_dir, row, "alpha", log)
+        self.assertEqual(out.getvalue(), "")  # F-14: the launcher prints nothing
+        return word, checks, agents, seen, run_dir, log.read_text() if log.exists() else ""
+
+    def test_the_launcher_writes_the_four_check_files_before_the_agent_starts_and_the_agent_has_no_rule_for_them(self):  # RF-02
+        word, checks, agents, seen, run_dir, _ = self.run_agent_with_checks()
+        self.assertEqual((word, len(agents)), (None, 1))  # the agent ran: not inferred from the exit code
+        self.assertTrue(set(self.CHECK_NAMES.values()) <= set(seen))
+        for sub, name in self.CHECK_NAMES.items():
+            self.assertEqual(json.loads((run_dir / name).read_text()), self.CHECK_JSON[sub], sub)
+        self.assertEqual(list((run_dir / "work").iterdir()), [])  # the agent's folder holds none of them (#192)
+        rules = agents[0][agents[0].index("--allowedTools") + 1:]
+        for sub in self.CHECK_JSON:
+            self.assertFalse([r for r in rules if f"retro-check {sub}" in r], sub)
+
+    def test_each_check_is_a_plain_argv_list_with_the_project_and_scan_file_only_for_verdicts_and_trend(self):  # RF-02
+        _, checks, _, _, run_dir, _ = self.run_agent_with_checks()
+        self.assertEqual([cmd[2] for cmd, _ in checks], ["verdicts", "trend", "lessons", "kpis"])
+        for cmd, kw in checks:
+            self.assertEqual((cmd[0], cmd[1]), (sys.executable, "/opt/plugin/scripts/retro-check"))
+            self.assertFalse(kw.get("shell"))
+            scan_args = ["--project", "/w/alpha", "--metrics", str(run_dir / "alpha.json")]
+            self.assertEqual(cmd[3:], scan_args if cmd[2] in ("verdicts", "trend") else [], cmd[2])
+
+    def test_a_failed_check_becomes_an_error_object_one_log_line_and_the_agent_still_runs(self):  # RF-02
+        def timeout(sub):
+            raise subprocess.TimeoutExpired(sub, 1)
+
+        def raise_os_error(sub):
+            raise OSError("no such interpreter")
+
+        cases = {"exit 2": lambda sub: done(2, "{}"), "output too large": lambda sub: done(0, '"' + "x" * 1_000_000 + '"'),
+                 "output not JSON": lambda sub: done(0, "oops"), "timeout": timeout,
+                 "not started": raise_os_error}
+        for reason, bad in cases.items():
+            with self.subTest(reason=reason):
+                word, _, agents, _, run_dir, log = self.run_agent_with_checks(
+                    lambda sub: bad(sub) if sub == "trend" else done(0, json.dumps(self.CHECK_JSON[sub])))
+                self.assertEqual((word, len(agents)), (None, 1))
+                self.assertEqual(json.loads((run_dir / "alpha-trend.json").read_text()), {"error": "trend-failed"})
+                self.assertEqual(json.loads((run_dir / "alpha-verdicts.json").read_text()), self.CHECK_JSON["verdicts"])
+                self.assertEqual(log.count("retro: check "), 1)
+                self.assertIn(f"retro: check trend failed for alpha: {reason}\n", log)
+                self.assertNotIn("SECRET", log)
+
+    def test_a_check_file_replaces_a_link_planted_at_its_name_and_never_writes_through_it(self):  # RF-02
+        victim = self.base / "victim.txt"
+        victim.write_text("keep")
+        _, _, _, _, run_dir, _ = self.run_agent_with_checks(
+            plant=lambda folder: (folder / "alpha-trend.json").symlink_to(victim))
+        self.assertEqual(victim.read_text(), "keep")
+        self.assertFalse((run_dir / "alpha-trend.json").is_symlink())
+        self.assertEqual(json.loads((run_dir / "alpha-trend.json").read_text()), self.CHECK_JSON["trend"])
+
+    def test_a_row_that_fails_safe_project_runs_no_check_and_no_agent(self):  # RF-02
+        word, checks, agents, *_ = self.run_agent_with_checks(row={"project": "/w/a;b", "report_only": False})
+        self.assertEqual((word, checks, agents), ("bad-project", [], []))
+
+    def test_a_report_only_row_runs_no_check_and_keeps_its_allow_list(self):  # RF-02
+        word, checks, agents, seen, run_dir, _ = self.run_agent_with_checks(
+            row={"project": "/w/acme", "report_only": True})
+        self.assertEqual((word, checks, len(agents)), (None, [], 1))
+        self.assertFalse(set(self.CHECK_NAMES.values()) & set(seen))
+        argv = agents[0]
+        self.assertEqual(argv[argv.index("--allowedTools") + 1:], self.daily.report_only_tools(Path("/opt/plugin"), run_dir))
+
+    def test_the_real_retro_check_answers_the_launchers_argv_and_verdicts_retire_a_reverted_auto_entry(self):  # RF02-T2
+        project = self.base / "work" / "acme-notes"
+        run_dir = self.state / "retros" / "2026-11-14" / "acme-notes"
+        run_dir.mkdir(parents=True)
+        project.mkdir(parents=True)
+        (run_dir / "due.json").write_text(json.dumps([str(project)]))
+        (run_dir / "acme-notes.json").write_text(json.dumps({"project": str(project), "headline": {"errors": 5}}))
+        (self.state / "retro-metrics.jsonl").write_text(json.dumps(
+            {"project": str(project), "changes": [{"id": "live", "metric": "errors", "baseline": 1}]}) + "\n")
+        (self.state / "overlay").mkdir()
+        (self.state / "overlay" / "entries.jsonl").write_text(json.dumps(
+            {"id": "live", "status": "active", "text": "x", "went_live_at": "2026-11-14T00:00:00+00:00",
+             "went_live_by": "auto"}) + "\n")
+        daily = load("retro-daily")  # the real plugin root: no mocked retro-check
+        log = self.state / "run.log"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            daily.run_checks(ROOT, run_dir, {"project": str(project)}, "acme-notes", log)
+        self.assertEqual(out.getvalue(), "")
+        self.assertNotIn("check ", log.read_text() if log.exists() else "")  # no check failed
+        for path in daily.check_files(run_dir, "acme-notes").values():
+            self.assertNotEqual(json.loads(path.read_text()), {"error": f"{path.stem.split('-')[-1]}-failed"}, path.name)
+        self.assertEqual(json.loads((run_dir / "acme-notes-verdicts.json").read_text())[0]["verdict"], "reverted")
+        retired = [json.loads(line)["status"] for line in (self.state / "overlay" / "entries.jsonl").read_text().splitlines()]
+        self.assertEqual(retired, ["retired"])
 
     def test_a_failed_project_scan_skips_that_agent_run_only(self):
         self.scan_code = 2
@@ -393,6 +491,8 @@ class RetroDailyTests(unittest.TestCase):
             if cmd[0] == "claude":
                 calls.append(cmd)
                 return done(next(agents))
+            if cmd[1].endswith("retro-check"):
+                return done(0, "[]")
             if "--project" in cmd:
                 scans.append(cmd)
                 return done(0)
@@ -428,7 +528,7 @@ class RetroDailyTests(unittest.TestCase):
                     {"project": str(self.factory_folder())}):  # no mark, but a factory project
             cmd = self.daily.agent_command(Path("/opt/plugin"), STATE_H, RUN_H, row, "alpha", "p")
             expected = EXPECTED_TOOLS if row["project"] == "/w/alpha" else self.daily.allowed_tools(
-                Path("/opt/plugin"), STATE_H, RUN_H, row["project"], "alpha")
+                Path("/opt/plugin"), STATE_H, RUN_H, row["project"])
             self.assertEqual(cmd[cmd.index("--allowedTools") + 1:], expected)
 
     def factory_folder(self):
