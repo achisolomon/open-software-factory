@@ -175,6 +175,48 @@ def last_period(records, day):
     return retro_kpi.aggregate(retro_kpi.day_rows(records, days[-1]))[0] if days else None
 
 
+def week_before(rows, this_until):
+    """The newest week row whose `until` is 4 to 10 days before `this_until` (F-4), or None. Rows run oldest first."""
+    found = [r for r in rows if kpi_store.parse_time(r.get("until")) is not None
+             and 4 <= (this_until.date() - kpi_store.parse_time(r["until"]).date()).days <= 10]
+    return found[-1] if found else None
+
+
+def week_pairs(scans):
+    """Per project, its newest week row and the one before it (or None). None overall when any project has no usable
+    week row, so this and last never mix windows."""
+    found, seen = [], set()
+    for scan in scans:
+        project = scan.get("project")
+        key = kpi_store.project_key(project) if isinstance(project, str) and project else None
+        rows = kpi_store.week_rows(key) if key else []
+        if not rows or kpi_store.parse_time(rows[-1].get("until")) is None:
+            return None
+        if key not in seen:  # two scans of one project count once
+            seen.add(key)
+            found.append((rows[-1], week_before(rows, kpi_store.parse_time(rows[-1]["until"]))))
+    return found or None
+
+
+def compare_weeks(scans, day, records):
+    """The `kpis` block: this week's groups against last week's. When every project has a week row, `this` is their
+    newest rows and `last` the rows 4 to 10 days before them. When any project has none, the whole block falls back:
+    the scans for `this` and the newest earlier daily row for `last`."""
+    found = week_pairs(scans)
+    if found is None:
+        return {"this": retro_kpi.aggregate([retro_kpi.groups_of(s) for s in scans])[0],
+                "last": last_period(records, day), "window": "since last retro"}
+    pair = lambda row: (row["groups"], row.get("whys") or {})
+    befores = [before for _, before in found if before is not None]
+    block = {"this": retro_kpi.aggregate([pair(this) for this, _ in found])[0], "window": "7 days",
+             "this_until": max(retro_kpi.day_of(this) for this, _ in found),
+             "last": retro_kpi.aggregate([pair(b) for b in befores])[0] if befores else None,
+             "last_until": max(retro_kpi.day_of(b) for b in befores) if befores else None}
+    if not befores:
+        block["last_reason"] = "no week row 4 to 10 days back"
+    return block
+
+
 def goal_line(root):
     """The first sentence of the contract's Goal section (RT-016), or an empty string."""
     try:
@@ -255,7 +297,7 @@ def prepare(day, scan_paths, root, meeting, max_roles=MAX_ROLES, today=None):
     tables = [s.get("dispatches") if isinstance(s.get("dispatches"), dict) else {} for s in scans]
     heard, not_heard = pick_roles(tables, root, max_roles)
     groups, _whys = retro_kpi.aggregate([retro_kpi.groups_of(s) for s in scans])
-    last = last_period(list(kpi_store.read()), day)
+    kpis = compare_weeks(scans, day, list(kpi_store.read()))
     now_flat, verdicts, check = flat(groups), overlay_verdicts(), load_check()
     judged = [dict(c, **judge(check, c, now_flat, today, verdicts), now=now_flat.get(c["kpi"]))
               for c in kpi_store.read_commitments(only_open=True)]
@@ -263,7 +305,7 @@ def prepare(day, scan_paths, root, meeting, max_roles=MAX_ROLES, today=None):
     for role in heard:
         own = {"attention": groups["attention"], "corrections": groups["quality"].get("corrections"),
                "hook_blocks": top_hook_blocks(scans)} if role == LEAD_ROLE else merge_dispatch(tables, role)
-        data = fit({"role": role, "day": day, "goal": goal, "kpis": {"this": groups, "last": last},
+        data = fit({"role": role, "day": day, "goal": goal, "kpis": kpis,
                     "dispatch" if role != LEAD_ROLE else "team_lead": own,
                     "overlay": overlay_slice(role, verdicts),
                     "commitments": [{k: c[k] for k in ("id", "text", "kpi", "baseline", "expected", "outcome")}

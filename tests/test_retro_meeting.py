@@ -185,6 +185,115 @@ class PrepareTests(MeetingTestCase):
         self.assertEqual(dev["kpis"]["this"]["attention"]["attention_min"], 12.0)
 
 
+class WeekCompareTests(MeetingTestCase):
+    """RF-09b: the meeting compares this week row with last week's, never a daily row."""
+
+    def add_row(self, until, questions, kind="week", days=7, project="/work/alpha", override=None):
+        end = datetime.date.fromisoformat(until)
+        window = {"since": f"{end - datetime.timedelta(days=days)}T10:00:00+00:00", "until": f"{until}T10:00:00+00:00"}
+        record = self.kpi_store.make_record(dict(scan(project, questions=questions), window=window), kind)
+        self.kpi_store.append(dict(record, **(override or {})))
+
+    def kpis(self, until="2026-12-06", slugs=("alpha",)):
+        scans = [self.scan_file(slug, questions=1) for slug in slugs]
+        self.meet.prepare(until, scans, self.root, self.meeting, today=datetime.date.fromisoformat(until))
+        return json.loads((self.meeting / "inputs" / "software-developer.json").read_text())["kpis"]
+
+    def prior_week_gap(self, gap):
+        self.add_row("2026-12-06", 30)
+        self.add_row(str(datetime.date(2026, 12, 6) - datetime.timedelta(days=gap)), 20)
+        return self.kpis()
+
+    def test_this_and_last_come_from_week_rows_never_the_daily_row(self):
+        self.add_row("2026-11-29", 20)
+        self.add_row("2026-12-06", 30)
+        self.add_row("2026-12-06", 99, kind="daily", days=1)
+        kpis = self.kpis()
+        self.assertEqual(kpis["this"]["attention"]["questions"], 30)
+        self.assertEqual(kpis["last"]["attention"]["questions"], 20)
+        self.assertEqual((kpis["window"], kpis["this_until"], kpis["last_until"]), ("7 days", "2026-12-06", "2026-11-29"))
+
+    def test_last_is_found_6_days_back(self):
+        self.assertEqual(self.prior_week_gap(6)["last"]["attention"]["questions"], 20)
+
+    def test_last_is_found_7_days_back(self):
+        self.assertEqual(self.prior_week_gap(7)["last_until"], "2026-11-29")
+
+    def test_last_is_found_8_days_back(self):
+        self.assertEqual(self.prior_week_gap(8)["last_until"], "2026-11-28")
+
+    def test_last_is_found_9_days_back(self):
+        self.assertEqual(self.prior_week_gap(9)["last_until"], "2026-11-27")
+
+    def test_last_is_found_4_days_back(self):
+        self.assertEqual(self.prior_week_gap(4)["last_until"], "2026-12-02")
+
+    def test_last_is_found_10_days_back(self):
+        self.assertEqual(self.prior_week_gap(10)["last_until"], "2026-11-26")
+
+    def test_last_is_null_with_the_reason_11_days_back(self):
+        kpis = self.prior_week_gap(11)
+        self.assertIsNone(kpis["last"])
+        self.assertIsNone(kpis["last_until"])
+        self.assertEqual(kpis["last_reason"], "no week row 4 to 10 days back")
+        self.assertEqual(kpis["this"]["attention"]["questions"], 30)
+
+    def test_last_is_null_3_days_back(self):
+        self.assertIsNone(self.prior_week_gap(3)["last"])
+
+    def test_the_newest_prior_row_in_the_window_wins(self):
+        self.add_row("2026-12-06", 30)
+        self.add_row("2026-11-27", 10)
+        self.add_row("2026-12-01", 20)
+        kpis = self.kpis()
+        self.assertEqual(kpis["last_until"], "2026-12-01")
+        self.assertEqual(kpis["last"]["attention"]["questions"], 20)
+
+    def test_two_projects_sharing_one_until_both_count(self):
+        self.add_row("2026-12-06", 30)
+        self.add_row("2026-12-06", 5, project="/work/beta")
+        self.add_row("2026-11-29", 20)
+        self.add_row("2026-11-29", 4, project="/work/beta")
+        kpis = self.kpis(slugs=("alpha", "beta"))
+        self.assertEqual(kpis["this"]["attention"]["questions"], 35)
+        self.assertEqual(kpis["last"]["attention"]["questions"], 24)
+
+    def test_two_scans_of_one_project_count_once(self):
+        self.add_row("2026-12-06", 30)
+        kpis = self.kpis(slugs=("alpha", "alpha"))
+        self.assertEqual(kpis["this"]["attention"]["questions"], 30)
+
+    def test_a_project_without_a_week_row_makes_the_whole_block_fall_back(self):
+        self.add_row("2026-12-06", 30)
+        self.add_row("2026-11-29", 20)
+        self.add_row("2026-12-01", 7, kind="daily", days=1)
+        kpis = self.kpis(slugs=("alpha", "beta"))
+        self.assertEqual(kpis["window"], "since last retro")
+        self.assertEqual(kpis["this"]["attention"]["questions"], 2)
+        self.assertEqual(kpis["last"]["attention"]["questions"], 7)
+        self.assertNotIn("this_until", kpis)
+        self.assertNotIn("last_until", kpis)
+
+    def test_a_newest_week_row_with_an_unreadable_until_falls_back(self):
+        self.add_row("2026-12-06", 30, override={"until": "not-a-time"})
+        kpis = self.kpis()
+        self.assertEqual(kpis["window"], "since last retro")
+        self.assertEqual(kpis["this"]["attention"]["questions"], 1)
+
+    def test_a_0_12_0_row_without_window_days_is_ignored(self):
+        self.add_row("2026-12-06", 30, override={"window_days": None})
+        kpis = self.kpis()
+        self.assertEqual(kpis["window"], "since last retro")
+        self.assertEqual(kpis["this"]["attention"]["questions"], 1)
+
+    def test_no_week_row_uses_the_scan_and_says_since_last_retro(self):
+        self.add_row("2026-12-01", 20, kind="daily", days=1)
+        kpis = self.kpis()
+        self.assertEqual(kpis["window"], "since last retro")
+        self.assertEqual(kpis["this"]["attention"]["questions"], 1)
+        self.assertEqual(kpis["last"]["attention"]["questions"], 20)
+
+
 class ReplyTests(MeetingTestCase):
     def setUp(self):
         super().setUp()
