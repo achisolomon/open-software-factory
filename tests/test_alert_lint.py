@@ -30,8 +30,10 @@ DESIGN_IDS = {
     "GCP-1", "GCP-2", "GCP-3", "GCP-4", "GCP-5", "GCP-6", "GCP-7",
     "TF-1",
 }
-# T-006 adds these checks and empties this set.
-PENDING_IDS = {"AS-8a", "GCP-5", "GCP-6"}
+# Checks listed in CHECKS that have no function yet: every check is implemented.
+PENDING_IDS = set()
+STANDARD = os.path.join(REPO, "plugin", "skills", "actionable-alerts", "reference", "standard.md")
+MAX_BUDGET_NAME = 60  # design section 7, GCP-6
 # Design section 7: "The allowed import set is exactly `argparse, ast, bisect, json, os, re, subprocess, sys` (Q-14)."
 # This task needs only a subset; ast, bisect and subprocess arrive with the shrink rule (T-019).
 ALLOWED_IMPORTS = {"argparse", "ast", "bisect", "json", "os", "re", "subprocess", "sys"}
@@ -84,6 +86,16 @@ def good_text():
         return handle.read()
 
 
+def run_fixture(name):
+    """Lint one fixture dir the way the runner does: its config.json, when present, is passed by --config."""
+    root = os.path.join(FIXTURES, name)
+    args = ["--root", root]
+    config = os.path.join(root, "config.json")
+    if os.path.isfile(config):
+        args += ["--config", config]
+    return run_lint(*args)
+
+
 def write_tree(base, files):
     """Create {relative path: text} under base and return base."""
     for relative, text in files.items():
@@ -101,12 +113,7 @@ class FixtureRunnerTest(unittest.TestCase):
         for name in names:
             with self.subTest(fixture=name):
                 kind, check_id = classify_fixture(name)
-                root = os.path.join(FIXTURES, name)
-                args = ["--root", root]
-                config = os.path.join(root, "config.json")
-                if os.path.isfile(config):
-                    args += ["--config", config]
-                result = run_lint(*args)
+                result = run_fixture(name)
                 self.assertEqual(result.stderr, "")
                 if kind == "good":
                     self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
@@ -151,11 +158,33 @@ class ChecksTest(unittest.TestCase):
     def test_id_literals_in_the_source_equal_the_checks_keys(self):
         self.assertEqual(set(re.findall(r"\b%s\b" % ID, self.source)), DESIGN_IDS)
 
-    def test_the_ported_severity_checks_have_a_good_and_a_bad_fixture(self):
-        # T-004 and T-005 add the fixtures of the other ids.
-        kinds = {classify_fixture(name) for name in os.listdir(FIXTURES)}
-        for check_id in ("AS-1a", "AS-1b"):
-            self.assertLessEqual({("good", check_id), ("bad", check_id)}, kinds)
+    def test_every_check_has_a_good_and_a_bad_fixture(self):
+        for check_id in sorted(self.module.CHECKS):
+            with self.subTest(check=check_id):
+                good, bad = run_fixture("good--" + check_id), run_fixture("bad-" + check_id)
+                self.assertEqual((good.returncode, good.stdout, good.stderr), (EXIT_OK, "", ""))
+                self.assertEqual(bad.returncode, EXIT_FAILURES, bad.stdout)
+                self.assertEqual(failing_ids(bad.stdout), {check_id}, bad.stdout)
+
+    def test_emitted_ids_equal_checks(self):
+        # Q-2: an id the lint prints is a CHECKS key, and every CHECKS key is printed by some bad fixture.
+        literals = {
+            node.value for node in ast.walk(ast.parse(self.source))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.fullmatch(ID, node.value)
+        }
+        self.assertEqual(literals, set(self.module.CHECKS))
+        emitted = set()
+        for name in os.listdir(FIXTURES):
+            if classify_fixture(name)[0] == "bad":
+                emitted |= failing_ids(run_fixture(name).stdout)
+        self.assertEqual(emitted, set(self.module.CHECKS))
+
+    def test_every_check_id_is_in_the_standard(self):
+        with open(STANDARD, encoding="utf-8") as handle:
+            standard = handle.read()
+        for check_id in sorted(self.module.CHECKS):
+            with self.subTest(check=check_id):
+                self.assertRegex(standard, r"(?<![\w-])%s(?!\w)" % re.escape(check_id))
 
 
 class ConfigTest(unittest.TestCase):
@@ -257,6 +286,73 @@ class CheckSemanticsTest(unittest.TestCase):
         self.assertIn("user_labels.tier must be early or act-now", result.stdout)
         self.assertIn("AS-5a", failing_ids(result.stdout))
 
+    def budget_tree(self, name="[P3] Monthly spend of example-project (prod)", mail="", threshold_rules=True):
+        rules = "  threshold_rules {\n    threshold_percent = 1.0\n  }\n" if threshold_rules else ""
+        text = 'resource "google_billing_budget" "b" {\n  display_name = "%s"\n%s%s}\n' % (name, rules, mail)
+        return {"main.tf": text}
+
+    def test_a_budget_name_of_60_characters_passes_and_61_fails(self):
+        for length, expected in ((60, EXIT_OK), (61, EXIT_FAILURES)):
+            with self.subTest(length=length):
+                name = "[P3] " + "a" * (length - 5)
+                result = self.lint_tree(self.budget_tree(name))
+                self.assertEqual(result.returncode, expected, result.stdout)
+                self.assertEqual(failing_ids(result.stdout), set() if expected == EXIT_OK else {"GCP-6"})
+
+    def test_an_interpolation_in_a_budget_name_counts_as_10_characters(self):
+        # 5 prefix + 45 plain + a 10-count interpolation = 60; one more plain character is 61.
+        long_expression = "${var.a_variable_with_a_very_long_name_that_is_over_60_characters_by_itself}"
+        for plain, expected in ((45, EXIT_OK), (46, EXIT_FAILURES)):
+            with self.subTest(plain=plain):
+                name = "[P3] " + "a" * plain + long_expression
+                result = self.lint_tree(self.budget_tree(name))
+                self.assertEqual(result.returncode, expected, result.stdout)
+                self.assertEqual(failing_ids(result.stdout), set() if expected == EXIT_OK else {"GCP-6"})
+
+    def test_a_default_recipients_budget_without_a_monitoring_channel_fails_gcp_5(self):
+        mail = "  all_updates_rule {\n    disable_default_iam_recipients = true\n%s  }\n"
+        cases = (
+            ("no channel", mail % "", {"GCP-5"}),
+            ("empty channel list", mail % "    monitoring_notification_channels = []\n", {"GCP-5"}),
+            ("a channel", mail % "    monitoring_notification_channels = [var.mail]\n", set()),
+        )
+        for label, rule, expected in cases:
+            with self.subTest(case=label):
+                self.assertEqual(failing_ids(self.lint_tree(self.budget_tree(mail=rule)).stdout), expected)
+
+    def test_a_budget_that_keeps_default_recipients_or_has_no_threshold_rules_passes_gcp_5(self):
+        keeps = "  all_updates_rule {\n    disable_default_iam_recipients = false\n  }\n"
+        for label, tree in (
+            ("recipients kept", self.budget_tree(mail=keeps)),
+            ("no all_updates_rule", self.budget_tree()),
+            ("no threshold rules", self.budget_tree(mail=keeps.replace("false", "true"), threshold_rules=False)),
+        ):
+            with self.subTest(case=label):
+                self.assertNotIn("GCP-5", failing_ids(self.lint_tree(tree).stdout))
+
+    def dev_tree(self, dev_paths, dev_regexes, channel, directory="dev"):
+        config = {"version": 1, "lint": {"dev_paths": dev_paths, "channels": {"dev": dev_regexes, "p2": [r"\blocal\."]}}}
+        policy = good_text().replace("local.p2_channels", channel)
+        return {"docs/operations/alerts/config.json": json.dumps(config), directory + "/main.tf": policy}
+
+    def test_as_8a_is_off_while_dev_paths_is_empty(self):
+        result = self.lint_tree(self.dev_tree([], [r"\blocal\.dev_channels\b"], "local.dev_channels"))
+        self.assertEqual((result.returncode, result.stdout), (EXIT_OK, ""))
+
+    def test_as_8a_fails_a_dev_path_policy_on_a_non_dev_channel_and_a_prod_policy_on_a_dev_channel(self):
+        dev_regexes = [r"\blocal\.dev_channels\b"]
+        for label, tree in (
+            ("dev path, prod channel", self.dev_tree(["dev"], dev_regexes, "local.p2_channels")),
+            ("prod path, dev channel", self.dev_tree(["dev"], dev_regexes, "local.dev_channels", "prod")),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(failing_ids(self.lint_tree(tree).stdout), {"AS-8a"})
+
+    def test_as_8a_matches_whole_path_segments_of_dev_paths(self):
+        # "dev" must not claim "devops/": that policy is prod, so its dev channel fails.
+        tree = self.dev_tree(["dev"], [r"\blocal\.dev_channels\b"], "local.dev_channels", "devops")
+        self.assertEqual(failing_ids(self.lint_tree(tree).stdout), {"AS-8a"})
+
     def test_an_early_alert_is_accepted_beside_an_act_now_sibling(self):
         # The early P3 band is 80 up to 95 and the act-now P1 starts at 95: the P2 policy of the fixture is left out.
         _, p3, _, p1 = fixture_text("good--AS-5d--three-levels").split('resource "google_monitoring_alert_policy"')
@@ -324,7 +420,9 @@ class CheckSemanticsTest(unittest.TestCase):
         module = load_module()
         raw = {i: f[1] for i, f in module.CHECK_FUNCS.items() if i.startswith(("GCP-", "TF-"))}
         self.assertTrue(raw)
-        self.assertEqual(set(raw.values()), {"google_monitoring_alert_policy"})
+        budget_ids = {"GCP-5", "GCP-6"}
+        self.assertEqual({i for i, t in raw.items() if t == "google_billing_budget"}, budget_ids)
+        self.assertEqual({t for i, t in raw.items() if i not in budget_ids}, {"google_monitoring_alert_policy"})
 
     def test_a_second_platform_mapping_does_not_run_the_gcp_checks(self):
         module = load_module()
