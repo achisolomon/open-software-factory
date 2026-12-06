@@ -152,10 +152,20 @@ def check_headless_parent(parent):
     return os.path.realpath(parent)
 
 
+def darwin_temp():
+    """macOS's per-user temp folder, which the session sandbox cannot write; None on other systems."""
+    try:
+        return os.confstr("CS_DARWIN_USER_TEMP_DIR") or None
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
 def system_temp():
-    """The system temp folder (TMPDIR or the default) as a real path, refused when it is the state folder or inside it.
-    Only that rule applies here: /tmp is a link on macOS and owned by root on Linux, and mkdtemp makes a 0700 folder."""
-    temp = tempfile.gettempdir()
+    """The system temp folder as a real path, refused when it is the state folder or inside it. On macOS it is the
+    per-user temp folder, never the caller's TMPDIR: a session's TMPDIR is a folder its sandbox can write (S-1).
+    Only the state-folder rule applies: /tmp is a link on macOS and owned by root on Linux, and mkdtemp makes a 0700
+    folder. shortcut: on Linux TMPDIR is still trusted; a sandboxed --meeting keeps any harm inside the sandbox."""
+    temp = darwin_temp() or tempfile.gettempdir()
     if _inside_state(temp):
         print("retro: the temp folder is the state folder or inside it; refusing", file=sys.stderr)
         raise OSError(errno.EINVAL, "the temp folder is refused", temp)

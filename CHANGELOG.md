@@ -26,7 +26,8 @@ A fix release for the daily retro, its meeting and its KPIs. Update soon.
 **Behavior changes:**
 
 - A project root must have its own `.git` folder, or be a verified linked worktree. A subfolder of a monorepo with no `.git` of its own no longer counts as a project.
-- Headless calls are refused when the temp folder is the retro state folder or inside it, or when a configured headless folder is not an absolute folder of yours.
+- On macOS, headless calls start under your user temp folder, not the session's `TMPDIR`. They are refused when that folder is the retro state folder or inside it, or when a configured headless folder is not an absolute folder of yours.
+- Run `retro-daily --meeting` inside the sandbox only. On Linux the headless calls still start under `TMPDIR`.
 - The retro on/off switch still sits where a sandboxed agent can write. It moves in a later release. (#733)
 
 **First like-for-like week:** the first weekly row lands on the first run after you install, so the first week-over-week comparison comes 7 days later.

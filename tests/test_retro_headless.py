@@ -375,7 +375,7 @@ class CleanupTests(HeadlessBase):
         inside = self.state / "tmp"
         inside.mkdir()
         with mock.patch.object(self.overlay, "HEADLESS_PARENT", None), mock.patch.dict(os.environ, {"TMPDIR": str(inside)}), \
-                mock.patch.object(self.overlay.tempfile, "tempdir", None):
+                mock.patch.object(self.overlay.tempfile, "tempdir", None), mock.patch.object(self.overlay, "darwin_temp", return_value=None):
             self.assertEqual(self.start("agent"), "agent-not-started")
         self.assertEqual((self.calls, list(inside.iterdir())), ([], []))
 
@@ -385,7 +385,7 @@ class CleanupTests(HeadlessBase):
         link = self.base / "tmp-link"
         link.symlink_to(inside)
         with mock.patch.object(self.overlay, "HEADLESS_PARENT", None), mock.patch.dict(os.environ, {"TMPDIR": str(link)}), \
-                mock.patch.object(self.overlay.tempfile, "tempdir", None):
+                mock.patch.object(self.overlay.tempfile, "tempdir", None), mock.patch.object(self.overlay, "darwin_temp", return_value=None):
             self.assertEqual(self.start("agent"), "agent-not-started")
         self.assertEqual((self.calls, list(inside.iterdir())), ([], []))
 
@@ -393,16 +393,33 @@ class CleanupTests(HeadlessBase):
         link = self.base / "tmp-link"
         link.symlink_to(self.parent)
         with mock.patch.object(self.overlay, "HEADLESS_PARENT", None), mock.patch.dict(os.environ, {"TMPDIR": str(link)}), \
-                mock.patch.object(self.overlay.tempfile, "tempdir", None), \
+                mock.patch.object(self.overlay.tempfile, "tempdir", None), mock.patch.object(self.overlay, "darwin_temp", return_value=None), \
                 mock.patch.object(self.overlay.os, "getuid", return_value=os.getuid() + 1):
             self.start("agent")
         self.assertEqual([c["cwd"].parent for c in self.calls], [self.parent.resolve()])
 
     def test_a_clean_tmpdir_is_used_when_no_parent_is_set(self):  # M-1
         with mock.patch.object(self.overlay, "HEADLESS_PARENT", None), mock.patch.dict(os.environ, {"TMPDIR": str(self.parent)}), \
-                mock.patch.object(self.overlay.tempfile, "tempdir", None):
+                mock.patch.object(self.overlay.tempfile, "tempdir", None), mock.patch.object(self.overlay, "darwin_temp", return_value=None):
             self.start("agent")
         self.assertEqual([c["cwd"].parent for c in self.calls], [self.parent])
+
+    def test_the_macos_user_temp_folder_wins_over_the_session_tmpdir(self):  # release gate S-1: TMPDIR is sandbox-writable
+        session_tmp = self.base / "session-tmp"
+        session_tmp.mkdir()
+        with mock.patch.object(self.overlay, "HEADLESS_PARENT", None), mock.patch.dict(os.environ, {"TMPDIR": str(session_tmp)}), \
+                mock.patch.object(self.overlay.tempfile, "tempdir", None), \
+                mock.patch.object(self.overlay, "darwin_temp", return_value=str(self.parent)):
+            self.start("agent")
+        self.assertEqual(([c["cwd"].parent for c in self.calls], list(session_tmp.iterdir())), ([self.parent], []))
+
+    def test_a_macos_user_temp_folder_inside_the_state_folder_is_refused(self):  # release gate S-1
+        inside = self.state / "tmp"
+        inside.mkdir()
+        with mock.patch.object(self.overlay, "HEADLESS_PARENT", None), \
+                mock.patch.object(self.overlay, "darwin_temp", return_value=str(inside)):
+            self.assertEqual(self.start("agent"), "agent-not-started")
+        self.assertEqual((self.calls, list(inside.iterdir())), ([], []))
 
 
 class PlantedFolderTests(unittest.TestCase):
