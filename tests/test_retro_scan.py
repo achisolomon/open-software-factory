@@ -4,6 +4,7 @@ import ast
 import contextlib
 import datetime
 import errno
+import functools
 import importlib.machinery
 import importlib.util
 import io
@@ -2472,6 +2473,99 @@ class WorktreeLogTests(DeliveryTestCase):
         self.put(self.proj, self.defect("main-only"))
         with mock.patch.object(self.module, "git_out", return_value=None):
             self.assertEqual([t for _d, _k, t in self.lines()], ["main-only"])
+
+
+    # RF-10b: the scan says whether a factory file is in main, only in a worktree or missing, and counts unmerged reviews.
+    REPORT = "| ID | Severity |\n|---|---|\n| F-1 | Major |\n"
+
+    @functools.cached_property
+    def wt(self):
+        return self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+
+    def make_main_the_default_branch(self):
+        for words in (["update-ref", "refs/remotes/origin/main", "HEAD"],
+                      ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]):
+            self.git(*words, folder=self.proj)
+
+    def report(self, folder, name="r.md", text=REPORT):
+        path = Path(folder) / "docs" / "reviews" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def files(self):
+        return self.module.factory_files(str(self.proj))
+
+    def why(self):
+        return self.module.majors_first_review_metric(str(self.proj), NOW - 3600, NOW)["why"]
+
+    def test_a_log_only_in_a_worktree_is_worktree_only(self):
+        self.put(self.wt, self.defect(), name="mistakes.md")
+        self.assertEqual(self.files()["mistakes.md"], "worktree-only")
+
+    def test_a_log_in_the_main_checkout_is_main_even_when_a_worktree_has_it_too(self):
+        self.put(self.proj, self.defect(), name="mistakes.md")
+        self.put(self.wt, self.defect(), name="mistakes.md")
+        self.assertEqual(self.files()["mistakes.md"], "main")
+
+    def test_a_log_nowhere_is_missing_and_each_log_is_judged_on_its_own(self):
+        self.put(self.wt, "2026-01-01T10:00Z | T-001 | started | x", name="flow.md")
+        self.assertEqual(self.files(), {"mistakes.md": "missing", "flow.md": "worktree-only", "reviews_not_merged": 0})
+
+    def test_an_untracked_report_in_a_worktree_is_one_not_merged_and_the_why_says_so(self):
+        self.make_main_the_default_branch()
+        self.report(self.wt)
+        self.assertEqual(self.files()["reviews_not_merged"], 1)
+        self.assertEqual(self.why(), "no review reports in the window (1 not merged)")
+
+    def test_the_why_stays_plain_when_nothing_is_unmerged(self):
+        self.make_main_the_default_branch()
+        self.assertEqual(self.why(), "no review reports in the window")
+
+    def test_a_report_already_on_the_default_branch_is_not_counted(self):
+        self.report(self.proj)
+        self.git("add", "-A", folder=self.proj)
+        self.git("commit", "-q", "-m", "review", folder=self.proj)
+        self.make_main_the_default_branch()
+        self.report(self.wt)
+        self.assertEqual(self.files()["reviews_not_merged"], 0)
+
+    def test_the_same_report_name_in_two_worktrees_counts_once(self):
+        self.make_main_the_default_branch()
+        self.report(self.wt)
+        self.report(self.add_worktree(self.proj / ".claude" / "worktrees" / "t-2"))
+        self.assertEqual(self.files()["reviews_not_merged"], 1)
+
+    def test_a_report_that_is_a_symlink_is_not_counted(self):
+        self.make_main_the_default_branch()
+        target = self.report(self.f.base / "other")
+        (self.wt / "docs" / "reviews").mkdir(parents=True)
+        (self.wt / "docs" / "reviews" / "r.md").symlink_to(target)
+        self.assertEqual(self.files()["reviews_not_merged"], 0)
+
+    def test_a_docs_folder_that_is_a_symlink_hides_its_reports(self):
+        self.make_main_the_default_branch()
+        self.report(self.f.base / "other")
+        (self.wt / "docs").symlink_to(self.f.base / "other" / "docs")
+        self.assertEqual(self.files()["reviews_not_merged"], 0)
+
+    def test_a_reviews_folder_that_is_a_symlink_hides_its_reports(self):
+        self.make_main_the_default_branch()
+        self.report(self.f.base / "other")
+        (self.wt / "docs").mkdir()
+        (self.wt / "docs" / "reviews").symlink_to(self.f.base / "other" / "docs" / "reviews")
+        self.assertEqual(self.files()["reviews_not_merged"], 0)
+
+    def test_the_scan_field_holds_only_fixed_words_and_a_count_and_no_stdout(self):
+        self.put(self.wt, self.defect("zz-wt-theme"), name="mistakes.md")
+        self.report(self.wt, text="zz-secret-body")
+        self.f.session(str(self.proj), [user("go", NOW - 100, str(self.proj))])
+        out = self.f.run("--project", str(self.proj), "--since", iso(NOW - 3600), "--no-github")
+        field = out["factory_files"]
+        self.assertEqual(set(field), {"mistakes.md", "flow.md", "reviews_not_merged"})
+        self.assertLessEqual({field["mistakes.md"], field["flow.md"]}, {"main", "worktree-only", "missing"})
+        self.assertIsInstance(field["reviews_not_merged"], int)
+        self.assertNotIn("zz-", json.dumps(field))
 
 
 if __name__ == "__main__":

@@ -124,6 +124,8 @@ COMPACT_COMMAND = "<command-name>/compact"
 DECISION_Q = re.compile(r"(?:^|\s)Q:\s*")
 DECISIONS_MAX_BYTES = 1_000_000  # decisions.md is read-capped: it is project content, not trusted input
 DECISION_LINE_MAX = 2000
+MAX_REVIEW_FILES = 200  # review reports counted per worktree
+FACTORY_LOGS = ("mistakes.md", "flow.md")
 MAX_WORKTREES = 50  # linked worktrees whose factory logs are read
 TYPED_WORDS_CAP = 200  # a pasted text costs typing time only up to this many words per touch
 READ_WORDS_PER_MIN = 230
@@ -765,6 +767,34 @@ def factory_texts(project, name):
     return [t for t in texts if t is not None]
 
 
+def factory_file_state(project, name):
+    """`main` when the main checkout holds docs/factory/<name>, `worktree-only` when only a task worktree does, else `missing`."""
+    if read_factory_file(os.path.realpath(project), name) is not None:
+        return "main"
+    return "worktree-only" if factory_texts(project, name) else "missing"
+
+
+def reviews_not_merged(project):
+    """How many distinct review reports (regular files, no links) sit in task worktrees but not on the default branch."""
+    ref = default_ref(project)
+    merged = set((git_out(project, "ls-tree", "--name-only", ref, "docs/reviews/") or "").split("\n")) if ref else set()
+    found = set()
+    for folder in project_worktrees(project):
+        reviews = Path(folder, "docs", "reviews")
+        if reviews.is_symlink() or not reviews.is_dir():
+            continue
+        for report in sorted(reviews.glob("*.md"))[:MAX_REVIEW_FILES]:
+            if stat.S_ISREG(report.lstat().st_mode) and f"docs/reviews/{report.name}" not in merged:
+                found.add(report.name)
+    return len(found)
+
+
+def factory_files(project):
+    """Fixed words and one count only: where each factory log lives, and review reports not yet on the default branch."""
+    states = {name: factory_file_state(project, name) for name in FACTORY_LOGS}
+    return {**states, "reviews_not_merged": reviews_not_merged(project)}
+
+
 def unique_lines(texts):
     """Stripped, length-capped lines of all texts; a line repeated in the main checkout and a worktree counts once."""
     return list(dict.fromkeys(line.strip()[:DECISION_LINE_MAX] for text in texts for line in text.splitlines()))
@@ -937,7 +967,8 @@ def majors_first_review_metric(project, since, until):
     ref = default_ref(project)
     reports = review_additions(project, ref, since, until) if ref else []
     if not reports:
-        return metric(None, "no review reports in the window")
+        unmerged = reviews_not_merged(project)
+        return metric(None, "no review reports in the window" + (f" ({unmerged} not merged)" if unmerged else ""))
     majors = sum(majors_in(git_out(project, "show", f"{commit}:{path}") or "") for commit, path in reports)
     return metric({"majors": majors, "reviews": len(reports), "per_review": round(majors / len(reports), 2)})
 
@@ -1356,6 +1387,7 @@ def measure(project, since, until=None, branch=None, with_github=True, run_check
                       **delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks)},
         "github": gh_result,
         "role_inputs": role_inputs(project, since, until),
+        "factory_files": factory_files(project),
     }
 
 
