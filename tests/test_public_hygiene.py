@@ -1,6 +1,6 @@
 """Shape and em dash checks over the public paths the SRE agent work adds (design section 2).
 
-Paths that do not exist yet are skipped; the release task asserts they all exist.
+Every listed path must exist.
 """
 
 from pathlib import Path
@@ -93,6 +93,11 @@ class ProblemsTests(unittest.TestCase):
 
 
 class NewPathsTests(unittest.TestCase):
+    def test_every_new_path_exists(self):
+        for entry in NEW_PATHS:
+            with self.subTest(path=entry):
+                self.assertTrue((ROOT / entry).exists())
+
     def test_new_public_files_are_clean(self):
         for path in new_files():
             with self.subTest(path=str(path.relative_to(ROOT))):

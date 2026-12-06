@@ -16,11 +16,11 @@ A real run on [aitoolreview.ai](https://aitoolreview.ai): the Team Lead dispatch
 
 https://github.com/user-attachments/assets/8dabfe4a-e521-4b5e-9639-d8af3ca6259e
 
-The agents are checked too: 34 behavior evals and 1954 offline tests guard their rules and approval gates.
+The agents are checked too: 34 behavior evals and 1956 offline tests guard their rules and approval gates.
 
 ## What you get
 
-- **A full AI software team in your editor**: Architect, Developer, Tester, Product Manager, Security, FinOps, DevOps, UX and Performance, led by a Team Lead you talk to.
+- **A full AI software team in your editor**: Architect, Developer, Tester, Product Manager, Security, FinOps, DevOps, SRE, UX and Performance, led by a Team Lead you talk to.
 - **Quality you can check**: every task is tested and reviewed, and "done" means re-run command output, not an agent's word.
 - **You stay in control**: no push, merge, deploy, paid resource or data deletion without your explicit approval.
 - **Sensible model costs**: each agent runs on the smallest model that does its job well (see [Meet the team](#meet-the-team)). Haiku handles triage and lookups, Sonnet builds and runs routine reviews, and Opus is kept for product, architecture, security and final gates. Say "conserve my limits" to go cheaper; that changes models, never steps or gates.
@@ -96,7 +96,7 @@ Every improvement you make for your own projects can make the factory better for
 
 Read-only lookups run on Haiku. To change the policy, see [Tips](#tips).
 
-Current version: 0.11.3. What changed in each release, newest first: [release notes](CHANGELOG.md).
+Current version: 0.12.0. What changed in each release, newest first: [release notes](CHANGELOG.md).
 
 ## Tips
 
