@@ -283,13 +283,17 @@ def agent_command(root, state, run_dir, row, slug, prompt):
             "--allowedTools", *allowed]
 
 
-def agent_env(output_cap=None):
+def agent_env(cwd, output_cap=None):
     """The scrub variable makes Claude Code ignore --permission-mode (spike), so the child must not inherit it. A meeting
     call also gets an output cap (CLAUDE_CODE_MAX_OUTPUT_TOKENS: not in `claude --help`, so the reply validation caps
-    every text again)."""
+    every text again). Git may not search above the working folder's parent, and a bare repo needs an explicit opt-in."""
     env = dict(os.environ, RETRO_HEADLESS="1", **({"CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(output_cap)} if output_cap else {}))
     env.pop("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", None)
     env.pop("CLAUDECODE", None)  # started from a session's hook: the child is its own session, not a nested one
+    for name in [n for n in env if n.startswith("GIT_CONFIG") or n in ("GIT_DIR", "GIT_WORK_TREE")]:
+        del env[name]
+    env.update(GIT_CEILING_DIRECTORIES=os.path.realpath(Path(cwd).parent), GIT_CONFIG_COUNT="1",
+               GIT_CONFIG_KEY_0="safe.bareRepository", GIT_CONFIG_VALUE_0="explicit")
     return env
 
 
@@ -351,7 +355,7 @@ def run_agent(root, state, run_dir, project, slug, log):
         with open_log(log) as out:
             word, run = private_call(log, lambda cwd: subprocess.run(
                 agent_command(root, state, run_dir, project, slug, prompt), stdout=out, stderr=subprocess.STDOUT,
-                cwd=str(cwd), timeout=AGENT_TIMEOUT, env=agent_env()))
+                cwd=str(cwd), timeout=AGENT_TIMEOUT, env=agent_env(cwd)))
     except subprocess.TimeoutExpired:
         return "agent-timeout"
     except OSError:
@@ -467,7 +471,7 @@ def call_model(argv, timeout, output_cap, log):
     reason is in the log). The model's text is returned to the caller and never logged (it is untrusted)."""
     try:
         word, run = private_call(log, lambda cwd: subprocess.run(
-            argv, capture_output=True, text=True, cwd=str(cwd), timeout=max(1, timeout), env=agent_env(output_cap),
+            argv, capture_output=True, text=True, cwd=str(cwd), timeout=max(1, timeout), env=agent_env(cwd, output_cap),
             stdin=subprocess.DEVNULL))  # an open pipe costs a 3 s wait per call
     except subprocess.TimeoutExpired:
         return None, "timeout"

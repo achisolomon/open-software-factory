@@ -82,7 +82,8 @@ def is_home_or_above(folder, home):
         return folder == home or folder in home.parents
 
 
-PLANTED_NAMES = (".claude", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json")  # what a session loads from its folder or parents
+# what a session loads from its folder or parents, and the entries that make git treat a folder as a repository
+PLANTED_NAMES = (".claude", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json", ".git", "HEAD")
 # Where headless working folders are made. None is the system temp folder. A folder under <CLAUDE_PLUGIN_DATA> was not
 # chosen: the spike did not show that a sandboxed write there is refused (RF-14, question 3 not run).
 HEADLESS_PARENT = None
@@ -111,8 +112,7 @@ def _skipped(name, folder, home):
 
 
 def planted(folder, home):
-    """The names of .claude, CLAUDE.md, CLAUDE.local.md and .mcp.json found in folder or any folder above it (lstat only,
-    no link followed). A sandboxed session can write most folders, so a file here would load into a headless call."""
+    """The PLANTED_NAMES found in folder or any folder above it (lstat only, any entry type, no link followed). A sandboxed session can write most folders, so a file here would load into a headless call."""
     real = Path(os.path.realpath(folder))
     found = []
     for level in (real, *real.parents):

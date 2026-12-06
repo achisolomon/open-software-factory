@@ -5,17 +5,20 @@ import contextlib
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import io
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1] / "plugin"
 PLUGIN = Path("/opt/plugin")
-PLANTS = ((".claude", "dir"), ("CLAUDE.md", "file"), ("CLAUDE.local.md", "file"), (".mcp.json", "file"))
+PLANTS = ((".claude", "dir"), ("CLAUDE.md", "file"), ("CLAUDE.local.md", "file"), (".mcp.json", "file"),
+          (".git", "file"), (".git", "dir"), ("HEAD", "file"))
 KINDS = ("agent", "report-only-agent", "role", "lead", "report-only-meeting")
 
 
@@ -39,6 +42,26 @@ def remove(target):
         target.rmdir()
     else:
         target.unlink()
+
+
+def assert_paths_absolute(test, argv):
+    """Every path-bearing rule in argv is absolute: Read/Edit rules start with `//`, and every path in a Bash rule starts
+    with `/`. A relative path in a rule would be read against the working folder, which is the private one."""
+    rules = [a for a in argv if re.match(r"(Read|Edit|Bash)\(", a)]
+    test.assertTrue(rules)
+    for rule in rules:
+        name, inner = rule.split("(", 1)
+        inner = inner[:-1]
+        if name == "Bash":
+            for token in (t.strip("\"'") for t in inner.split() if "/" in t):
+                test.assertTrue(token.startswith("/"), rule)
+        else:
+            test.assertTrue(inner.startswith("//"), rule)
+
+
+def assert_prompt_paths_absolute(test, prompt):
+    for token in (t.strip("\"'[]{},.;:") for t in prompt.split() if "/" in t):
+        test.assertTrue(token.startswith("/"), token)
 
 
 class HeadlessBase(unittest.TestCase):
@@ -72,7 +95,7 @@ class HeadlessBase(unittest.TestCase):
         if cmd[0] != "claude":
             return subprocess.CompletedProcess(cmd, 0, "", "")
         cwd = Path(kw["cwd"])
-        self.calls.append({"cwd": cwd, "mode": os.stat(cwd).st_mode & 0o777, "argv": cmd})
+        self.calls.append({"cwd": cwd, "mode": os.stat(cwd).st_mode & 0o777, "argv": cmd, "env": kw.get("env")})
         if self.during:
             self.during(cwd)
         if self.raises:
@@ -129,6 +152,19 @@ class PrivateFolderTests(HeadlessBase):
                 self.assertNotIn("project", argv)
                 self.assertTrue(os.path.isabs(argv[argv.index("--plugin-dir") + 1]))
 
+    def test_every_path_rule_in_every_argv_is_absolute(self):
+        for kind in KINDS:
+            with self.subTest(kind=kind):
+                self.calls.clear()
+                self.start(kind)
+                assert_paths_absolute(self, self.calls[0]["argv"])
+
+    def test_the_path_check_fails_on_a_relative_root(self):
+        argv = self.daily.agent_command(Path("plugin"), self.state, self.run_dir, {"project": "/w/alpha", "report_only": False},
+                                        "alpha", "p")
+        with self.assertRaises(AssertionError):
+            assert_paths_absolute(self, argv)
+
     def test_the_prompts_name_every_file_and_folder_by_absolute_path(self):
         scan = self.base / "scan.json"
         row = {"project": "/w/alpha", "report_only": True}
@@ -137,9 +173,76 @@ class PrivateFolderTests(HeadlessBase):
                    self.daily.lead_prompt(PLUGIN, self.meeting),
                    self.daily.report_only_prompt(PLUGIN, self.meeting, [scan]))
         for prompt in prompts:
-            for token in re.findall(r"\S+", prompt):
-                if re.search(r"/$|\.(?:json|md)[.,;]?$", token):
-                    self.assertTrue(token.startswith("/"), token)
+            assert_prompt_paths_absolute(self, prompt)
+        with self.assertRaises(AssertionError):  # negative control: a relative path is caught
+            assert_prompt_paths_absolute(self, "Plugin root: plugin/x.")
+
+    def test_every_call_limits_git_to_the_private_folder_and_refuses_bare_repos_by_default(self):
+        stray = {"GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_2": "core.sshCommand", "GIT_DIR": "/x", "GIT_WORK_TREE": "/y"}
+        with mock.patch.dict(os.environ, stray):
+            for kind in KINDS:
+                with self.subTest(kind=kind):
+                    self.calls.clear()
+                    self.start(kind)
+                    env = self.calls[0]["env"]
+                    self.assertEqual(env["GIT_CEILING_DIRECTORIES"], str(self.parent))
+                    self.assertEqual((env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_KEY_0"], env["GIT_CONFIG_VALUE_0"]),
+                                     ("1", "safe.bareRepository", "explicit"))
+                    self.assertFalse({"GIT_CONFIG_KEY_2", "GIT_DIR", "GIT_WORK_TREE"} & set(env))
+
+
+class MainEndToEndTests(HeadlessBase):
+    """main() with a planted parent: the word run_agent or the meeting returns reaches retro-failed."""
+
+    def setUp(self):
+        super().setUp()
+        self.project = self.home / "alpha"
+        (self.project / "docs" / "factory").mkdir(parents=True)
+        (self.project / "docs" / "factory" / "status.md").write_text("x")
+        for patch in (mock.patch.object(sys, "argv", ["retro-daily"]),
+                      mock.patch.object(self.daily, "scan_due", return_value=([{"project": str(self.project)}], None)),
+                      mock.patch.object(self.daily, "scan_project", side_effect=self.write_scan),
+                      mock.patch.object(self.daily, "store_kpis"), mock.patch.object(self.daily, "run_digest"),
+                      mock.patch.object(self.daily.subprocess, "run", side_effect=self.fake_run)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def write_scan(self, root, run_dir, project, slug):
+        (run_dir / f"{slug}.json").write_text(json.dumps({"project": project["project"]}))
+
+    def failed(self):
+        return (self.state / "retro-failed").read_text()
+
+    def test_the_launcher_derives_one_resolved_absolute_plugin_root_for_every_path(self):
+        root = self.daily.plugin_root()
+        self.assertEqual(root, ROOT.resolve())
+        with mock.patch.object(self.daily, "run_meeting", return_value=None):
+            self.assertEqual(self.daily.main(), 0)
+        (call,) = self.calls
+        self.assertEqual(call["argv"][call["argv"].index("--plugin-dir") + 1], str(root))
+        assert_paths_absolute(self, call["argv"])
+
+    def test_a_planted_parent_marks_the_agent_run_failed_in_retro_failed(self):
+        plant(self.parent, ".mcp.json")
+        self.assertEqual(self.daily.main(), 1)
+        self.assertEqual(self.calls, [])
+        self.assertIn("cwd-planted alpha\n", self.failed())
+
+    def test_a_file_planted_during_the_agent_call_marks_the_run_failed_in_retro_failed(self):
+        self.during = lambda cwd: plant(cwd.parent, "CLAUDE.md")
+        self.assertEqual(self.daily.main(), 1)
+        self.assertIn("cwd-planted-after alpha\n", self.failed())
+
+    def test_a_planted_parent_marks_the_meeting_failed_in_retro_failed(self):
+        run_meeting = self.daily.run_meeting
+
+        def plant_then_meet(*args):
+            plant(self.parent, ".mcp.json")
+            return run_meeting(*args)
+
+        with mock.patch.object(self.daily, "run_meeting", side_effect=plant_then_meet):
+            self.assertEqual(self.daily.main(), 1)
+        self.assertEqual(self.failed(), "meeting-failed lead-failed\n")
 
 
 class PlantedStartTests(HeadlessBase):
@@ -155,11 +258,9 @@ class PlantedStartTests(HeadlessBase):
                     self.assertIn(result, ("cwd-planted", (None, "error")))
                     remove(self.parent / name)
 
-    def test_a_refused_start_is_a_failure_word_the_launcher_writes_to_retro_failed(self):
+    def test_a_refused_start_returns_the_failure_word(self):
         plant(self.parent, ".mcp.json")
         self.assertEqual(self.start("agent"), "cwd-planted")
-        self.assertEqual(self.daily.fail(self.state, ["cwd-planted alpha"]), 1)
-        self.assertEqual((self.state / "retro-failed").read_text(), "cwd-planted alpha\n")
 
     def test_a_file_planted_during_the_call_fails_the_run_and_the_output_is_not_used(self):
         self.during = lambda cwd: plant(cwd.parent, ".mcp.json")

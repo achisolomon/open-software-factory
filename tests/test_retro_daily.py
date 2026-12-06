@@ -374,7 +374,7 @@ class RetroDailyTests(unittest.TestCase):
 
     def test_the_headless_child_is_not_marked_as_nested_in_the_session_that_started_it(self):
         with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}):
-            self.assertNotIn("CLAUDECODE", self.daily.agent_env())
+            self.assertNotIn("CLAUDECODE", self.daily.agent_env("/w/run"))
 
     def test_a_run_with_nothing_due_still_logs_and_clears_an_old_failure(self):
         self.state.mkdir(parents=True)
@@ -1096,8 +1096,8 @@ class MeetingLauncherTests(unittest.TestCase):
         self.assertEqual(self.status(), {"state": "failed", "reason": "run-error"})
 
     def test_the_output_cap_is_set_for_a_meeting_call_only(self):
-        self.assertEqual(self.daily.agent_env(1000)["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1000")
-        self.assertNotIn("CLAUDE_CODE_MAX_OUTPUT_TOKENS", self.daily.agent_env())
+        self.assertEqual(self.daily.agent_env("/w/run", 1000)["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1000")
+        self.assertNotIn("CLAUDE_CODE_MAX_OUTPUT_TOKENS", self.daily.agent_env("/w/run"))
 
 
 if __name__ == "__main__":
