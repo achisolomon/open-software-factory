@@ -475,7 +475,7 @@ class RetroDailyTests(unittest.TestCase):
         with open(self.state / "kpi" / "history.jsonl", "a", encoding="utf-8") as store:
             store.write(json.dumps(row) + "\n")
 
-    def run_traced(self, step, agent_code=0, week_code=0, scan_code=0):
+    def run_traced(self, step, agent_code=0, week_code=0, scan_code=0, store_code=0, week_file=True, agent_error=None):
         """step(run_dir, log) runs one launcher function while retro-scan, retro-check, kpi_store and the agent are fakes.
         Returns (result, every argv, run folder, log text). The fake scan writes its --out file unless its code is not 0."""
         run_dir = Path(tempfile.mkdtemp(dir=self.base))
@@ -484,11 +484,16 @@ class RetroDailyTests(unittest.TestCase):
         def fake_run(cmd, **kw):
             calls.append(cmd)
             if cmd[0] == "claude":
+                if agent_error:
+                    raise agent_error
                 return done(agent_code)
+            if cmd[1].endswith("kpi_store.py"):
+                return done(store_code)
             if cmd[1].endswith("retro-scan"):
                 out = Path(cmd[cmd.index("--out") + 1])
-                code = week_code if out.name.endswith("-week.json") else scan_code
-                if not code:
+                is_week = out.name.endswith("-week.json")
+                code = week_code if is_week else scan_code
+                if not code and (week_file or not is_week):
                     out.write_text("{}")
                 return done(code)
             return done(0, "{}")
@@ -514,6 +519,12 @@ class RetroDailyTests(unittest.TestCase):
         self.assertEqual(len(daily), 1)
         self.assertEqual(daily[0][daily[0].index("--scan") + 1], str(run_dir / "alpha.json"))
 
+    def test_the_daily_row_is_stored_when_the_agent_times_out(self):  # RF-09
+        word, calls, _, _ = self.run_traced(
+            self.run_project_step, agent_error=subprocess.TimeoutExpired("claude", 1))
+        self.assertEqual(word, "agent-timeout")
+        self.assertEqual(len(self.stored(calls, "daily")), 1)
+
     def test_no_daily_row_is_stored_when_the_scan_failed(self):  # RF-09
         word, calls, _, _ = self.run_traced(self.run_project_step, scan_code=2)
         self.assertEqual(word, "scan-failed 2")
@@ -538,6 +549,27 @@ class RetroDailyTests(unittest.TestCase):
         self.seed_week_row(age_days=3)
         week, calls, _, log = self.run_traced(self.week_step())
         self.assertEqual((week, calls, log), (None, [], ""))
+
+    def test_a_week_row_6_days_old_means_no_extra_scan(self):  # RF-09, F-4
+        self.seed_week_row(age_days=6)
+        week, calls, _, _ = self.run_traced(self.week_step())
+        self.assertEqual((week, calls), (None, []))
+
+    def test_a_week_row_7_days_old_does_not_stop_the_extra_scan(self):  # RF-09, F-4
+        self.seed_week_row(age_days=7)
+        _, calls, _, _ = self.run_traced(self.week_step())
+        self.assertEqual(len(self.stored(calls, "week")), 1)
+
+    def test_a_week_scan_that_writes_no_file_gives_no_trend_input_and_stores_no_row(self):  # RF-09
+        week, calls, _, log = self.run_traced(self.week_step(), week_file=False)
+        self.assertIsNone(week)
+        self.assertEqual(self.stored(calls, "week"), [])
+        self.assertEqual(log, "retro: week row failed for alpha: RuntimeError\n")
+
+    def test_a_failed_week_store_gives_no_trend_input_and_one_log_line(self):  # RF-09
+        week, _, _, log = self.run_traced(self.week_step(), store_code=1)
+        self.assertIsNone(week)
+        self.assertEqual(log, "retro: kpi store append failed for alpha: exit 1\n")
 
     def test_a_week_row_8_days_old_does_not_stop_the_extra_scan(self):  # RF-09
         self.seed_week_row(age_days=8)

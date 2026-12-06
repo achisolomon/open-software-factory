@@ -405,7 +405,8 @@ def run_checks(root, run_dir, project, slug, log, trend_scan=None):
 
 def week_row(root, run_dir, project, slug, log, now):
     """The 7-day scan file this run wrote and stored as a week row, or None: a project with a week row under 7 days old
-    gets none, and a failure is one log line, never a failed retro (R9). now is an aware datetime."""
+    gets none, and a failure is one log line, never a failed retro (R9). A failed store logs its own line (from
+    store_kpis) and gives none. now is an aware datetime."""
     week = run_dir / f"{slug}-week.json"
     try:
         store = load_script(root, "kpi_store.py")
@@ -416,8 +417,9 @@ def week_row(root, run_dir, project, slug, log, now):
                               "--since", since, "--out", str(week)], capture_output=True, text=True, timeout=SCAN_TIMEOUT)
         if run.returncode:
             raise RuntimeError(f"scan exit {run.returncode}")
-        store_kpis(root, week, slug, log, "week")
-        return week
+        if not week.is_file():
+            raise RuntimeError("scan wrote no file")
+        return week if store_kpis(root, week, slug, log, "week") else None  # no stored row, no trend input
     except Exception as err:  # noqa: BLE001 - see docstring
         log_line(log, f"week row failed for {slug}: {type(err).__name__}")
         return None
@@ -457,16 +459,18 @@ def run_agent(root, state, run_dir, project, slug, log, now=None):
 
 def store_kpis(root, scan, slug, log, kind):
     """Append a scan's scorecard to the KPI store as a daily or week row (RT-015). A failure is one log line, never a
-    failed retro."""
+    failed retro. True when the row was stored."""
     cmd = [sys.executable, str(root / "scripts" / "kpi_store.py"), "append", "--scan", str(scan), "--kind", kind]
     with open_log(log) as out:
         run = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, timeout=SCAN_TIMEOUT)
         if run.returncode:
             out.write(f"retro: kpi store append failed for {slug}: exit {run.returncode}\n")
+    return not run.returncode
 
 
 def run_project(root, state, run_dir, project, slug, log):
-    """run_agent(), but an unexpected error ends only this project: its type goes to the log, the others still run."""
+    """run_agent(), but an unexpected error ends only this project: its type goes to the log, the others still run.
+    The daily row is stored after any agent result (exit, timeout); an unexpected raise skips it on purpose."""
     try:
         word = run_agent(root, state, run_dir, project, slug, log)
         scan = run_dir / f"{slug}.json"
