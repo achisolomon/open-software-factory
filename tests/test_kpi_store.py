@@ -114,6 +114,45 @@ class StoreTests(unittest.TestCase):
         self.assertEqual([r["kind"] for r in records], ["now", "daily"])
         self.assertEqual(records[0]["groups"]["attention"]["approval_prompts"], 3)
 
+    def commit(self, day="2026-12-05", role="software-developer", text="Cut questions", kpi="questions"):
+        return self.store.append_commitment(day, role, text, kpi, "down", 10, "brain")
+
+    def ids(self):
+        return [r["id"] for r in self.store.read_meeting_rows() if r["type"] == "commitment"]
+
+    def test_the_same_commitment_twice_is_stored_once_and_returns_the_stored_row(self):
+        first = self.commit()
+        self.assertEqual(self.commit(), dict(first, schema=1))
+        self.assertEqual(self.ids(), ["c-20261205-software-developer-1"])
+
+    def test_a_different_text_for_one_role_and_day_is_a_real_second_commitment(self):
+        self.commit()
+        self.commit(text="Name the facts file")
+        self.assertEqual(self.ids(), ["c-20261205-software-developer-1", "c-20261205-software-developer-2"])
+
+    def test_a_different_kpi_or_day_is_not_a_duplicate(self):
+        self.commit()
+        self.commit(kpi="attention_min")
+        self.commit(day="2026-12-06")
+        self.assertEqual(len(self.ids()), 3)
+
+    def test_closing_an_id_twice_and_marking_a_pair_twice_give_one_row_each(self):
+        row = self.commit()
+        for _ in range(2):
+            self.store.close_commitment(row["id"], "kept")
+            self.store.mark_discussed("2026-12-05", "alpha")
+        types = [r["type"] for r in self.store.read_meeting_rows()]
+        self.assertEqual((types.count("close"), types.count("discussed")), (1, 1))
+        self.store.mark_discussed("2026-12-05", "beta")
+        self.store.mark_discussed("2026-12-06", "alpha")
+        self.assertEqual(len(self.store.read_discussed()), 3)
+
+    def test_the_lock_file_is_private_and_stays_out_of_the_stream(self):
+        self.commit()
+        lock = self.state / "kpi" / "meetings.lock"
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(self.store.read_meeting_rows()), 1)
+
     def test_the_command_line_appends_a_scan_and_reports_a_bad_file(self):
         path = self.state / "scan.json"
         path.write_text(json.dumps(scan()))
