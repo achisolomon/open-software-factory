@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -412,6 +413,22 @@ class CleanupTests(HeadlessBase):
                 mock.patch.object(self.overlay, "darwin_temp", return_value=str(self.parent)):
             self.start("agent")
         self.assertEqual(([c["cwd"].parent for c in self.calls], list(session_tmp.iterdir())), ([self.parent], []))
+
+    def test_the_real_user_temp_folder_is_a_folder_of_this_user_on_macos_and_none_elsewhere(self):  # release gate R-1
+        temp = self.overlay.darwin_temp()  # unmocked: a dead platform call must fail here
+        if sys.platform != "darwin":
+            self.assertIsNone(temp)
+            return
+        info = os.lstat(temp.rstrip("/"))
+        self.assertEqual((stat.S_ISDIR(info.st_mode), info.st_uid), (True, os.getuid()))
+        self.assertNotEqual(os.path.realpath(temp), os.path.realpath(str(self.base)))
+
+    def test_macos_without_a_user_temp_folder_refuses_instead_of_using_tmpdir(self):  # release gate R-1
+        with mock.patch.object(self.overlay.sys, "platform", "darwin"), \
+                mock.patch.object(self.overlay.os, "confstr", side_effect=ValueError("unknown"), create=True), \
+                mock.patch.object(self.overlay, "HEADLESS_PARENT", None), mock.patch.dict(os.environ, {"TMPDIR": str(self.parent)}):
+            self.assertEqual(self.start("agent"), "agent-not-started")
+        self.assertEqual((self.calls, list(self.parent.iterdir())), ([], []))
 
     def test_a_macos_user_temp_folder_inside_the_state_folder_is_refused(self):  # release gate S-1
         inside = self.state / "tmp"

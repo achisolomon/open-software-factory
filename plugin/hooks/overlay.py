@@ -153,11 +153,18 @@ def check_headless_parent(parent):
 
 
 def darwin_temp():
-    """macOS's per-user temp folder, which the session sandbox cannot write; None on other systems."""
-    try:
-        return os.confstr("CS_DARWIN_USER_TEMP_DIR") or None
-    except (AttributeError, ValueError, OSError):
+    """macOS's per-user temp folder, which the session sandbox cannot write; None on other systems. On macOS a missing
+    value refuses the call (OSError) rather than falling back to the sandbox-writable TMPDIR."""
+    if sys.platform != "darwin":
         return None
+    try:
+        temp = os.confstr(65537)  # _CS_DARWIN_USER_TEMP_DIR: CPython has no name for it, only the number
+    except (ValueError, OSError):
+        temp = None
+    if not temp:
+        print("retro: macOS did not name the user temp folder; refusing", file=sys.stderr)
+        raise OSError(errno.EINVAL, "the user temp folder is unknown")
+    return temp
 
 
 def system_temp():
