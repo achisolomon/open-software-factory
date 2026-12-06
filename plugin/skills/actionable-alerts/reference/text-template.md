@@ -1,6 +1,6 @@
 # Alert text template
 
-Five headings, in this order: Customer impact, What happens if not handled, Priority, Do now (numbered, the last step says how to confirm the fix), Investigate. The first line is the subject: `[P<N>] <customer symptom> (<env>)`. Names here are made up.
+Five headings, in this order: Customer impact, What happens if not handled, Priority, Do now (numbered, the last step says how to confirm the fix), Investigate. The first line is the subject: `[P<N>] <customer symptom> (<env>)`. For capacity, quota or storage, the symptom is what the customer will lose when the resource runs out, not the resource. Names here are made up.
 
 A thing nobody can act on is not an alert. Write a decision block instead.
 

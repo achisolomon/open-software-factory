@@ -33,7 +33,7 @@ P1 act now (mobile push plus email). P2 act today (email). P3 act this week (iss
 - AS-1c: channels match the priority (the project config holds the pattern).
 
 ### AS-2 Subject
-The subject is `[P<N>] <customer symptom in plain words> (<env>)`. Never the metric name.
+The subject is `[P<N>] <customer symptom in plain words> (<env>)`. Never the metric name. For a build-up risk (capacity, quota, storage), the subject names what the customer will lose when the resource runs out, not the resource. Example: "[P3] Shop owners' nightly order export will stop in about 10 days (prod)", not "Export storage will be full in about 10 days".
 - AS-2a: a subject is set.
 - AS-2b: it starts with the `[P<N>] ` prefix.
 - AS-2c: it ends with the environment suffix (the project config holds the suffixes).
