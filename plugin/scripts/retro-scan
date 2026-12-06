@@ -124,6 +124,7 @@ COMPACT_COMMAND = "<command-name>/compact"
 DECISION_Q = re.compile(r"(?:^|\s)Q:\s*")
 DECISIONS_MAX_BYTES = 1_000_000  # decisions.md is read-capped: it is project content, not trusted input
 DECISION_LINE_MAX = 2000
+MAX_WORKTREES = 50  # linked worktrees whose factory logs are read
 TYPED_WORDS_CAP = 200  # a pasted text costs typing time only up to this many words per touch
 READ_WORDS_PER_MIN = 230
 TYPE_WORDS_PER_MIN = 35
@@ -720,21 +721,58 @@ def median_of(values, why):
 
 def read_factory_file(project, name):
     """Text of docs/factory/<name> (capped), or None for a missing file, a symlink or anything but a regular file. The
-    file is project content, not trusted: no link is followed and a FIFO never blocks the open."""
-    path = Path(project) / "docs" / "factory" / name
+    file is project content, not trusted: no link is followed at any step (each step opens from the one before, so a link
+    swapped in after a check is refused) and a FIFO never blocks the open. `project` must already be a resolved path."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    steps, fds = (project, "docs", "factory"), []
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        for step in steps:
+            fds.append(os.open(step, dir_flags, dir_fd=fds[-1] if fds else None))
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1])
     except OSError:
         return None
+    finally:
+        for opened in fds:
+            os.close(opened)
     with os.fdopen(fd, "rb") as f:
         if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
             return None
         return f.read(DECISIONS_MAX_BYTES).decode("utf-8", errors="ignore")
 
 
+def project_worktrees(project):
+    """Linked worktree folders under the project folder whose docs/factory may be read. The list comes from git metadata a
+    sandboxed session can write (S-7), so each entry must resolve inside the project, be a real folder, and have no link
+    at the folder, `docs` or `docs/factory`. `-z` keeps a newline in a path inside one entry."""
+    listing = git_out(project, "worktree", "list", "--porcelain", "-z")
+    fields = (listing or "").split("\0")
+    paths = [f[len("worktree "):] for f in fields if f.startswith("worktree ")][:MAX_WORKTREES + 1]  # + the main checkout
+    root = os.path.realpath(project)
+    kept = []
+    for path in paths:
+        real = os.path.realpath(path)
+        if real == root or not real.startswith(root + os.sep) or not os.path.isdir(path):
+            continue
+        folder = Path(path)
+        if not any(p.is_symlink() for p in (folder, folder / "docs", folder / "docs" / "factory")):
+            kept.append(real)
+    return kept[:MAX_WORKTREES]
+
+
+def factory_texts(project, name):
+    """Texts of docs/factory/<name> in the main checkout and in each kept worktree; a missing or refused file is left out."""
+    texts = (read_factory_file(folder, name) for folder in [os.path.realpath(project), *project_worktrees(project)])
+    return [t for t in texts if t is not None]
+
+
+def unique_lines(texts):
+    """Stripped, length-capped lines of all texts; a line repeated in the main checkout and a worktree counts once."""
+    return list(dict.fromkeys(line.strip()[:DECISION_LINE_MAX] for text in texts for line in text.splitlines()))
+
+
 def decided_questions(project):
     """Normalized questions the project's decisions.md already answers (its `Q:` lines)."""
-    text = read_factory_file(project, "decisions.md")
+    text = read_factory_file(os.path.realpath(project), "decisions.md")
     if text is None:
         return set()
     found = set()
@@ -808,11 +846,11 @@ def tokens_metric(usage, gh_result):
 
 def mistake_lines(project):
     """[(date, kind, theme)] of docs/factory/mistakes.md, or None when the file is missing or unreadable."""
-    text = read_factory_file(project, "mistakes.md")
-    if text is None:
+    texts = factory_texts(project, "mistakes.md")
+    if not texts:
         return None
-    found = (MISTAKE.match(line[:DECISION_LINE_MAX]) for line in text.splitlines())
-    return [m.groups() for m in found if m]
+    kept = unique_lines(texts)
+    return [m.groups() for m in (MISTAKE.match(line) for line in kept) if m]
 
 
 def mistake_metrics(project, since, until, gh_result):
@@ -847,10 +885,10 @@ def done_hours(project, since, until):
 
 def flow_events(project):
     """[(time, item, kind)] of docs/factory/flow.md in time order, or None when the file is missing or unreadable."""
-    text = read_factory_file(project, "flow.md")
-    if text is None:
+    texts = factory_texts(project, "flow.md")
+    if not texts:
         return None
-    found = (FLOW_LINE.match(line[:DECISION_LINE_MAX]) for line in text.splitlines())
+    found = (FLOW_LINE.match(line) for line in unique_lines(texts))
     return sorted((stamp(m.group(1)), m.group(2), m.group(3)) for m in found if m)
 
 

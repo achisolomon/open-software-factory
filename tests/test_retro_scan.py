@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2289,6 +2290,188 @@ class BusinessChecksTests(DeliveryTestCase):
     def test_the_hash_input_cannot_be_forged_with_a_tab_in_a_name(self):  # nit
         module = load_module()
         self.assertNotEqual(module.block_hash([["a", "b\tc", None]]), module.block_hash([["a\tb", "c", None]]))
+
+
+class WorktreeLogTests(DeliveryTestCase):
+    """RF-10: mistakes.md and flow.md written in task worktrees count, read through the capped, link-refusing reader."""
+    LINE = "- {} | developer | {} | {} | what | Rule: r | promoted: -"
+
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                                           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"})
+        env.start()
+        self.addCleanup(env.stop)
+        for leaked in ("GIT_DIR", "GIT_WORK_TREE"):
+            os.environ.pop(leaked, None)
+        self.proj = self.f.base / "acme-notes"
+        (self.proj / "docs" / "factory").mkdir(parents=True)
+        self.git("init", "-q", folder=self.proj)
+        self.git("commit", "--allow-empty", "-q", "-m", "init", folder=self.proj)
+        self.module = load_module()
+
+    def add_worktree(self, path):
+        self.git("worktree", "add", "-q", "--detach", str(path), folder=self.proj)
+        return Path(path)
+
+    def put(self, folder, *lines, name="mistakes.md"):
+        path = Path(folder) / "docs" / "factory" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n")
+        return path
+
+    def defect(self, theme="splash-size", date=TODAY):
+        return self.LINE.format(date, "defect", theme)
+
+    def lines(self):
+        return self.module.mistake_lines(str(self.proj))
+
+    def other_project_log(self):
+        """A mistakes.md of another project that a link in a worktree could expose."""
+        return self.put(self.f.base / "other", self.defect("secret-theme"))
+
+    def porcelain(self, *paths):
+        return "".join(f"worktree {p}\0HEAD abc\0detached\0\0" for p in (self.proj, *paths))
+
+    def patched_listing(self, *paths):
+        return mock.patch.object(self.module, "git_out", return_value=self.porcelain(*paths))
+
+    def test_defects_per_pr_counts_a_mistakes_md_that_exists_only_in_a_task_worktree(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.put(wt, self.defect("a-one"), self.defect("b-two"), self.defect("c-three", date="2020-01-01"))
+        self.f.session(str(self.proj), [user("go", NOW - 100, str(self.proj))])
+        card = self.f.run("--project", str(self.proj), "--since", iso(NOW - 3600), **self.fake_gh(prs=1))["scorecard"]
+        self.assertEqual(card["defects_per_pr"], {"value": 2.0})
+        self.assertNotIn("kpi_store", self.f.stderr)
+
+    def test_a_line_in_the_main_checkout_and_a_worktree_counts_once_and_distinct_lines_all_count(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.put(self.proj, self.defect("shared-one"), self.defect("main-only"))
+        self.put(wt, self.defect("shared-one"), self.defect("tree-only"))
+        self.assertEqual(sorted(t for _d, _k, t in self.lines()), ["main-only", "shared-one", "tree-only"])
+
+    def test_every_worktree_is_read_not_only_the_first(self):
+        for n in (1, 2, 3):
+            self.put(self.add_worktree(self.proj / ".claude" / "worktrees" / f"t-{n}"), self.defect(f"theme-{n}"))
+        self.assertEqual(sorted(t for _d, _k, t in self.lines()), ["theme-1", "theme-2", "theme-3"])
+
+    def test_no_file_anywhere_leaves_the_why_as_no_mistakes_md(self):
+        self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.f.session(str(self.proj), [user("go", NOW - 100, str(self.proj))])
+        card = self.f.run("--project", str(self.proj), "--since", iso(NOW - 3600), **self.fake_gh(prs=1))["scorecard"]
+        self.assertEqual(card["defects_per_pr"], {"value": None, "why": "no mistakes.md"})
+
+    def test_flow_md_lines_of_main_and_worktree_are_merged_without_repeats(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        started = "2026-01-01T10:00Z | T-001 | started | x"
+        self.put(self.proj, started, name="flow.md")
+        self.put(wt, started, "2026-01-01T12:00Z | T-001 | prod | x", name="flow.md")
+        events = self.module.flow_events(str(self.proj))
+        self.assertEqual([kind for _t, _item, kind in events], ["started", "prod"])
+
+    def test_a_worktree_outside_the_project_folder_is_not_read(self):
+        self.put(self.add_worktree(self.f.base / "elsewhere-wt"), self.defect())
+        self.assertIsNone(self.lines())
+
+    def test_a_sibling_folder_with_a_shared_name_prefix_is_not_read(self):
+        self.put(self.add_worktree(self.f.base / "acme-notes-private"), self.defect())
+        self.assertIsNone(self.lines())
+
+    def test_a_mistakes_md_that_is_a_symlink_in_a_worktree_is_not_read(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        (wt / "docs" / "factory").mkdir(parents=True)
+        (wt / "docs" / "factory" / "mistakes.md").symlink_to(self.other_project_log())
+        self.assertIsNone(self.lines())
+
+    def test_a_docs_symlink_in_a_worktree_is_not_followed(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.other_project_log()
+        (wt / "docs").symlink_to(self.f.base / "other" / "docs")
+        self.assertIsNone(self.lines())
+
+    def test_a_docs_factory_symlink_in_a_worktree_is_not_followed(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.other_project_log()
+        (wt / "docs").mkdir()
+        (wt / "docs" / "factory").symlink_to(self.f.base / "other" / "docs" / "factory")
+        self.assertIsNone(self.lines())
+
+    def test_a_worktree_folder_that_is_a_symlink_to_a_folder_inside_the_project_is_not_followed(self):
+        target = self.proj / "inside"
+        self.put(target, self.defect("inside-theme"))
+        folder = self.proj / ".claude" / "worktrees" / "t-1"
+        folder.parent.mkdir(parents=True)
+        folder.symlink_to(target)
+        with self.patched_listing(folder):
+            self.assertIsNone(self.lines())
+
+    def test_a_docs_folder_swapped_for_a_link_after_the_listing_is_not_read(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.put(wt, self.defect("real-theme"))
+        self.other_project_log()
+        kept = self.module.project_worktrees(str(self.proj))
+        shutil.rmtree(wt / "docs")
+        (wt / "docs").symlink_to(self.f.base / "other" / "docs")
+        with mock.patch.object(self.module, "project_worktrees", return_value=kept):
+            self.assertIsNone(self.lines())
+
+    def test_two_different_lines_with_the_same_date_kind_and_theme_both_count(self):
+        self.put(self.proj, self.defect("same-theme"), self.defect("same-theme").replace("what", "other what"))
+        self.assertEqual(len(self.lines()), 2)
+
+    def test_two_flow_lines_with_the_same_time_item_and_kind_but_different_text_both_count(self):
+        self.put(self.proj, "2026-01-01T10:00Z | T-001 | started | x", "2026-01-01T10:00Z | T-001 | started | y",
+                 name="flow.md")
+        self.assertEqual(len(self.module.flow_events(str(self.proj))), 2)
+
+    def test_worktree_themes_and_items_never_reach_the_output(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.put(wt, self.defect("zz-wt-theme"))
+        self.put(wt, "2026-01-01T10:00Z | ZZ-901 | started | x", name="flow.md")
+        self.f.session(str(self.proj), [user("go", NOW - 100, str(self.proj))])
+        out = self.f.run("--project", str(self.proj), "--since", iso(NOW - 3600), **self.fake_gh(prs=1))
+        self.assertNotIn("zz-wt-theme", json.dumps(out) + self.f.stderr)
+        self.assertNotIn("ZZ-901", json.dumps(out) + self.f.stderr)
+
+    def test_a_prunable_worktree_whose_folder_was_deleted_is_skipped(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.put(wt, self.defect())
+        shutil.rmtree(wt)
+        self.assertIn("worktree " + str(wt), subprocess.run([*GIT, "-C", str(self.proj), "worktree", "list", "--porcelain"],
+                                                            capture_output=True, text=True, check=True).stdout)
+        self.assertIsNone(self.lines())
+
+    def test_a_file_over_the_byte_cap_is_read_only_up_to_the_cap(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.put(wt, self.defect("kept-one"), "x" * 600, self.defect("past-the-cap"))
+        with mock.patch.object(self.module, "DECISIONS_MAX_BYTES", 400):
+            self.assertEqual([t for _d, _k, t in self.lines()], ["kept-one"])
+
+    def test_only_fifty_worktrees_are_read(self):
+        folders = []
+        for n in range(60):
+            folder = self.proj / ".claude" / "worktrees" / f"w{n}"
+            self.put(folder, self.defect(f"theme-{n}"))
+            folders.append(folder)
+        with self.patched_listing(*folders):
+            self.assertEqual(sorted(t for _d, _k, t in self.lines()), sorted(f"theme-{n}" for n in range(50)))
+
+    def test_a_worktree_path_holding_a_newline_is_one_entry(self):
+        folder = self.proj / ".claude" / "worktrees" / "a\nb"
+        self.put(folder, self.defect("odd-name"))
+        with self.patched_listing(folder):
+            self.assertEqual([t for _d, _k, t in self.lines()], ["odd-name"])
+
+    def test_a_path_starting_with_a_dash_is_one_entry_that_is_never_passed_to_git(self):
+        with self.patched_listing("-evil") as git_out, mock.patch.object(self.module.subprocess, "run") as run:
+            self.assertIsNone(self.lines())
+        run.assert_not_called()
+        git_out.assert_called_once_with(str(self.proj), "worktree", "list", "--porcelain", "-z")
+
+    def test_a_failed_worktree_listing_leaves_the_main_checkout_log_counted(self):
+        self.put(self.proj, self.defect("main-only"))
+        with mock.patch.object(self.module, "git_out", return_value=None):
+            self.assertEqual([t for _d, _k, t in self.lines()], ["main-only"])
 
 
 if __name__ == "__main__":
