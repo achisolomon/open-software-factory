@@ -58,8 +58,10 @@ Every command except check, lessons and scrub holds an exclusive lock on <state>
                                                         write failure (read-only disk, full disk). Creates the state
                                                         folder when missing; leaves no probe file behind
   retro-check trend --project P --metrics FILE          per numeric scorecard key: this_week, previous (up to 4 weekly
-                                                        values, oldest first, "now" rows left out) and plateau (the
-                                                        last 3 week-over-week moves are each under 5%). Read-only
+                                                        values, oldest first, from the project's 7-day week rows
+                                                        in the KPI store only) and plateau (the last 3 week-over-week
+                                                        moves are each under 5%). A scan that is not 7 days long gives
+                                                        this_week from the newest week row. Read-only
 Exit codes: 0 done or clean, 1 a check said no (hits, refused entry), 2 bad input or not allowed.
 Stdlib only, Python 3.9+.
 """
@@ -79,6 +81,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import kpi_store  # noqa: E402
 import overlay  # noqa: E402
 import retro_kpi  # noqa: E402
 from retro_publish import (CheckError, checked_metrics, checked_project, checked_retros_dir,  # noqa: E402,F401
@@ -534,15 +537,11 @@ def cmd_writable():
     return {"writable": True}, 0
 
 
-def is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
 def scorecard_values(source):
     """{key: value} for each numeric scorecard cell ({"value": n | null, "why": ...}) of a scan or a history row."""
     card = source.get("scorecard")
     cells = card.items() if isinstance(card, dict) else ()
-    return {k: c["value"] for k, c in cells if isinstance(c, dict) and is_number(c.get("value"))}
+    return {k: c["value"] for k, c in cells if isinstance(c, dict) and kpi_store.is_number(c.get("value"))}
 
 
 def plateaued(series):
@@ -554,17 +553,28 @@ def plateaued(series):
     return all(abs(b - a) < PLATEAU_MOVE * abs(a) if a else b == a for a, b in zip(recent, recent[1:]))
 
 
+def week_values(row):
+    """{key: number} of a store row: its group values and its supporting values."""
+    supporting = row.get("supporting")
+    cells = [v for group in row["groups"].values() for v in group.items()]
+    cells += supporting.items() if isinstance(supporting, dict) else ()
+    return {k: v for k, v in cells if kpi_store.is_number(v)}
+
+
 def cmd_trend(project, metrics_path):
     metrics = checked_metrics(metrics_path)
     checked_project(Path(metrics_path).resolve().parent, project)
     require_scan_of(metrics, project)
-    # "now" rows are on-demand, not a week: they would distort the week-over-week moves
-    rows = [r for r in overlay.read_jsonl(overlay.history_file())
-            if r.get("project") == project and r.get("kind") != "now"]
+    weeks = kpi_store.week_rows(kpi_store.project_key(project))
+    window = metrics.get("window") or {}
+    if kpi_store.window_days(window.get("since"), window.get("until")) == 7 or not weeks:
+        this_week, rows = scorecard_values(metrics), weeks
+    else:  # like for like: a scan that is not a week is never set against week rows (F-2)
+        this_week, rows = week_values(weeks[-1]), weeks[:-1]
     out = {}
-    for key, value in scorecard_values(metrics).items():
+    for key, value in this_week.items():
         # filter per key first, so a key missing from the newest rows looks further back for 4 values
-        earlier = [v[key] for v in map(scorecard_values, rows) if key in v][-TREND_WEEKS:]
+        earlier = [v[key] for v in map(week_values, rows) if key in v][-TREND_WEEKS:]
         out[key] = {"this_week": value, "previous": earlier, "plateau": plateaued(earlier + [value])}
     return out, 0
 

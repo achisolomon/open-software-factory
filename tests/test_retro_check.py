@@ -18,6 +18,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1] / "plugin"
 sys.path.insert(0, str(ROOT / "hooks"))
 import overlay  # noqa: E402
+sys.path.insert(0, str(ROOT / "scripts"))
+import kpi_store  # noqa: E402
 
 CHECK = ROOT / "scripts" / "retro-check"
 
@@ -1414,17 +1416,46 @@ class CheckCliTests(unittest.TestCase):
         self.check("writable")
         self.assertFalse((self.state / "overlay" / ".lock").exists())
 
-    def seed_history(self, *values, kind="daily"):
-        self.state.mkdir(parents=True, exist_ok=True)
-        rows = [{"project": str(self.project), "kind": kind, "scorecard": {"touches": {"value": v}}} for v in values]
-        with open(self.state / "retro-metrics.jsonl", "a", encoding="utf-8") as f:
+    def store_row(self, value, kind="week", window_days=7, project=None, key="touches"):
+        """A KPI store row (RF-08) whose `touches` supporting value, or `questions` group value, is `value`.
+        Each row ends a day later than the one before, so the store order is the time order."""
+        self.rows_made = getattr(self, "rows_made", 0) + 1
+        day = self.rows_made
+        row = {"schema": 1, "at": "2026-11-01T00:00:00+00:00", "project_slug": "acme-shop",
+               "project_key": kpi_store.project_key(project or self.project),
+               "since": "2026-10-01T00:00:00+00:00", "until": f"2026-11-{day:02d}T00:00:00+00:00",
+               "window_days": window_days, "kind": kind, "groups": {"attention": {"questions": None}},
+               "supporting": {"touches": None}, "whys": {}}
+        if key == "touches":
+            row["supporting"]["touches"] = value
+        else:
+            row["groups"]["attention"]["questions"] = value
+        return row
+
+    def seed_store(self, *rows, raw=()):
+        path = self.state / "kpi" / "history.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
             f.writelines(json.dumps(r) + "\n" for r in rows)
+            f.writelines(line + "\n" for line in raw)
+
+    def seed_history(self, *values, **row_fields):
+        self.seed_store(*(self.store_row(v, **row_fields) for v in values))
+
+    def scan_of_days(self, days, **scorecard):
+        path = self.metrics_with_scorecard(**scorecard)
+        data = json.loads(path.read_text())
+        data["window"] = {"since": "2026-11-01T00:00:00+00:00", "until": f"2026-11-{1 + days:02d}T00:00:00+00:00"}
+        path.write_text(json.dumps(data))
+        return path
+
+    def trend_of(self, scan_path):
+        self.report()  # writes due.json for the run folder
+        return self.check("trend", "--project", self.project, "--metrics", scan_path)
 
     def trend(self, this_week, *, history=(), **extra):
-        self.report()  # writes due.json for the run folder
         self.seed_history(*history)
-        return self.check("trend", "--project", self.project, "--metrics",
-                          self.metrics_with_scorecard(touches=this_week, **extra))["touches"]
+        return self.trend_of(self.scan_of_days(7, touches=this_week, **extra))["touches"]
 
     def test_trend_with_no_previous_rows_has_no_plateau(self):  # T-024 AC5
         self.assertEqual(self.trend(10), {"this_week": 10, "previous": [], "plateau": False})
@@ -1446,25 +1477,55 @@ class CheckCliTests(unittest.TestCase):
         self.assertTrue(self.trend(0, history=(0, 0, 0, 0))["plateau"])
         self.assertFalse(self.trend(1, history=(0, 0, 0, 0))["plateau"])
 
-    def test_trend_skips_now_rows_and_old_rows_with_no_numeric_value_for_the_key(self):  # #262 item 1
-        self.seed_history(1, 2, kind="now")
-        self.seed_history(10)
-        project = str(self.project)
-        with open(self.state / "retro-metrics.jsonl", "a", encoding="utf-8") as f:
-            for row in ({"project": project, "scorecard": {"touches": {"value": None, "why": "none"}}},
-                        {"project": project, "scorecard": {"other": {"value": 3}}},
-                        {"project": project, "scorecard": {"touches": "bad"}},
-                        {"project": project, "headline": {}}):
-                f.write(json.dumps(row) + "\n")
-            f.write("{malformed\n")
-        self.assertEqual(self.trend(10)["previous"], [10])
+    def test_trend_skips_week_rows_with_no_numeric_value_for_the_key_and_a_corrupt_line(self):  # #262 item 1, RF-08
+        self.seed_store(self.store_row(10), raw=["{malformed"])
+        self.seed_store(self.store_row(None), self.store_row(3, key="questions"), self.store_row(12))
+        self.assertEqual(self.trend(10)["previous"], [10, 12])
+
+    def test_trend_orders_week_rows_by_time_not_by_text_when_the_offsets_differ(self):  # RF-08
+        early, late = self.store_row(1), self.store_row(2)
+        early["until"], late["until"] = "2026-11-10T01:00:00+05:00", "2026-11-10T00:00:00+00:00"  # 09-20:00Z, then 10-00:00Z
+        self.seed_store(late, early)
+        self.assertEqual(self.trend(3)["previous"], [1, 2])
+
+    def test_trend_on_a_scan_that_is_not_a_week_with_no_week_rows_reports_the_scan(self):  # RF-08
+        self.report()
+        out = self.trend_of(self.scan_of_days(1, touches=999))["touches"]
+        self.assertEqual(out, {"this_week": 999, "previous": [], "plateau": False})
 
     def test_trend_looks_further_back_when_the_newest_rows_lack_the_key(self):  # #227, #262 item 3
         self.seed_history(1, 2, 3, 4, 5)
-        with open(self.state / "retro-metrics.jsonl", "a", encoding="utf-8") as f:
-            f.writelines(json.dumps({"project": str(self.project), "scorecard": {"other": {"value": 9}}}) + "\n"
-                         for _ in range(2))
+        self.seed_store(self.store_row(9, key="questions"), self.store_row(9, key="questions"))
         self.assertEqual(self.trend(6)["previous"], [2, 3, 4, 5])
+
+    def test_trend_previous_holds_only_the_week_rows_of_a_project_with_daily_rows(self):  # RF-08
+        self.seed_store(self.store_row(1, kind="daily", window_days=1), self.store_row(20), self.store_row(2, kind="daily", window_days=1),
+                        self.store_row(30), self.store_row(3, kind="now", window_days=1))
+        self.assertEqual(self.trend(40)["previous"], [20, 30])
+
+    def test_trend_on_a_scan_that_is_not_a_week_reports_the_newest_week_row_not_the_scan(self):  # RF-08, F-2
+        self.seed_history(20, 30)
+        self.report()
+        out = self.trend_of(self.scan_of_days(1, touches=999))["touches"]
+        self.assertEqual(out, {"this_week": 30, "previous": [20], "plateau": False})
+
+    def test_trend_ignores_rows_that_are_not_a_week_by_their_window_length(self):  # RF-08
+        self.seed_store(*(self.store_row(v, window_days=w) for v, w in
+                          ((1, 1), (8, 8), (9, None), (10, "7"), (11, True), (12, 7.0))), self.store_row(7, kind="daily"),
+                        self.store_row(5))
+        self.assertEqual(self.trend(6)["previous"], [5])
+
+    def test_trend_ignores_the_old_metrics_history_file(self):  # RF-08
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "retro-metrics.jsonl").write_text(
+            json.dumps({"project": str(self.project), "kind": "daily", "scorecard": {"touches": {"value": 50}}}) + "\n")
+        self.seed_store(raw=["{malformed"])  # a store that holds no readable row must not fall back to the old file
+        self.assertEqual(self.trend(10)["previous"], [])
+
+    def test_trend_ignores_the_week_rows_of_another_project_with_the_same_slug(self):  # RF-08, F-8
+        other = self.base / "work" / "acme-shop-other"
+        self.seed_store(self.store_row(77, project=other), self.store_row(5))
+        self.assertEqual(self.trend(6)["previous"], [5])
 
     def test_writable_says_what_failed_on_a_read_only_disk_without_the_sandbox_fix(self):  # #262 item 4
         module = load_check()

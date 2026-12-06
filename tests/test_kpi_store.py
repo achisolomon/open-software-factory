@@ -1,5 +1,6 @@
 """RT-015: the KPI history store round-trips, imports once, skips corrupt lines and refuses a newer schema."""
 import contextlib
+import datetime
 import importlib.machinery
 import importlib.util
 import io
@@ -46,6 +47,75 @@ class StoreTests(unittest.TestCase):
         self.assertIsNone(back["groups"]["quality"]["defects_per_pr"])
         self.assertEqual(back["groups"]["attention"]["attention_min"], 0.0)
         self.assertNotIn("/work", json.dumps(back))
+
+    def week_scan(self, project="/work/Alpha", days=7):
+        until = f"2026-12-{1 + days:02d}T00:00:00+00:00"
+        return dict(scan(project, until), window={"since": "2026-12-01T00:00:00+00:00", "until": until})
+
+    def test_a_week_scan_record_has_window_days_7_project_key_and_supporting_and_is_sound(self):  # RF-08
+        card = dict(scan()["scorecard"], touches={"value": 4}, task_cycle_h={"value": {"median": 2}},
+                    autonomy_ratio={"value": None, "why": "none"})
+        record = self.store.make_record(dict(self.week_scan(), scorecard=card), "week")
+        self.assertEqual(record["window_days"], 7)
+        self.assertEqual(record["supporting"]["touches"], 4)
+        self.assertIsNone(record["supporting"]["autonomy_ratio"])
+        self.assertIsNone(record["supporting"]["task_cycle_h"])  # a dict is not a scalar
+        self.assertEqual(sorted(record["supporting"]), sorted(self.store.retro_kpi.SUPPORTING))
+        self.assertRegex(record["project_key"], r"^[0-9a-f]{12}$")
+        self.assertNotIn("/work", record["project_key"])
+        self.assertTrue(self.store.sound(record))
+
+    def test_window_days_counts_whole_days_and_is_none_for_a_bad_time(self):  # RF-08
+        self.assertEqual(self.store.make_record(scan(), "daily")["window_days"], 7)  # 7 days 10 hours
+        self.assertEqual(self.store.make_record(self.week_scan(days=1), "daily")["window_days"], 1)
+        self.assertIsNone(self.store.make_record(dict(scan(), window={"since": "x", "until": "y"}), "daily")["window_days"])
+
+    def add_row(self, project="/work/Alpha", **fields):
+        record = dict(self.store.make_record(self.week_scan(project), "week"), **fields)
+        self.store.append(record)
+        return record
+
+    def test_week_rows_keep_only_the_int_7_week_rows_of_the_project_oldest_first(self):  # RF-08
+        newer, older = "2026-12-20T00:00:00+00:00", "2026-12-10T00:00:00+00:00"
+        self.add_row(until=newer)
+        self.add_row(until=older)
+        for window_days in (1, 8, None, "7", True, 7.0):
+            self.add_row(window_days=window_days)
+        self.add_row(kind="daily")
+        self.add_row(kind="now")
+        self.add_row("/work/Beta")
+        rows = self.store.week_rows(self.store.project_key("/work/Alpha"))
+        self.assertEqual([r["until"] for r in rows], [older, newer])
+
+    def test_a_row_with_no_window_days_from_before_0_12_1_is_not_a_week_row(self):  # RF-08
+        record = self.add_row()
+        with open(self.store.store_file(), "a") as out:
+            out.write(json.dumps({k: v for k, v in record.items() if k not in ("window_days", "project_key")}) + "\n")
+        self.assertEqual(len(self.store.week_rows(self.store.project_key("/work/Alpha"))), 1)
+
+    def test_slugs_that_collide_do_not_share_week_rows_or_recent_week(self):  # RF-08, F-8
+        mobile_app, mobile_api = "/work/acme-notes-mobile-app", "/work/acme-notes-mobile-api"
+        self.assertEqual(self.store.slug_of(mobile_app), self.store.slug_of(mobile_api))
+        self.add_row(mobile_app)
+        now = datetime.datetime(2026, 12, 9, tzinfo=datetime.timezone.utc)
+        self.assertEqual(len(self.store.week_rows(self.store.project_key(mobile_app))), 1)
+        self.assertEqual(self.store.week_rows(self.store.project_key(mobile_api)), [])
+        self.assertTrue(self.store.has_recent_week(self.store.project_key(mobile_app), now))
+        self.assertFalse(self.store.has_recent_week(self.store.project_key(mobile_api), now))
+
+    def test_has_recent_week_is_true_only_when_the_week_row_ended_under_7_days_ago(self):  # RF-08
+        self.add_row(until="2026-12-08T00:00:00+00:00")
+        key = self.store.project_key("/work/Alpha")
+        utc = datetime.timezone.utc
+        self.assertTrue(self.store.has_recent_week(key, datetime.datetime(2026, 12, 14, 23, 59, tzinfo=utc)))
+        self.assertFalse(self.store.has_recent_week(key, datetime.datetime(2026, 12, 15, tzinfo=utc)))  # exactly 7 days
+        self.assertFalse(self.store.has_recent_week(key, datetime.datetime(2026, 12, 20, tzinfo=utc)))
+
+    def test_has_recent_week_ignores_daily_rows_and_a_row_with_no_readable_until(self):  # RF-08
+        self.add_row(kind="daily", until="2026-12-08T00:00:00+00:00")
+        self.add_row(until="not a time")
+        now = datetime.datetime(2026, 12, 9, tzinfo=datetime.timezone.utc)
+        self.assertFalse(self.store.has_recent_week(self.store.project_key("/work/Alpha"), now))
 
     def test_read_filters_by_project_and_since(self):
         self.store.append(self.store.make_record(scan("/w/a", "2026-11-27T00:00:00+00:00"), "daily"))
