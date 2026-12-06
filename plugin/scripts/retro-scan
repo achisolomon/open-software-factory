@@ -38,6 +38,7 @@ import errno
 import fnmatch
 import functools
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -76,6 +77,7 @@ GH_WRITE = re.compile(
 QUOTED = re.compile(r'"[^"]*"|\'[^\']*\'')
 LIST_LIMIT = 50
 REMOTE_TIMEOUT = 20
+MAX_SKIP_LINES = 20  # per-project "not due" lines on stderr; the rest are counted in "and <k> more"
 MERGED_SUBJECT = re.compile(r"\(#\d+\)$|^Merge pull request #\d+")
 SKIPPED = set()  # transcript files that could not be read this run, reported so a bad file is visible
 BLOCKED = set()  # folders macOS privacy hid this run (EPERM), reported so the daily launcher can say why
@@ -83,7 +85,36 @@ CORRECTION = re.compile(r"\b(no|don't|dont|do not|stop|why did|why are|wrong|ins
                         r"never|shouldn't|should not|too slow|too long|waste)\b", re.I)
 PREFERENCE = re.compile(r"\b(i prefer|i want|i'd rather|from now on|always|please use|let's use)\b", re.I)
 PRAISE = re.compile(r"\b(great|perfect|thanks|thank you|nice|good job|well done|love it|works now)\b", re.I)
-HOOK_REASON = re.compile(r"(Blocked: [^.(\n]{0,80}|Software Factory[^:\n]*: [^.\n]{0,80})")
+# Ordered (pattern, slug) rows: the first match names a hook block, so a specific row sits before a general one.
+# The meeting folds a key outside [a-z0-9-]{1,40} into "other", so every slug is a fixed kebab word.
+HOOK_SLUGS = tuple((re.compile(pattern), slug) for pattern, slug in (
+    (r"Software Factory approvals: not yet approved", "approvals-not-approved"),
+    (r"Software Factory approvals: [^\n]{0,60} asks for", "approvals-ask"),
+    (r"Software Factory approvals: ", "approvals"),
+    (r"Software Factory reply check", "reply-check"),
+    (r"Blocked: the question", "ask-no-owner-tag"),
+    (r"Software Factory: this command blocks your turn", "no-wait"),
+    (r"Software Factory gate: this agent may run only", "gate-gh-only"),
+    (r"Software Factory gate: [^\n]*writes a file from the shell", "gate-file-write"),
+    (r"Software Factory gate: ", "gate"),
+    (r"Software Factory: only send_message", "gmail-send-only"),
+    (r"Software Factory: the digest send guard failed", "gmail-guard-failed"),
+    (r"Software Factory: `[^`]*` is outside the project folder", "project-bounds"),
+    (r"Software Factory: project bounds hook cannot load", "project-bounds-load"),
+    (r"Software Factory: retro-check approve", "retro-approve"),
+    (r"Software Factory: shell form", "shell-form"),
+    (r"Blocked: [^\n]*? on `fable`", "model-fable"),
+    (r"Blocked: [^\n]*? is a read-only lookup", "model-haiku-lookup"),
+    (r"Blocked: [^\n]*? on effort", "model-effort"),
+    (r"Blocked: dispatch of [^\n]*? has no explicit `model`", "model-missing"),
+    (r"Blocked: no `cd X && cmd` chains", "user-hook-cd-chain"),
+    (r"Blocked: no `sleep N; cmd` polling", "user-hook-sleep"),
+    (r"Blocked: a shell variable used as the path", "user-hook-variable-path"),
+    (r"Blocked: a `for` loop around", "user-hook-loop"),
+    (r"classifier[^\n]{0,60}no verdict", "classifier-no-verdict"),
+    (r"Software Factory: ", "hook-denied"),
+))
+UNLISTED_HOOK = "unlisted"
 HUMAN_ORIGINS = (None, "human")  # turnOrigin of a message the owner typed; scheduled, task_notification and peer are not
 CRON_PREFIX = 60  # older transcripts carry no flags on a cron prompt: match its first characters against CronCreate
 CRON_MIN = 20  # a shorter prompt is too generic to match anything
@@ -94,6 +125,9 @@ COMPACT_COMMAND = "<command-name>/compact"
 DECISION_Q = re.compile(r"(?:^|\s)Q:\s*")
 DECISIONS_MAX_BYTES = 1_000_000  # decisions.md is read-capped: it is project content, not trusted input
 DECISION_LINE_MAX = 2000
+MAX_REVIEW_FILES = 200  # review reports counted per worktree
+FACTORY_LOGS = ("mistakes.md", "flow.md")
+MAX_WORKTREES = 50  # linked worktrees whose factory logs are read
 TYPED_WORDS_CAP = 200  # a pasted text costs typing time only up to this many words per touch
 READ_WORDS_PER_MIN = 230
 TYPE_WORDS_PER_MIN = 35
@@ -211,15 +245,28 @@ def project_root(cwd):
     worktree that holds its own tracked docs/factory/status.md."""
     if not cwd:
         return None
-    start = Path(WORKTREE.split(cwd, 1)[0])
+    start, home = Path(WORKTREE.split(cwd, 1)[0]), Path(os.path.realpath(Path.home()))
     # shortcut: a removed worktree outside .claude/worktrees or .worktrees is not mapped; add a pattern if one shows up
     for folder in (start, *start.parents):
-        main = main_checkout(folder)
+        if overlay.is_home_or_above(folder, home):
+            return None
+        main = verified_main_checkout(folder, home)
         if main and is_factory(main):
             return str(main)
-        if is_factory(folder):
+        if is_factory(folder) and (main or real_git_folder(folder)):  # a planted status.md + .git pointer is no factory
             return str(folder)
+        if os.path.lexists(folder / ".git"):  # a repo that is no factory project: its session is not an ancestor's
+            return None
     return None
+
+
+def real_git_folder(folder):
+    """True when folder/.git is a real folder (not a link or a pointer file) that holds HEAD."""
+    git = Path(folder) / ".git"
+    try:
+        return stat.S_ISDIR(os.lstat(git).st_mode) and os.path.isfile(git / "HEAD")
+    except OSError:
+        return False
 
 
 def all_projects():
@@ -271,8 +318,8 @@ def factory_below(cwd, plain=False):
     """Main checkouts of factory projects up to BELOW_DEPTH folders under cwd, and with plain also repos holding a .git
     folder. Hidden folders, node_modules and linked worktrees are skipped, and so is the home folder and anything above
     it (too wide, and it holds private folders)."""
-    top, home = Path(cwd), Path.home()
-    if top == home or top in home.parents:
+    top = Path(cwd)
+    if overlay.is_home_or_above(top, Path.home()):
         return ()
     found, level = [], [top]
     for _ in range(BELOW_DEPTH):
@@ -456,8 +503,7 @@ def ask_match(cmd, globs):
 
 
 def hook_reason(text):
-    m = HOOK_REASON.search(text)
-    return re.sub(r"\s+", " ", m.group(1) if m else text[:80]).strip()
+    return next((slug for pattern, slug in HOOK_SLUGS if pattern.search(text)), UNLISTED_HOOK)
 
 
 def owner_record(d):
@@ -678,21 +724,105 @@ def median_of(values, why):
 
 def read_factory_file(project, name):
     """Text of docs/factory/<name> (capped), or None for a missing file, a symlink or anything but a regular file. The
-    file is project content, not trusted: no link is followed and a FIFO never blocks the open."""
-    path = Path(project) / "docs" / "factory" / name
+    file is project content, not trusted: no link is followed at any step (each step opens from the one before, so a link
+    swapped in after a check is refused) and a FIFO never blocks the open. `project` must already be a resolved path."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    steps, fds = (project, "docs", "factory"), []
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        for step in steps:
+            fds.append(os.open(step, dir_flags, dir_fd=fds[-1] if fds else None))
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1])
     except OSError:
         return None
+    finally:
+        for opened in fds:
+            os.close(opened)
     with os.fdopen(fd, "rb") as f:
         if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
             return None
         return f.read(DECISIONS_MAX_BYTES).decode("utf-8", errors="ignore")
 
 
+def project_worktrees(project):
+    """Linked worktree folders under the project folder whose docs/factory may be read. The list comes from git metadata a
+    sandboxed session can write (S-7), so each entry must resolve inside the project, be a real folder, and have no link
+    at the folder, `docs` or `docs/factory`. `-z` keeps a newline in a path inside one entry."""
+    listing = git_out(project, "worktree", "list", "--porcelain", "-z")
+    fields = (listing or "").split("\0")
+    paths = [f[len("worktree "):] for f in fields if f.startswith("worktree ")][:MAX_WORKTREES + 1]  # + the main checkout
+    root = os.path.realpath(project)
+    kept = []
+    for path in paths:
+        real = os.path.realpath(path)
+        if real == root or not real.startswith(root + os.sep) or not os.path.isdir(path):
+            continue
+        folder = Path(path)
+        if not any(p.is_symlink() for p in (folder, folder / "docs", folder / "docs" / "factory")):
+            kept.append(real)
+    return kept[:MAX_WORKTREES]
+
+
+def factory_texts(project, name):
+    """Texts of docs/factory/<name> in the main checkout and in each kept worktree; a missing or refused file is left out."""
+    texts = (read_factory_file(folder, name) for folder in [os.path.realpath(project), *project_worktrees(project)])
+    return [t for t in texts if t is not None]
+
+
+def factory_file_state(project, name):
+    """`main` when the main checkout holds docs/factory/<name>, `worktree-only` when only a task worktree does, else `missing`."""
+    if read_factory_file(os.path.realpath(project), name) is not None:
+        return "main"
+    found = any(read_factory_file(folder, name) is not None for folder in project_worktrees(project))
+    return "worktree-only" if found else "missing"
+
+
+def review_names(reviews):
+    """Names of the regular `.md` files among the first MAX_REVIEW_FILES entries of a reviews folder; links are left out.
+    A folder or entry that vanishes mid-scan (a session removing its worktree) is skipped, not fatal."""
+    names = []
+    try:
+        with os.scandir(reviews) as entries:
+            for entry in itertools.islice(entries, MAX_REVIEW_FILES):
+                try:
+                    if entry.name.endswith(".md") and entry.is_file(follow_symlinks=False):
+                        names.append(entry.name)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return names
+
+
+def reviews_not_merged(project):
+    """How many distinct review reports (regular files, no links) sit in task worktrees but not on the default branch.
+    A worktree whose `docs` or `docs/reviews` is a link is skipped, and project_worktrees already drops one whose
+    `docs/factory` is a link."""
+    ref = default_ref(project)
+    merged = set((git_out(project, "ls-tree", "--name-only", ref, "docs/reviews/") or "").split("\n")) if ref else set()
+    found = set()
+    for folder in project_worktrees(project):
+        docs = Path(folder, "docs")
+        if docs.is_symlink() or (docs / "reviews").is_symlink():
+            continue
+        found.update(n for n in review_names(docs / "reviews") if f"docs/reviews/{n}" not in merged)
+    return len(found)
+
+
+def factory_files(project, unmerged):
+    """Fixed words and one count only: where each factory log lives, and review reports not yet on the default branch
+    (counted once per scan by the caller)."""
+    states = {name: factory_file_state(project, name) for name in FACTORY_LOGS}
+    return {**states, "reviews_not_merged": unmerged}
+
+
+def unique_lines(texts):
+    """Stripped, length-capped lines of all texts; a line repeated in the main checkout and a worktree counts once."""
+    return list(dict.fromkeys(line.strip()[:DECISION_LINE_MAX] for text in texts for line in text.splitlines()))
+
+
 def decided_questions(project):
     """Normalized questions the project's decisions.md already answers (its `Q:` lines)."""
-    text = read_factory_file(project, "decisions.md")
+    text = read_factory_file(os.path.realpath(project), "decisions.md")
     if text is None:
         return set()
     found = set()
@@ -766,11 +896,11 @@ def tokens_metric(usage, gh_result):
 
 def mistake_lines(project):
     """[(date, kind, theme)] of docs/factory/mistakes.md, or None when the file is missing or unreadable."""
-    text = read_factory_file(project, "mistakes.md")
-    if text is None:
+    texts = factory_texts(project, "mistakes.md")
+    if not texts:
         return None
-    found = (MISTAKE.match(line[:DECISION_LINE_MAX]) for line in text.splitlines())
-    return [m.groups() for m in found if m]
+    kept = unique_lines(texts)
+    return [m.groups() for m in (MISTAKE.match(line) for line in kept) if m]
 
 
 def mistake_metrics(project, since, until, gh_result):
@@ -805,10 +935,10 @@ def done_hours(project, since, until):
 
 def flow_events(project):
     """[(time, item, kind)] of docs/factory/flow.md in time order, or None when the file is missing or unreadable."""
-    text = read_factory_file(project, "flow.md")
-    if text is None:
+    texts = factory_texts(project, "flow.md")
+    if not texts:
         return None
-    found = (FLOW_LINE.match(line[:DECISION_LINE_MAX]) for line in text.splitlines())
+    found = (FLOW_LINE.match(line) for line in unique_lines(texts))
     return sorted((stamp(m.group(1)), m.group(2), m.group(3)) for m in found if m)
 
 
@@ -852,12 +982,13 @@ def majors_in(text):
     return sum(any(c.strip("* ").lower() in ("blocker", "major") for c in row) for row in cells)
 
 
-def majors_first_review_metric(project, since, until):
-    """Blocker and Major findings in the first committed version of each review report added in the window (local git)."""
+def majors_first_review_metric(project, since, until, unmerged):
+    """Blocker and Major findings in the first committed version of each review report added in the window (local git).
+    `unmerged` is the count of review reports only in worktrees (see reviews_not_merged)."""
     ref = default_ref(project)
     reports = review_additions(project, ref, since, until) if ref else []
     if not reports:
-        return metric(None, "no review reports in the window")
+        return metric(None, "no review reports in the window" + (f" ({unmerged} not merged)" if unmerged else ""))
     majors = sum(majors_in(git_out(project, "show", f"{commit}:{path}") or "") for commit, path in reports)
     return metric({"majors": majors, "reviews": len(reports), "per_review": round(majors / len(reports), 2)})
 
@@ -1141,13 +1272,13 @@ def business_checks_metric(project, requested):
     return metric([run_check(project, c["name"], c["command"], c["blob"]) for c in found["checks"][:MAX_CHECKS]])
 
 
-def delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks):
+def delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks, unmerged):
     """The metrics that need GitHub, mistakes.md or the project's own checks."""
     defects, repeats = mistake_metrics(project, since, until, gh_result)
     return {"tokens_per_pr": tokens_metric(usage, gh_result), "defects_per_pr": defects, "repeat_rate": repeats,
             "time_to_done_h": time_to_done_metric(project, since, until),
             "task_cycle_h": task_cycle_metric(project, since, until, with_github),
-            "majors_first_review": majors_first_review_metric(project, since, until),
+            "majors_first_review": majors_first_review_metric(project, since, until, unmerged),
             "business_checks": business_checks_metric(project, run_checks)}
 
 
@@ -1260,6 +1391,7 @@ def measure(project, since, until=None, branch=None, with_github=True, run_check
                 "hook_blocks": sum(total["hook_blocks"].values()), "sandbox_off": sum(total["sandbox_off"].values()),
                 "ask_hits": sum(total["ask_hits"].values()), "corrections": counts["correction"],
                 "dispatches": sum(len(v) for v in dispatches.values())}
+    unmerged = reviews_not_merged(project)
     rejected = sum(main["approvals"]["user-rejected"] for main in mains)
     owner_counts = {"approval_prompts": metric(headline["ask_hits"]), "corrections": metric(headline["corrections"]),
                     "interventions": metric(headline["corrections"] + rejected)}
@@ -1273,9 +1405,10 @@ def measure(project, since, until=None, branch=None, with_github=True, run_check
         "dispatches": dispatch_table(dispatches), "user_message_counts": dict(counts), "user_messages": samples,
         "headline": headline,
         "scorecard": {**scorecard(mains, project), **owner_counts,
-                      **delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks)},
+                      **delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks, unmerged)},
         "github": gh_result,
         "role_inputs": role_inputs(project, since, until),
+        "factory_files": factory_files(project, unmerged),
     }
 
 
@@ -1284,11 +1417,38 @@ def last_retro(project):
     return rows[-1] if rows else None
 
 
+ORIGIN_URL = re.compile(  # https, ssh:// and git@host: only; an ssh host or user never starts with a dash
+    r"https://\S+|ssh://(?:[A-Za-z0-9._~%+][A-Za-z0-9._~%+-]*@)?[A-Za-z0-9.][A-Za-z0-9.-]*(?::\d+)?/\S*"
+    r"|git@[A-Za-z0-9.][A-Za-z0-9.-]*:\S+")
+
+
+def git_env():
+    """The environment for git calls: no GIT_* name at all (GIT_DIR, GIT_CONFIG*, GIT_SSH*, GIT_ALLOW_PROTOCOL...) that
+    could point git at planted config or commands."""
+    kept = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return {**kept, "GIT_TERMINAL_PROMPT": "0"}
+
+
+def git_outside_any_repo(*args):
+    """git run from "/" so it never discovers a repo (or planted config) around the working folder; bare repos are
+    never found implicitly."""
+    return subprocess.run(["git", "-c", "safe.bareRepository=explicit", *args], capture_output=True, text=True,
+                          timeout=REMOTE_TIMEOUT, cwd="/", env=git_env())
+
+
 def remote_main(project):
-    """(sha, None) of origin main, or (None, reason) when it cannot be read. Never prompts for credentials."""
+    """(sha, None) of origin main, or (None, reason) when it cannot be read. Never prompts for credentials. The URL is
+    read from the project's own config file (no includes, no insteadOf) and must look like https or ssh; the project's
+    other settings (uploadpack, sshCommand) are never loaded."""
     try:
-        r = subprocess.run(["git", "-C", project, "ls-remote", "origin", "refs/heads/main"], capture_output=True,
-                           text=True, timeout=REMOTE_TIMEOUT, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        url = git_outside_any_repo("config", "--file", f"{project}/.git/config", "--get",
+                                   "remote.origin.url").stdout.strip()  # --file never follows includes
+        if not url:
+            return None, "origin has no url"
+        if not ORIGIN_URL.fullmatch(url):
+            return None, "url-refused"
+        r = git_outside_any_repo("-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+                                 "-c", "protocol.ssh.allow=always", "ls-remote", url, "refs/heads/main")
     except subprocess.TimeoutExpired:
         return None, f"ls-remote timed out after {REMOTE_TIMEOUT}s"
     except OSError as e:
@@ -1340,40 +1500,87 @@ def last_report_run(project):
     return max(listed_at, default=None)
 
 
+def slug_of(root):
+    """The folder name made safe for a log line (a name, never a path)."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", Path(root).name)[:60]
+
+
 def due_row(root, sessions):
-    """(row, None) for a project due for a retro, (None, reason) when its remote cannot be read, (None, None) when not due."""
-    if not is_factory(Path(root)):  # report-only: no remote check, the repo may have none; the launcher runs once a day
-        since = last_report_run(root) or time.time() - DAY
+    """(row, None) for a project due for a retro, else (None, word): remote-error, main-unchanged or sessions-below-2."""
+    def enough(since, **extra):
         n = sum(1 for _path, _cwd, r, modified in sessions if r == root and modified >= since)
-        return ({"project": root, "sha": None, "since": iso(since), "sessions": n, "report_only": True}
-                if n >= 2 else None), None
-    sha, reason = remote_main(root)
+        return (({"project": root, "sha": None, "since": iso(since), "sessions": n, **extra}, None) if n >= 2
+                else (None, "sessions-below-2"))
+
+    if not is_factory(Path(root)):  # report-only: no remote check, the repo may have none; the launcher runs once a day
+        return enough(last_report_run(root) or time.time() - DAY, report_only=True)
+    sha, _reason = remote_main(root)
     if not sha:
-        return None, reason
+        return None, "remote-error"
     last = last_retro(root)
     if last and last.get("sha") == sha:
-        return None, None
-    since = window_start(root)
-    n = sum(1 for _path, _cwd, r, modified in sessions if r == root and modified >= since)
-    return ({"project": root, "sha": sha, "since": iso(since), "sessions": n} if n >= 2 else None), None
+        return None, "main-unchanged"
+    row, word = enough(window_start(root))
+    return ({**row, "sha": sha}, None) if row else (None, word)
+
+
+def refusal(root, home, roots, check_home=True):
+    """The fixed word for why a run must not use this root, or None. The root must hold a real .git folder with HEAD and
+    span no other repo below it; with check_home it must also sit strictly inside home (else "home-or-above")."""
+    if check_home and (overlay.is_home_or_above(Path(root), home) or not overlay.is_below_home(root, home)):
+        return "home-or-above"
+    if not real_git_folder(root):
+        return "git-not-a-folder"
+    # shortcut: hidden folders, node_modules, .git files (submodules) and repos deeper than BELOW_DEPTH are not counted;
+    # add them if a planted one ever matters
+    if any(r.startswith(root + os.sep) for r in roots) or factory_below(root, True):
+        return "spans-repos"
+    return None
 
 
 def due(under=None):
     """(projects due for a retro, projects skipped with a reason). Scans transcripts once for all projects. With under,
-    only the projects that folder covers are checked, so no other project's git is run."""
+    only the projects that folder covers are checked, so no other project's git is run. Every root must pass refusal() first
+    (the home check only without it): stderr gets one "retro-scan: refused <slug>: <word>" line per refused root, the first
+    MAX_SKIP_LINES of them (print_skip_report counts the rest)."""
     sessions = list(main_sessions(scan_floor()))
     wanted = scope(under) if under else None
+    found = discover(sessions)
+    home, roots = Path(os.path.realpath(Path.home())), [p["project"] for p in found]
     out, skipped = [], []
-    for p in discover(sessions):
+    for p in found:
         root = p["project"]
         if wanted is not None and root not in wanted:
             continue
+        word = refusal(root, home, roots, check_home=wanted is None)
+        if word:
+            if sum(1 for s in skipped if s["reason"] == "refused") < MAX_SKIP_LINES:
+                print(f"retro-scan: refused {slug_of(root)}: {word}", file=sys.stderr)
+            skipped.append({"project": root, "reason": "refused"})
+            continue
         row, reason = due_row(root, sessions)
-        if reason:
-            skipped.append({"project": root, "reason": reason})
-        elif row:
+        if row:
             out.append(row)
+        else:
+            skipped.append({"project": root, "reason": reason})
     return out, skipped
+
+
+def print_skip_report(rows, skipped):
+    """stderr: with the refused lines due() printed, at most MAX_SKIP_LINES per-project lines in all: "<slug>: <word>" for
+    projects not due, then "and <k> more", then one summary. Slugs and fixed words only, never a path."""
+    count = lambda word: sum(1 for s in skipped if s["reason"] == word)  # noqa: E731
+    named = min(count("refused"), MAX_SKIP_LINES)
+    shown = [s for s in skipped if s["reason"] != "refused"]
+    room = MAX_SKIP_LINES - named
+    for item in shown[:room]:
+        print(f"retro-scan: skipped {slug_of(item['project'])}: {item['reason']}", file=sys.stderr)
+    unnamed = count("refused") - named + max(0, len(shown) - room)
+    if unnamed:
+        print(f"retro-scan: and {unnamed} more", file=sys.stderr)
+    print(f"retro-scan: due {len(rows)} of {len(rows) + len(skipped)} (main-unchanged {count('main-unchanged')}, "
+          f"sessions-below-2 {count('sessions-below-2')}, remote-error {count('remote-error')}, "
+          f"refused {count('refused')})", file=sys.stderr)
 
 
 def out_problem(out):
@@ -1442,8 +1649,7 @@ def run(argv):
         result = discover()
     elif a.due:
         result, skipped = due(os.path.realpath(a.under) if a.under else None)
-        for item in skipped:  # stderr keeps stdout a plain list for the daily launcher
-            print(f"retro-scan: skipped {item['project']}: {item['reason']}", file=sys.stderr)
+        print_skip_report(result, skipped)  # stderr keeps stdout a plain list for the daily launcher
     else:
         root = os.path.realpath(a.project)
         if a.due_out and root not in {p["project"] for p in discover()}:

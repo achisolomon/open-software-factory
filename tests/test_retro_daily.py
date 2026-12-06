@@ -1,6 +1,7 @@
 """Tests for scripts/retro-daily and scripts/retro-schedule. Nothing here installs a schedule or starts a model."""
 
 import contextlib
+import datetime
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import io
@@ -17,20 +18,17 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1] / "plugin"
 
 EXPECTED_DENIED = [
-    "WebFetch", "WebSearch", "Agent", "mcp__*", "Read(//h/.ssh/**)", "Read(//h/.aws/**)", "Read(//h/.config/gcloud/**)",
+    "WebFetch", "WebSearch", "Agent", "mcp__*",
+    *(f"Bash({prefix}{tool} *)" for tool in ("git", "gh")
+      for prefix in ("", "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/", "env ", "command ")),
+    "Read(//h/.ssh/**)", "Read(//h/.aws/**)", "Read(//h/.config/gcloud/**)",
     "Read(//w/alpha/**/.env*)", "Read(//w/alpha/**/*.pem)", "Read(//w/alpha/**/*.key)", "Read(//w/alpha/**/*.tfstate*)",
     "Read(//w/alpha/**/credentials*.json)", "Read(//w/alpha/**/.npmrc)", "Read(//w/alpha/**/.netrc)",
     "Read(//w/alpha/**/.pypirc)", "Read(//w/alpha/**/id_*)", "Read(//w/alpha/**/*.p12)", "Read(//w/alpha/**/*.jks)", "Read(//w/alpha/.git/config)"]
-METRICS_H = "/h/.software-factory/retros/2026-11-14/alpha/alpha.json"
 EXPECTED_TOOLS = ([
     "Read(//h/.software-factory/retros/2026-11-14/alpha/**)", "Read(//h/.software-factory/overlay/**)",
     "Read(//h/.software-factory/upstream/**)", "Read(//opt/plugin/**)", "Read(//w/alpha/**)",
     "Bash(python3 /opt/plugin/scripts/retro-check apply *)",
-    *[f"Bash(python3 /opt/plugin/scripts/retro-check {sub} --project {p} --metrics {m})"
-      for sub in ("verdicts", "trend")
-      for p, m in (("/w/alpha", METRICS_H), ('"/w/alpha"', METRICS_H), ("/w/alpha", f'"{METRICS_H}"'),
-                   ('"/w/alpha"', f'"{METRICS_H}"'))],
-    "Bash(python3 /opt/plugin/scripts/retro-check lessons)",
     "Bash(python3 /opt/plugin/scripts/retro-check scrub *)",
     "Bash(python3 /opt/plugin/scripts/retro-check publish *)",
     "Edit(//h/.software-factory/retros/2026-11-14/alpha/work/**)",
@@ -83,6 +81,8 @@ class RetroDailyTests(unittest.TestCase):
             if cmd[0] == "claude":
                 calls.append((cmd, kw))
                 return done(next(agents))
+            if cmd[1].endswith("retro-check"):
+                return done(0, "[]")
             if "--project" in cmd:
                 self.scans.append(cmd)
                 return done(self.scan_code)
@@ -96,6 +96,104 @@ class RetroDailyTests(unittest.TestCase):
         self.assertEqual((code, calls), (0, []))
         self.assertFalse((self.state / "retro-failed").exists())
 
+    def read_log(self):
+        return (self.state / "retro.log").read_text(encoding="utf-8")
+
+    def test_a_scoped_run_with_nothing_due_logs_the_scope_and_exits_zero(self):  # RF-07
+        out = io.StringIO()
+        with mock.patch.object(self.daily.sys, "argv", ["retro-daily", "--under", "/w/acme-notes"]), \
+                contextlib.redirect_stdout(out):
+            code, calls = self.run_main([], [])
+        log = self.read_log()
+        self.assertEqual((code, calls, out.getvalue()), (0, [], ""))
+        self.assertRegex(log, r"^=== retro run \S+ ===\n")
+        self.assertIn("SECRET child output", log)  # the scan's own stderr, with its summary line
+        self.assertTrue(log.endswith("retro: nothing due (scope acme-notes)\n"))
+
+    def test_an_unscoped_run_with_nothing_due_logs_scope_all(self):  # RF-07
+        self.assertEqual(self.run_main([], [])[0], 0)
+        self.assertTrue(self.read_log().endswith("retro: nothing due (scope all)\n"))
+
+    def test_due_projects_already_claimed_today_log_one_line_and_start_nothing(self):  # RF-07
+        self.state.mkdir()
+        today = self.daily.datetime.date.today().isoformat()
+        self.assertEqual(self.daily.claim(self.state, today, "/w/alpha"), self.daily.CLAIMED)
+        code, calls = self.run_main(["/w/alpha"], [])
+        self.assertEqual((code, calls, self.scans), (0, [], []))
+        self.assertTrue(self.read_log().endswith("retro: due projects already ran today\n"))
+        self.assertFalse((self.state / "retro-failed").exists())
+
+    def test_an_unscoped_bad_project_path_is_not_claimed_and_does_not_fail_the_run(self):  # RF-07, S-3
+        code, calls = self.run_main(["/w/al*pha"], [])
+        self.assertEqual((code, calls), (0, []))
+        self.assertEqual(self.read_log().count("retro: skipped al_pha: bad-project\n"), 1)
+        self.assertFalse((self.state / "retro-started").exists())
+        self.assertFalse((self.state / "retro-failed").exists())
+
+    def test_a_bad_project_path_takes_no_daily_slot_from_good_ones(self):  # RF-07, CWE-400
+        good = [f"/w/acme-{n}" for n in range(self.daily.MAX_PROJECTS_PER_DAY)]
+        code, calls = self.run_main(["/w/al*pha", *good], [0] * len(good))
+        self.assertEqual((code, len(calls)), (0, len(good)))
+        self.assertEqual(len(os.listdir(self.state / "retro-started")), len(good))
+
+    def test_the_log_slug_spells_a_name_as_retro_scan_does(self):  # RF-07
+        scan = load("retro-scan")
+        for path in ("/w/al*pha", "/w/Acme Notes", "/w/" + "x" * 80):
+            self.assertEqual(self.daily.log_slug(path), scan.slug_of(path))
+
+    def test_a_planted_claims_link_fails_the_run_with_claim_refused_not_already_ran(self):  # RF-07, CWE-778
+        self.planted_claims_link()
+        code, calls = self.run_main(["/w/alpha"], [])
+        self.assertEqual((code, calls, self.scans), (1, [], []))
+        self.assertEqual((self.state / "retro-failed").read_text(encoding="utf-8"), "claim-refused\n")
+        self.assertIn("retro: claim refused: OSError\n", self.read_log())
+        self.assertNotIn("already ran today", self.read_log())
+
+    def planted_claims_link(self):
+        """<state>/retro-started as a link to a folder holding one file, as a hostile process could plant it."""
+        target = self.base / "elsewhere"
+        target.mkdir()
+        (target / "keep").write_text("mine", encoding="utf-8")
+        self.state.mkdir()
+        (self.state / "retro-started").symlink_to(target)
+        return target
+
+    def test_a_claim_through_a_planted_link_is_refused_with_one_log_line(self):  # RF-07, CWE-59
+        target = self.planted_claims_link()
+        self.assertEqual(self.daily.claim(self.state, "2026-12-06", "/w/alpha"), self.daily.REFUSED)
+        self.assertEqual(os.listdir(target), ["keep"])
+        self.assertEqual((target / "keep").read_text(encoding="utf-8"), "mine")
+        self.assertEqual(self.read_log(), "retro: claim refused: OSError\n")
+
+    def test_a_meeting_claim_through_a_planted_link_is_refused_with_one_log_line(self):  # RF-07, CWE-59
+        target = self.planted_claims_link()
+        self.assertEqual(self.daily.claim_meeting(self.state, "2026-12-06", "meeting"), self.daily.REFUSED)
+        self.assertEqual(os.listdir(target), ["keep"])
+        self.assertEqual(self.read_log(), "retro: claim refused: OSError\n")
+
+    def test_a_planted_link_as_the_stamp_is_refused_and_its_target_stays_untouched(self):  # RF-07, CWE-59
+        self.state.mkdir()
+        (self.state / "retro-started").mkdir()
+        target = self.base / "victim"
+        (self.state / "retro-started" / "2026-12-06-meeting").symlink_to(target)
+        self.assertEqual(self.daily.claim_meeting(self.state, "2026-12-06", "meeting"), self.daily.REFUSED)
+        self.assertFalse(target.exists())
+
+    def test_a_stamp_removed_after_o_excl_failed_is_refused_not_a_crash(self):  # RF-07 Security F-3, CWE-367
+        self.state.mkdir()
+        (self.state / "retro-started").mkdir()
+        (self.state / "retro-started" / "2026-12-06-meeting").write_text("", encoding="utf-8")
+        real_lstat = os.lstat
+
+        def gone(path, *, dir_fd=None):
+            if dir_fd is not None:
+                raise FileNotFoundError(path)
+            return real_lstat(path)
+
+        with mock.patch.object(self.daily.os, "lstat", side_effect=gone):
+            self.assertEqual(self.daily.claim_meeting(self.state, "2026-12-06", "meeting"), self.daily.REFUSED)
+        self.assertEqual(self.read_log(), "retro: claim refused: FileNotFoundError\n")
+
     def test_nothing_due_end_to_end_with_a_bare_environment(self):
         env = dict(os.environ, SOFTWARE_FACTORY_HOME=str(self.state), CLAUDE_PROJECTS_DIR=str(self.base / "projects"),
                    HOME=str(self.base), PATH="/usr/bin:/bin")
@@ -104,18 +202,17 @@ class RetroDailyTests(unittest.TestCase):
         self.assertFalse((self.state / "retro-failed").exists())
 
     def test_allowed_tools_string_is_exact(self):  # R7
-        self.assertEqual(self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha", "alpha"), EXPECTED_TOOLS)
+        self.assertEqual(self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha"), EXPECTED_TOOLS)
         self.assertEqual(self.daily.disallowed_tools(Path("/h"), "/w/alpha"), EXPECTED_DENIED)
 
-    def test_verdicts_and_trend_rules_are_the_exact_argv_of_this_run_with_no_wildcard(self):  # #204, RT-001
-        rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha", "alpha")
-        for sub in ("verdicts", "trend"):
-            own = [r for r in rules if f"retro-check {sub} " in r]
-            self.assertEqual(len(own), 4)
-            for rule in own:
-                self.assertNotIn("*", rule)
-                self.assertEqual(rule.count("/w/alpha"), 1)
-                self.assertIn(METRICS_H, rule)
+    def test_the_agent_has_no_bash_rule_for_a_read_only_check_and_git_and_gh_are_denied(self):  # RF-02, S-4
+        rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha")
+        for sub in ("verdicts", "trend", "kpis", "lessons"):
+            self.assertFalse([r for r in rules if f"retro-check {sub}" in r], sub)
+        self.assertFalse([r for r in rules if r.startswith("Bash(") and "/w/alpha" in r])
+        denied = self.daily.disallowed_tools(Path("/h"), "/w/alpha")
+        self.assertIn("Bash(git *)", denied)
+        self.assertIn("Bash(gh *)", denied)
 
     def prompt_of_run_agent(self, project):
         with mock.patch.object(self.daily.subprocess, "run", return_value=done(0)) as run:
@@ -123,23 +220,13 @@ class RetroDailyTests(unittest.TestCase):
                                                    {"project": project, "report_only": False}, "alpha", self.base / "log"))
         return run.call_args_list[-1].args[0][2]  # claude -p <prompt>
 
-    def test_every_retro_check_line_in_the_prompt_matches_an_allow_rule_exactly(self):  # RT-001
+    def test_the_prompt_names_the_four_launcher_files_by_absolute_path_and_no_command_line(self):  # RF-02
         for project in ("/w/alpha", "/w/acme web"):
             prompt = self.prompt_of_run_agent(project)
-            rules = self.daily.allowed_tools(Path("/opt/plugin"), self.state, self.base, project, "alpha")
-            lines = [l for l in prompt.splitlines() if l.startswith("python3 ")]
-            self.assertEqual(len(lines), 2, project)
-            self.assertIn("run these command lines exactly as written", prompt)
-            for line in lines:
-                self.assertEqual(rules.count(f"Bash({line})"), 1, line)
-            self.assertIn(f'--project "{project}" --metrics "{self.base}/alpha.json"', lines[0])
-
-    def test_retro_agent_runs_the_prompts_exact_lines_in_the_verdicts_and_trend_steps(self):  # RT-001
-        steps = (ROOT / "agents" / "retro.md").read_text(encoding="utf-8").splitlines()
-        rule = "run the exact command line the prompt gives; do not re-quote it and do not drop `python3`"
-        for sub in ("retro-check verdicts", "retro-check trend"):
-            step = next(s for s in steps if sub in s and s[:2] in ("2.", "3."))
-            self.assertIn(rule, step)
+            self.assertFalse([l for l in prompt.splitlines() if l.startswith("python3 ")], project)
+            self.assertNotIn("retro-check", prompt)
+            for name in ("alpha-verdicts.json", "alpha-trend.json", "alpha-lessons.json", "kpis.json"):
+                self.assertIn(f"{self.base}/{name}", prompt)
 
     def test_a_project_path_with_a_character_outside_the_allow_list_is_refused_with_bad_project(self):  # RT-001, #417 #418 #419
         for char in ('"', "$", "`", "\n", ")", "(", "*", "?", "[", "]", "\\", "#", ";", "'", "|", "&", "<", ",", "{", "~"):
@@ -158,18 +245,10 @@ class RetroDailyTests(unittest.TestCase):
 
     def test_allowed_tools_asserts_the_project_path_is_safe(self):  # RT-001 F2
         with self.assertRaises(AssertionError):
-            self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/a)b", "alpha")
+            self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/a)b")
 
     def test_a_path_made_only_of_allowed_characters_is_accepted(self):  # RT-001
         self.prompt_of_run_agent("/w/Acme web 2.0-x@y+z")  # asserts the run started (None means no failure word)
-
-    def test_a_spaced_path_has_only_the_quoted_spelling_and_a_plain_path_has_four(self):  # RT-001
-        plain = self.daily.check_commands(Path("/opt/plugin"), RUN_H, "/w/alpha", "alpha")
-        spaced = self.daily.check_commands(Path("/opt/plugin"), RUN_H, "/w/acme web", "alpha")
-        self.assertEqual({sub: len(forms) for sub, forms in plain.items()}, {"verdicts": 4, "trend": 4})
-        self.assertEqual({sub: len(forms) for sub, forms in spaced.items()}, {"verdicts": 2, "trend": 2})
-        for forms in spaced.values():
-            self.assertTrue(all('--project "/w/acme web"' in form for form in forms))
 
     @staticmethod
     def cli_split(text):
@@ -189,11 +268,11 @@ class RetroDailyTests(unittest.TestCase):
 
     def test_the_rule_list_survives_the_cli_split_unchanged(self):  # RT-001, #417
         for project in ("/w/alpha", "/w/acme web"):
-            rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, project, "alpha")
+            rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, project)
             self.assertEqual(self.cli_split(" ".join(rules)), rules, project)
 
     def test_no_read_rule_covers_the_home_folder_or_a_secret_folder_and_nothing_is_unscoped(self):  # #197
-        rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha", "alpha")
+        rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha")
         for bare in ("Read", "Grep", "Glob"):
             self.assertNotIn(bare, rules)
         reads = {r for r in rules if r.startswith("Read(")}
@@ -210,7 +289,7 @@ class RetroDailyTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_allowed_tools_have_no_wildcard_check_no_network_scan_or_launcher_file_write(self):  # #172, #154, #192
-        rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha", "alpha")
+        rules = self.daily.allowed_tools(Path("/opt/plugin"), STATE_H, RUN_H, "/w/alpha")
         self.assertNotIn("Bash(python3 /opt/plugin/scripts/retro-check *)", rules)
         self.assertFalse([r for r in rules if r.startswith("Bash(") and "retro-check" not in r])
         for banned in ("WebFetch", "WebSearch", "mcp__", "git", "gh ", "curl", "retro-scan", "Write("):
@@ -231,7 +310,7 @@ class RetroDailyTests(unittest.TestCase):
         self.assertFalse((day / "due.json").exists())
         for (cmd, kw), mine, other in zip(calls, ("alpha", "beta"), ("beta", "alpha")):
             rules = " ".join(cmd[cmd.index("--allowedTools") + 1:])
-            self.assertEqual(kw["cwd"], str(day / mine))
+            self.assertTrue(Path(kw["cwd"]).name.startswith("sf-retro-"))  # RF-14: not the run folder
             self.assertIn(f"{day}/{mine}/", rules)
             self.assertNotIn(f"{day}/{other}", rules)
             self.assertNotIn(f"{day}/**", rules)
@@ -243,11 +322,11 @@ class RetroDailyTests(unittest.TestCase):
         prompt = cmd[2]
         self.assertEqual(code, 0)
         self.assertEqual(cmd, ["claude", "-p", prompt, "--plugin-dir", "/opt/plugin", "--agent", "software-factory:retro",
-                               "--permission-mode", "dontAsk", "--setting-sources", "project", "--strict-mcp-config",
+                               "--permission-mode", "dontAsk", "--setting-sources", "", "--strict-mcp-config",
                                "--disallowedTools", *self.daily.disallowed_tools(Path.home(), "/w/alpha"),
-                               "--allowedTools", *self.daily.allowed_tools(Path("/opt/plugin"), self.state, run_dir, "/w/alpha", "alpha")])
+                               "--allowedTools", *self.daily.allowed_tools(Path("/opt/plugin"), self.state, run_dir, "/w/alpha")])
         self.assertTrue(all("," not in rule for rule in cmd[cmd.index("--disallowedTools") + 1:]))
-        self.assertEqual(kw["cwd"], str(run_dir))
+        self.assertNotEqual(kw["cwd"], str(run_dir))  # RF-14: a fresh private folder, see test_retro_headless
         self.assertIn(f"Scan file (already made, read it): {run_dir}/alpha.json", prompt)
         self.assertEqual(json.loads((run_dir / "due.json").read_text()), ["/w/alpha"])
         self.assertTrue((run_dir / "work").is_dir())
@@ -266,6 +345,270 @@ class RetroDailyTests(unittest.TestCase):
         env = calls[0][1]["env"]
         self.assertEqual(env["RETRO_HEADLESS"], "1")
         self.assertNotIn("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", env)
+
+    CHECK_JSON = {"verdicts": [{"id": "r-1"}], "trend": {"groups": 1}, "lessons": ["a"], "kpis": {"groups": []}}
+    CHECK_NAMES = {"verdicts": "alpha-verdicts.json", "trend": "alpha-trend.json", "lessons": "alpha-lessons.json",
+                   "kpis": "kpis.json"}
+
+    def run_agent_with_checks(self, check=None, row=None, plant=None):
+        """run_agent() with a fake retro-check: check(sub) is its result. Returns (word, check calls, agent argvs, the
+        files in the run folder when the agent started, run folder, log text)."""
+        run_dir = Path(tempfile.mkdtemp(dir=self.base))
+        log = self.state / f"{run_dir.name}.log"
+        if plant:
+            plant(run_dir)
+        check = check or (lambda sub: done(0, json.dumps(self.CHECK_JSON[sub])))
+        checks, agents, seen = [], [], []
+
+        def fake_run(cmd, **kw):
+            if cmd[0] == "claude":
+                agents.append(cmd)
+                seen.extend(sorted(p.name for p in run_dir.iterdir()))
+            elif cmd[1].endswith("retro-check") and cmd[2] in self.CHECK_JSON:
+                checks.append((cmd, kw))
+                return check(cmd[2])
+            return done(0)
+
+        row = row or {"project": "/w/alpha", "report_only": False}
+        out = io.StringIO()
+        with mock.patch.object(self.daily.subprocess, "run", side_effect=fake_run), contextlib.redirect_stdout(out):
+            word = self.daily.run_agent(Path("/opt/plugin"), self.state, run_dir, row, "alpha", log)
+        self.assertEqual(out.getvalue(), "")  # F-14: the launcher prints nothing
+        return word, checks, agents, seen, run_dir, log.read_text() if log.exists() else ""
+
+    def test_the_launcher_writes_the_four_check_files_before_the_agent_starts_and_the_agent_has_no_rule_for_them(self):  # RF-02
+        word, checks, agents, seen, run_dir, _ = self.run_agent_with_checks()
+        self.assertEqual((word, len(agents)), (None, 1))  # the agent ran: not inferred from the exit code
+        self.assertTrue(set(self.CHECK_NAMES.values()) <= set(seen))
+        for sub, name in self.CHECK_NAMES.items():
+            self.assertEqual(json.loads((run_dir / name).read_text()), self.CHECK_JSON[sub], sub)
+        self.assertEqual(list((run_dir / "work").iterdir()), [])  # the agent's folder holds none of them (#192)
+        rules = agents[0][agents[0].index("--allowedTools") + 1:]
+        for sub in self.CHECK_JSON:
+            self.assertFalse([r for r in rules if f"retro-check {sub}" in r], sub)
+
+    def test_each_check_is_a_plain_argv_list_with_the_project_and_scan_file_only_for_verdicts_and_trend(self):  # RF-02
+        _, checks, _, _, run_dir, _ = self.run_agent_with_checks()
+        self.assertEqual([cmd[2] for cmd, _ in checks], ["verdicts", "trend", "lessons", "kpis"])
+        for cmd, kw in checks:
+            self.assertEqual((cmd[0], cmd[1]), (sys.executable, "/opt/plugin/scripts/retro-check"))
+            self.assertFalse(kw.get("shell"))
+            scan_args = ["--project", "/w/alpha", "--metrics", str(run_dir / "alpha.json")]
+            self.assertEqual(cmd[3:], scan_args if cmd[2] in ("verdicts", "trend") else [], cmd[2])
+
+    def test_a_failed_check_becomes_an_error_object_one_log_line_and_the_agent_still_runs(self):  # RF-02
+        def timeout(sub):
+            raise subprocess.TimeoutExpired(sub, 1)
+
+        def raise_os_error(sub):
+            raise OSError("no such interpreter")
+
+        cases = {"exit 2": lambda sub: done(2, "{}"), "output too large": lambda sub: done(0, '"' + "x" * 1_000_000 + '"'),
+                 "output not JSON": lambda sub: done(0, "oops"), "timeout": timeout,
+                 "not started": raise_os_error}
+        for reason, bad in cases.items():
+            with self.subTest(reason=reason):
+                word, _, agents, _, run_dir, log = self.run_agent_with_checks(
+                    lambda sub: bad(sub) if sub == "trend" else done(0, json.dumps(self.CHECK_JSON[sub])))
+                self.assertEqual((word, len(agents)), (None, 1))
+                self.assertEqual(json.loads((run_dir / "alpha-trend.json").read_text()), {"error": "trend-failed"})
+                self.assertEqual(json.loads((run_dir / "alpha-verdicts.json").read_text()), self.CHECK_JSON["verdicts"])
+                self.assertEqual(log.count("retro: check "), 1)
+                self.assertIn(f"retro: check trend failed for alpha: {reason}\n", log)
+                self.assertNotIn("SECRET", log)
+
+    def test_a_check_file_replaces_a_link_planted_at_its_name_and_never_writes_through_it(self):  # RF-02
+        victim = self.base / "victim.txt"
+        victim.write_text("keep")
+        _, _, _, _, run_dir, _ = self.run_agent_with_checks(
+            plant=lambda folder: (folder / "alpha-trend.json").symlink_to(victim))
+        self.assertEqual(victim.read_text(), "keep")
+        self.assertFalse((run_dir / "alpha-trend.json").is_symlink())
+        self.assertEqual(json.loads((run_dir / "alpha-trend.json").read_text()), self.CHECK_JSON["trend"])
+
+    def test_a_row_that_fails_safe_project_runs_no_check_and_no_agent(self):  # RF-02
+        word, checks, agents, *_ = self.run_agent_with_checks(row={"project": "/w/a;b", "report_only": False})
+        self.assertEqual((word, checks, agents), ("bad-project", [], []))
+
+    def test_a_report_only_row_runs_no_check_and_keeps_its_allow_list(self):  # RF-02
+        word, checks, agents, seen, run_dir, _ = self.run_agent_with_checks(
+            row={"project": "/w/acme", "report_only": True})
+        self.assertEqual((word, checks, len(agents)), (None, [], 1))
+        self.assertFalse(set(self.CHECK_NAMES.values()) & set(seen))
+        argv = agents[0]
+        self.assertEqual(argv[argv.index("--allowedTools") + 1:], self.daily.report_only_tools(Path("/opt/plugin"), run_dir))
+
+    def test_the_real_retro_check_answers_the_launchers_argv_and_verdicts_retire_a_reverted_auto_entry(self):  # RF02-T2
+        project = self.base / "work" / "acme-notes"
+        run_dir = self.state / "retros" / "2026-11-14" / "acme-notes"
+        run_dir.mkdir(parents=True)
+        project.mkdir(parents=True)
+        (run_dir / "due.json").write_text(json.dumps([str(project)]))
+        (run_dir / "acme-notes.json").write_text(json.dumps({"project": str(project), "headline": {"errors": 5}}))
+        (self.state / "retro-metrics.jsonl").write_text(json.dumps(
+            {"project": str(project), "changes": [{"id": "live", "metric": "errors", "baseline": 1}]}) + "\n")
+        (self.state / "overlay").mkdir()
+        (self.state / "overlay" / "entries.jsonl").write_text(json.dumps(
+            {"id": "live", "status": "active", "text": "x", "went_live_at": "2026-11-14T00:00:00+00:00",
+             "went_live_by": "auto"}) + "\n")
+        daily = load("retro-daily")  # the real plugin root: no mocked retro-check
+        log = self.state / "run.log"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            daily.run_checks(ROOT, run_dir, {"project": str(project)}, "acme-notes", log)
+        self.assertEqual(out.getvalue(), "")
+        self.assertNotIn("check ", log.read_text() if log.exists() else "")  # no check failed
+        for path in daily.check_files(run_dir, "acme-notes").values():
+            self.assertNotEqual(json.loads(path.read_text()), {"error": f"{path.stem.split('-')[-1]}-failed"}, path.name)
+        self.assertEqual(json.loads((run_dir / "acme-notes-verdicts.json").read_text())[0]["verdict"], "reverted")
+        retired = [json.loads(line)["status"] for line in (self.state / "overlay" / "entries.jsonl").read_text().splitlines()]
+        self.assertEqual(retired, ["retired"])
+
+    NOW = datetime.datetime(2026, 12, 6, 12, 0, tzinfo=datetime.timezone.utc)
+
+    def seed_week_row(self, age_days):
+        """A 7-day week row of /w/alpha that ended age_days before NOW, in the real store file."""
+        key = load("kpi_store.py").project_key("/w/alpha")
+        row = {"schema": 1, "kind": "week", "project_key": key, "window_days": 7, "groups": {},
+               "until": (self.NOW - datetime.timedelta(days=age_days)).isoformat()}
+        (self.state / "kpi").mkdir(parents=True, exist_ok=True)
+        with open(self.state / "kpi" / "history.jsonl", "a", encoding="utf-8") as store:
+            store.write(json.dumps(row) + "\n")
+
+    def run_traced(self, step, agent_code=0, week_code=0, scan_code=0, store_code=0, week_file=True, agent_error=None):
+        """step(run_dir, log) runs one launcher function while retro-scan, retro-check, kpi_store and the agent are fakes.
+        Returns (result, every argv, run folder, log text). The fake scan writes its --out file unless its code is not 0."""
+        run_dir = Path(tempfile.mkdtemp(dir=self.base))
+        log, calls = self.state / "run.log", []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[0] == "claude":
+                if agent_error:
+                    raise agent_error
+                return done(agent_code)
+            if cmd[1].endswith("kpi_store.py"):
+                return done(store_code)
+            if cmd[1].endswith("retro-scan"):
+                out = Path(cmd[cmd.index("--out") + 1])
+                is_week = out.name.endswith("-week.json")
+                code = week_code if is_week else scan_code
+                if not code and (week_file or not is_week):
+                    out.write_text("{}")
+                return done(code)
+            return done(0, "{}")
+
+        stdout = io.StringIO()
+        with mock.patch.object(self.daily.subprocess, "run", side_effect=fake_run), contextlib.redirect_stdout(stdout):
+            result = step(run_dir, log)
+        self.assertEqual(stdout.getvalue(), "")  # F-14
+        return result, calls, run_dir, log.read_text() if log.exists() else ""
+
+    @staticmethod
+    def stored(calls, kind):
+        return [c for c in calls if c[1].endswith("kpi_store.py") and c[c.index("--kind") + 1] == kind]
+
+    def run_project_step(self, run_dir, log):
+        row = {"project": "/w/alpha", "report_only": False}
+        return self.daily.run_project(ROOT, self.state, run_dir, row, "alpha", log)
+
+    def test_the_daily_row_is_stored_when_the_agent_exits_1_after_a_good_scan(self):  # RF-09
+        word, calls, run_dir, _ = self.run_traced(self.run_project_step, agent_code=1)
+        self.assertEqual(word, "agent-failed 1")
+        daily = self.stored(calls, "daily")
+        self.assertEqual(len(daily), 1)
+        self.assertEqual(daily[0][daily[0].index("--scan") + 1], str(run_dir / "alpha.json"))
+
+    def test_the_daily_row_is_stored_when_the_agent_times_out(self):  # RF-09
+        word, calls, _, _ = self.run_traced(
+            self.run_project_step, agent_error=subprocess.TimeoutExpired("claude", 1))
+        self.assertEqual(word, "agent-timeout")
+        self.assertEqual(len(self.stored(calls, "daily")), 1)
+
+    def test_no_daily_row_is_stored_when_the_scan_failed(self):  # RF-09
+        word, calls, _, _ = self.run_traced(self.run_project_step, scan_code=2)
+        self.assertEqual(word, "scan-failed 2")
+        self.assertEqual(self.stored(calls, "daily"), [])
+
+    def week_step(self, now=None):
+        return lambda run_dir, log: self.daily.week_row(
+            ROOT, run_dir, {"project": "/w/alpha"}, "alpha", log, now or self.NOW)
+
+    def test_with_no_week_row_one_extra_scan_runs_for_the_last_7_days_and_one_week_row_is_stored(self):  # RF-09
+        week, calls, run_dir, log = self.run_traced(self.week_step())
+        scans = [c for c in calls if c[1].endswith("retro-scan")]
+        self.assertEqual(len(scans), 1)
+        since = datetime.datetime.fromisoformat(scans[0][scans[0].index("--since") + 1])
+        self.assertLess(abs(since - (self.NOW - datetime.timedelta(days=7))), datetime.timedelta(minutes=1))
+        self.assertEqual(scans[0][scans[0].index("--out") + 1], str(run_dir / "alpha-week.json"))
+        stored = self.stored(calls, "week")
+        self.assertEqual([c[c.index("--scan") + 1] for c in stored], [str(run_dir / "alpha-week.json")])
+        self.assertEqual((week, log), (run_dir / "alpha-week.json", ""))
+
+    def test_a_week_row_3_days_old_means_no_extra_scan_and_no_new_row(self):  # RF-09
+        self.seed_week_row(age_days=3)
+        week, calls, _, log = self.run_traced(self.week_step())
+        self.assertEqual((week, calls, log), (None, [], ""))
+
+    def test_a_week_row_6_days_old_means_no_extra_scan(self):  # RF-09, F-4
+        self.seed_week_row(age_days=6)
+        week, calls, _, _ = self.run_traced(self.week_step())
+        self.assertEqual((week, calls), (None, []))
+
+    def test_a_week_row_7_days_old_does_not_stop_the_extra_scan(self):  # RF-09, F-4
+        self.seed_week_row(age_days=7)
+        _, calls, _, _ = self.run_traced(self.week_step())
+        self.assertEqual(len(self.stored(calls, "week")), 1)
+
+    def test_a_week_scan_that_writes_no_file_gives_no_trend_input_and_stores_no_row(self):  # RF-09
+        week, calls, _, log = self.run_traced(self.week_step(), week_file=False)
+        self.assertIsNone(week)
+        self.assertEqual(self.stored(calls, "week"), [])
+        self.assertEqual(log, "retro: week row failed for alpha: RuntimeError\n")
+
+    def test_a_failed_week_store_gives_no_trend_input_and_one_log_line(self):  # RF-09
+        week, _, _, log = self.run_traced(self.week_step(), store_code=1)
+        self.assertIsNone(week)
+        self.assertEqual(log, "retro: kpi store append failed for alpha: exit 1\n")
+
+    def test_a_week_row_8_days_old_does_not_stop_the_extra_scan(self):  # RF-09
+        self.seed_week_row(age_days=8)
+        week, calls, _, _ = self.run_traced(self.week_step())
+        self.assertEqual(len(self.stored(calls, "week")), 1)
+
+    def trend_scan_of(self, calls):
+        trend = [c for c in calls if c[1].endswith("retro-check") and c[2] == "trend"]
+        self.assertEqual(len(trend), 1)
+        return trend[0][trend[0].index("--metrics") + 1]
+
+    def run_agent_step(self, run_dir, log):
+        return self.daily.run_agent(ROOT, self.state, run_dir, {"project": "/w/alpha", "report_only": False}, "alpha",
+                                    log, now=self.NOW)
+
+    def test_the_trend_check_reads_the_week_scan_when_this_run_wrote_one(self):  # RF-09, F-2
+        _, calls, run_dir, _ = self.run_traced(self.run_agent_step)
+        self.assertEqual(self.trend_scan_of(calls), str(run_dir / "alpha-week.json"))
+        self.assertEqual(len(self.stored(calls, "week")), 1)
+
+    def test_the_trend_check_reads_the_daily_scan_when_no_week_scan_was_written(self):  # RF-09, F-2
+        self.seed_week_row(age_days=3)
+        _, calls, run_dir, _ = self.run_traced(self.run_agent_step)
+        self.assertEqual(self.trend_scan_of(calls), str(run_dir / "alpha.json"))
+        self.assertEqual(self.stored(calls, "week"), [])
+
+    def test_a_failed_week_scan_is_one_log_line_and_changes_neither_result_nor_daily_row_nor_trend_input(self):  # RF-09
+        word, calls, run_dir, log = self.run_traced(self.run_project_step, week_code=3)
+        self.assertIsNone(word)
+        self.assertEqual(log, "retro: week row failed for alpha: RuntimeError\n")
+        self.assertEqual(self.stored(calls, "week"), [])
+        self.assertEqual(len(self.stored(calls, "daily")), 1)
+        self.assertEqual(self.trend_scan_of(calls), str(run_dir / "alpha.json"))
+
+    def test_a_report_only_row_gets_no_week_scan(self):  # RF-09
+        row = {"project": "/w/acme", "report_only": True}
+        _, calls, _, _ = self.run_traced(
+            lambda run_dir, log: self.daily.run_agent(ROOT, self.state, run_dir, row, "acme", log, now=self.NOW))
+        self.assertEqual([c for c in calls if c[1].endswith("retro-scan") and "--out" in c and "-week" in c[-1]], [])
 
     def test_a_failed_project_scan_skips_that_agent_run_only(self):
         self.scan_code = 2
@@ -374,14 +717,14 @@ class RetroDailyTests(unittest.TestCase):
 
     def test_the_headless_child_is_not_marked_as_nested_in_the_session_that_started_it(self):
         with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}):
-            self.assertNotIn("CLAUDECODE", self.daily.agent_env())
+            self.assertNotIn("CLAUDECODE", self.daily.agent_env("/w/run"))
 
     def test_a_run_with_nothing_due_still_logs_and_clears_an_old_failure(self):
         self.state.mkdir(parents=True)
         (self.state / "retro-failed").write_text("macos-privacy-blocked\n")
         self.assertEqual(self.run_main([], [])[0], 0)
         self.assertFalse((self.state / "retro-failed").exists())
-        self.assertEqual([l[:3] for l in (self.state / "retro.log").read_text().splitlines()], ["===", "SEC"])
+        self.assertEqual([l[:3] for l in (self.state / "retro.log").read_text().splitlines()], ["===", "SEC", "ret"])
 
     # RT-003: report-only rows
     def run_rows(self, rows, agent_codes):
@@ -393,6 +736,8 @@ class RetroDailyTests(unittest.TestCase):
             if cmd[0] == "claude":
                 calls.append(cmd)
                 return done(next(agents))
+            if cmd[1].endswith("retro-check"):
+                return done(0, "[]")
             if "--project" in cmd:
                 scans.append(cmd)
                 return done(0)
@@ -428,7 +773,7 @@ class RetroDailyTests(unittest.TestCase):
                     {"project": str(self.factory_folder())}):  # no mark, but a factory project
             cmd = self.daily.agent_command(Path("/opt/plugin"), STATE_H, RUN_H, row, "alpha", "p")
             expected = EXPECTED_TOOLS if row["project"] == "/w/alpha" else self.daily.allowed_tools(
-                Path("/opt/plugin"), STATE_H, RUN_H, row["project"], "alpha")
+                Path("/opt/plugin"), STATE_H, RUN_H, row["project"])
             self.assertEqual(cmd[cmd.index("--allowedTools") + 1:], expected)
 
     def factory_folder(self):
@@ -571,8 +916,9 @@ class RetroDailyTests(unittest.TestCase):
 
         with mock.patch.object(self.daily.subprocess, "run", side_effect=fake_run):
             self.assertEqual(self.daily.main(), 0)
-        day = next((self.state / "retros").iterdir())
-        self.assertEqual(cwds, [str(day / "acme")])
+        self.assertEqual(len(cwds), 1)
+        self.assertTrue(Path(cwds[0]).name.startswith("sf-retro-"))
+        self.assertNotIn(str(plain), cwds[0])
 
     def test_the_cap_covers_both_kinds_and_orders_factory_rows_before_report_only_rows(self):  # RT-003 req 4
         rows = [*(self.row(f"/w/r{n}", report_only=True) for n in range(4)), *(self.row(f"/w/f{n}") for n in range(3))]
@@ -765,6 +1111,7 @@ class RetroScheduleTests(unittest.TestCase):
 
 
 MEETING_DAY = "2026-12-05"
+TODAY = datetime.date.today().isoformat()
 GOOD_REPLY = json.dumps({"view": "Questions fell.", "issue": "Briefs miss the facts file.", "kept": [],
                          "improvement": {"text": "Name the facts file in every brief.", "kpi": "questions", "expected": "down"}})
 MINUTES = "## What was discussed\nThe developer saw fewer questions.\n## What issues were found\n1. Briefs miss the facts file.\n"
@@ -818,6 +1165,10 @@ class MeetingLauncherTests(unittest.TestCase):
             (Path(found.group(1)) / "work" / "meeting.md").write_text(MINUTES)
         return done(self.lead_code)
 
+    def roster(self):
+        meeting = load("retro-meeting")
+        return sorted(p.stem for p in (ROOT / "agents").glob("*.md") if p.stem not in meeting.NOT_ROLES + (meeting.LEAD_ROLE,))
+
     def run_meeting(self, day=MEETING_DAY):
         with mock.patch.object(self.daily.subprocess, "run", side_effect=self.fake_run):
             return self.daily.run_meeting(ROOT, self.state, day, self.log)
@@ -832,11 +1183,10 @@ class MeetingLauncherTests(unittest.TestCase):
         self.put_scan("alpha", self.factory, roles=("software-developer", "software-architect", "ghost-role"))
         self.assertIsNone(self.run_meeting())
         roles = [c[c.index("--agent") + 1] for c in self.calls if "--tools" in c]
-        self.assertEqual(sorted(roles), ["software-factory:software-architect", "software-factory:software-developer",
-                                         "software-factory:team-lead"])
+        self.assertEqual(sorted(roles), sorted(f"software-factory:{r}" for r in self.roster() + ["team-lead"]))
         lead = next(c for c in self.calls if "--tools" not in c)
         self.assertEqual(lead[lead.index("--agent") + 1], "software-factory:retro")
-        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(len(self.calls), len(roles) + 1)
         self.assertEqual(self.status(), {"state": "done", "reason": None})
         text = (self.meeting() / "minutes.md").read_text()
         for heading in ("What was discussed", "What issues were found", "How the agents will improve for the next iteration"):
@@ -861,7 +1211,7 @@ class MeetingLauncherTests(unittest.TestCase):
         self.put_scan("alpha", self.factory)
         self.put_scan("plain", self.plain)
         self.run_meeting()
-        self.assertEqual(len(self.calls), 4)  # team lead and developer, the factory lead, the report-only lead
+        self.assertEqual(len(self.calls), len(self.roster()) + 3)  # every role and the team lead, the factory lead, the report-only lead
         for argv in self.calls:
             self.assertIn("Bash", argv[argv.index("--disallowedTools") + 1:])
             self.assertFalse([r for r in argv[argv.index("--allowedTools") + 1:] if r.startswith("Bash")]
@@ -882,6 +1232,14 @@ class MeetingLauncherTests(unittest.TestCase):
         self.assertTrue(self.calls)
         for kw in self.call_kwargs:
             self.assertIs(kw.get("stdin"), subprocess.DEVNULL)
+
+    def test_a_planted_claims_link_makes_the_meeting_return_claim_refused_and_start_no_call(self):  # RF-07, CWE-778
+        self.put_scan("alpha", self.factory)
+        target = self.base / "elsewhere"
+        target.mkdir()
+        (self.state / "retro-started").symlink_to(target)
+        self.assertEqual(self.run_meeting(), "claim-refused")
+        self.assertEqual((self.calls, os.listdir(target)), ([], []))
 
     def test_an_unsafe_rule_path_raises_a_real_error_not_an_assert(self):  # F5
         with self.assertRaises(ValueError):
@@ -1082,8 +1440,35 @@ class MeetingLauncherTests(unittest.TestCase):
         overlay = mock.Mock()
         overlay.settings.return_value = {"meeting": {"role_model": "bad model!", "max_roles": 99, "lead_model": "opus"}}
         got = self.daily.meeting_settings(overlay)
-        self.assertEqual(got, {"role_model": "haiku", "lead_model": "opus", "max_roles": 8, "enabled": True})
+        self.assertEqual(got, {"role_model": "haiku", "lead_model": "opus", "max_roles": 12, "enabled": True})
         self.assertTrue(self.daily.meeting_settings(None)["enabled"])
+
+    def test_no_max_roles_setting_passes_twelve_to_prepare(self):
+        overlay = mock.Mock()
+        overlay.settings.return_value = {"meeting": {}}
+        self.assertEqual(self.daily.meeting_settings(overlay)["max_roles"], 12)
+
+    def test_the_role_calls_leave_the_lead_call_its_full_timeout(self):
+        self.put_scan("alpha", self.factory)
+        with mock.patch.object(self.daily, "MEETING_TIMEOUT", self.daily.LEAD_TIMEOUT + 100):
+            self.run_meeting()
+        timeouts = {("--tools" in c): kw["timeout"] for c, kw in zip(self.calls, self.call_kwargs)}
+        self.assertLessEqual(timeouts[True], 100)
+        self.assertGreater(timeouts[False], self.daily.LEAD_TIMEOUT - 5)
+
+    def test_the_meeting_deadline_is_forty_minutes(self):
+        self.assertEqual(self.daily.MEETING_TIMEOUT, 2400)
+
+    def test_the_envelope_is_at_most_max_roles_plus_one_role_calls_and_one_lead_call_each_capped_at_1000_tokens(self):
+        self.put_scan("alpha", self.factory)
+        self.run_meeting()
+        role_calls = [(c, kw) for c, kw in zip(self.calls, self.call_kwargs) if "--tools" in c]
+        lead_calls = [c for c in self.calls if "--tools" not in c]
+        self.assertLessEqual(len(role_calls), self.daily.MEETING_DEFAULTS["max_roles"] + 1)
+        self.assertEqual(len(lead_calls), 1)
+        self.assertTrue(role_calls)
+        for _argv, kw in role_calls:
+            self.assertEqual(kw["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1000")
 
     def test_a_crash_leaves_no_meeting_running_so_the_digest_is_not_blocked_for_good(self):
         self.put_scan("alpha", self.factory)
@@ -1095,8 +1480,158 @@ class MeetingLauncherTests(unittest.TestCase):
         self.assertEqual(self.status(), {"state": "failed", "reason": "run-error"})
 
     def test_the_output_cap_is_set_for_a_meeting_call_only(self):
-        self.assertEqual(self.daily.agent_env(1000)["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1000")
-        self.assertNotIn("CLAUDE_CODE_MAX_OUTPUT_TOKENS", self.daily.agent_env())
+        self.assertEqual(self.daily.agent_env("/w/run", 1000)["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1000")
+        self.assertNotIn("CLAUDE_CODE_MAX_OUTPUT_TOKENS", self.daily.agent_env("/w/run"))
+
+    # ---- RF-12: retro-daily --meeting ----
+
+    def put_now(self, name, project):
+        self.put_scan(f"{name}.now", project, day=TODAY)
+
+    def on_demand(self, *flags, env=None):
+        """Run main() as `retro-daily --meeting`. Returns (exit code, stderr). Stdout must stay empty."""
+        self.others = []
+
+        def run(argv, **kw):
+            if argv[0] != "claude":
+                self.others.append(argv)
+            return self.fake_run(argv, **kw)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(self.daily.subprocess, "run", side_effect=run), \
+                mock.patch.object(self.daily, "plugin_root", return_value=ROOT), \
+                mock.patch.object(self.daily.sys, "argv", ["retro-daily", "--meeting", *flags]), \
+                mock.patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            if not env:
+                os.environ.pop("RETRO_HEADLESS", None)
+            code = self.daily.main()
+        self.assertEqual(out.getvalue(), "")
+        return code, err.getvalue()
+
+    def test_day_scans_skips_now_folders_unless_asked_and_always_skips_meeting_folders(self):  # RF-12, F-1
+        self.put_scan("alpha", self.factory, day=TODAY)
+        self.put_now("acme-notes", self.factory)
+        self.put_scan("_meeting", self.factory, day=TODAY)
+        day_dir = self.state / "retros" / TODAY
+        names = lambda scans: [p.parent.name for p in scans]
+        self.assertEqual(names(self.daily.day_scans(day_dir)), ["alpha"])
+        self.assertEqual(names(self.daily.day_scans(day_dir, include_now=True)), ["acme-notes.now", "alpha"])
+
+    def digest_steps(self):
+        return [a[-1] for a in self.others if a[1].endswith("retro-digest")]
+
+    def assert_call_is_locked_down(self, argv, kw, parent):
+        self.assertIn("Bash", argv[argv.index("--disallowedTools") + 1:])
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "")  # no user, project or local settings load
+        cwd = Path(kw["cwd"])
+        self.assertTrue(cwd.name.startswith("sf-retro-"))
+        self.assertEqual(Path(os.path.realpath(cwd.parent)), Path(os.path.realpath(parent)))
+        self.assertNotIn(self.state, cwd.parents)
+        self.assertEqual(kw["env"]["RETRO_HEADLESS"], "1")
+
+    def test_a_meeting_on_demand_covers_both_now_scans_with_replies_from_stdout_and_builds_the_digest_only(self):  # RF-12
+        self.put_now("acme-notes", self.factory)
+        self.put_now("acme-shop", self.factory)
+        parent = self.base / "parent"
+        parent.mkdir()
+        with mock.patch.object(self.daily.safe_overlay(), "HEADLESS_PARENT", str(parent)):
+            self.assertEqual(self.on_demand(), (0, ""))
+        self.assertEqual(self.status(day=TODAY)["state"], "done")
+        discussed = json.loads((self.meeting(day=TODAY) / "discussed.json").read_text())
+        self.assertEqual(sorted(discussed), [[TODAY, "acme-notes.now"], [TODAY, "acme-shop.now"]])
+        roles = [(c, kw) for c, kw in zip(self.calls, self.call_kwargs) if "--tools" in c]
+        self.assertIn("software-factory:product-manager", [c[c.index("--agent") + 1] for c, _ in roles])
+        self.assertIn("software-factory:project-manager", [c[c.index("--agent") + 1] for c, _ in roles])
+        for argv, kw in roles:
+            self.assertEqual(argv[argv.index("--tools") + 1], "")
+            self.assertNotIn("--allowedTools", argv)
+            self.assertTrue({"Glob", "Grep"} <= set(argv[argv.index("--disallowedTools") + 1:]))
+            self.assert_call_is_locked_down(argv, kw, parent)
+        (lead, lead_kw), = [(c, kw) for c, kw in zip(self.calls, self.call_kwargs) if "--tools" not in c]
+        self.assert_call_is_locked_down(lead, lead_kw, parent)
+        lead_denied = lead[lead.index("--disallowedTools") + 1:lead.index("--allowedTools")]  # same as the daily meeting lead
+        self.assertFalse({"Glob", "Grep"} & set(lead_denied))
+        self.assertEqual(self.digest_steps(), ["build"])
+        self.assertTrue((self.meeting(day=TODAY) / "minutes.md").is_file())
+
+    def test_a_report_only_now_scan_gets_the_locked_down_report_only_lead_call_when_every_role_reply_is_refused(self):  # RF-12
+        self.put_now("acme-notes", self.factory)
+        self.put_now("acme-shop", self.plain)
+        self.role_result = (1, "")
+        self.assertEqual(self.on_demand()[0], 0)
+        lead = [(c, kw) for c, kw in zip(self.calls, self.call_kwargs) if "--tools" not in c]
+        self.assertEqual(len(lead), 2)  # the factory lead and the report-only lead
+        for argv, kw in lead:
+            self.assert_call_is_locked_down(argv, kw, Path(os.path.realpath(tempfile.gettempdir())))
+            self.assertFalse([r for r in argv[argv.index("--allowedTools") + 1:] if r.startswith("Bash")])
+        self.assertTrue(any("Report only: yes" in c[2] for c, _ in lead))
+
+    def assert_hostile_reply_rejected(self, reply, kind):
+        self.role_result = (0, reply)
+        self.put_now("acme-notes", self.factory)
+        self.assertEqual(self.on_demand()[0], 0)
+        self.assertIn(f"reply rejected: {kind}", (self.meeting(day=TODAY) / "minutes.md").read_text())
+        self.assertNotIn("ghp_", self.log.read_text())
+
+    def test_a_reply_that_is_not_json_is_rejected_through_the_meeting_on_demand(self):  # RF-12, F-13
+        self.assert_hostile_reply_rejected("not JSON", "not-json")
+
+    def test_a_reply_over_the_size_cap_is_rejected_through_the_meeting_on_demand(self):  # RF-12, F-13
+        self.assert_hostile_reply_rejected(GOOD_REPLY.replace("Questions fell.", "x" * 5000), "too-long")
+
+    def test_a_reply_with_a_secret_like_string_is_rejected_through_the_meeting_on_demand(self):  # RF-12, F-13
+        self.assert_hostile_reply_rejected(GOOD_REPLY.replace("Questions fell.", "ghp_" + "a" * 36), "scrub-hit")
+
+    def test_meeting_with_under_exits_2_and_writes_no_log(self):  # RF-12, F-13
+        self.put_now("acme-notes", self.factory)
+        code, err = self.on_demand("--under", "/w/acme-notes")
+        self.assertEqual((code, self.calls, self.log.exists()), (2, [], False))
+        self.assertIn("not allowed with argument", err)
+
+    def test_meeting_with_check_exits_2_and_writes_no_log(self):  # RF-12
+        self.assertEqual(self.on_demand("--check")[0], 2)
+        self.assertFalse(self.log.exists())
+
+    def test_a_headless_run_refuses_meeting_with_exit_2_no_claim_and_no_model_call(self):  # RF-12, S-5
+        self.put_now("acme-notes", self.factory)
+        self.assertEqual(self.on_demand(env={"RETRO_HEADLESS": "1"})[0], 2)
+        self.assertEqual((self.calls, self.others, (self.state / "retro-started").exists()), ([], [], False))
+
+    def test_with_no_unlisted_scan_the_log_says_so_and_no_claim_or_model_call_follows(self):  # RF-12, S-5
+        self.assertEqual(self.on_demand()[0], 0)
+        self.assertTrue(self.log.read_text().endswith("retro: no scans for a meeting\n"))
+        self.assertEqual((self.calls, self.digest_steps(), (self.state / "retro-started").exists()), ([], [], False))
+
+    def test_a_meeting_already_claimed_today_logs_it_and_exits_0_with_no_call(self):  # RF-12
+        self.put_now("acme-notes", self.factory)
+        self.assertEqual(self.daily.claim_meeting(self.state, TODAY, "meeting"), self.daily.CLAIMED)
+        self.assertEqual(self.on_demand()[0], 0)
+        self.assertIn("retro: meeting already held today\n", self.log.read_text())
+        self.assertEqual(self.calls, [])
+
+    def test_the_daily_path_still_skips_now_folders(self):  # RF-12
+        self.put_now("acme-notes", self.factory)
+        self.assertIsNone(self.run_meeting(TODAY))
+        self.assertEqual(self.calls, [])
+
+    def test_headless_calls_ignore_a_plugin_data_folder_the_caller_chose(self):  # R3-02
+        scratch = self.base / "scratch-data"
+        scratch.mkdir()
+        temp = Path(os.path.realpath(tempfile.gettempdir()))
+        for env in ({}, {"CLAUDE_PLUGIN_DATA": str(scratch)}):
+            with self.subTest(env=env):
+                self.calls.clear()
+                self.call_kwargs.clear()
+                self.put_now(f"acme-{len(env)}", self.factory)
+                for claim in ((self.state / "retro-started").iterdir() if (self.state / "retro-started").exists() else ()):
+                    claim.unlink()
+                self.assertEqual(self.on_demand(env=env)[0], 0)
+                self.assertTrue(self.call_kwargs)
+                for kw in self.call_kwargs:
+                    self.assertEqual(Path(os.path.realpath(Path(kw["cwd"]).parent)), temp)
+                self.assertEqual(list(scratch.iterdir()), [])
 
 
 if __name__ == "__main__":

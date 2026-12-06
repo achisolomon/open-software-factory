@@ -19,6 +19,7 @@ holds only fixed status words, an exit code and a project slug, never child outp
 <state>/retro.log). Stdlib only, Python 3.9+.
 """
 
+import argparse
 import datetime
 import hashlib
 import importlib.util
@@ -27,31 +28,47 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
 
 SCAN_TIMEOUT = 1800
 AGENT_TIMEOUT = 3600
-MEETING_TIMEOUT, ROLE_TIMEOUT, LEAD_TIMEOUT = 1500, 240, 600  # seconds: the whole meeting, one role call, the lead call
+MEETING_TIMEOUT, ROLE_TIMEOUT, LEAD_TIMEOUT = 2400, 240, 600  # seconds: the whole meeting, one role call, the lead call
 ROLE_OUTPUT_TOKENS, LEAD_OUTPUT_TOKENS, REPORT_ONLY_OUTPUT_TOKENS = 1000, 4000, 2000
-MEETING_DEFAULTS = {"role_model": "haiku", "lead_model": "sonnet", "max_roles": 8}
+MEETING_DEFAULTS = {"role_model": "haiku", "lead_model": "sonnet", "max_roles": 12}
 MODEL_NAME = re.compile(r"[a-z][a-z0-9.-]{0,39}")  # a letter first: a value that starts with "-" could pass as a flag
 LEAD_FILES = ("meeting.md", "candidates.jsonl")  # the lead's two outputs; the launcher reads nothing else from work/
 MEETING_FOLDERS = ("_meeting", "_meeting-report-only")  # under <state>/retros/<day>/; keep in step with retro-meeting
 WORK_DIR = "work"  # the agent's only run subfolder; keep in step with retro-check
-DISALLOWED = ("WebFetch", "WebSearch", "Agent", "mcp__*")
+# Empty on purpose: no project, user or local settings file loads into a headless call, only the --plugin-dir hooks
+# (spike on Claude Code 2.1.316: the plugin hook ran, a hook planted in the working folder did not).
+SETTING_SOURCES = ""
+# git and gh are denied on purpose: the launcher runs every read-only check, so the agent has no Bash rule for them (S-4)
+# A rule matches the bare command name only (CWE-184), so the usual other spellings are denied too. Unproven against a
+# steered agent: only an agent with no Bash at all (apply and publish run by the launcher) closes this fully.
+GIT_SPELLINGS = tuple(f"Bash({prefix}{tool} *)" for tool in ("git", "gh")
+                      for prefix in ("", "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/", "env ", "command "))
+DISALLOWED = ("WebFetch", "WebSearch", "Agent", "mcp__*", *GIT_SPELLINGS)
 SECRET_FOLDERS = (".ssh", ".aws", ".config/gcloud")  # never readable, even if a scoped rule would cover them
 SECRET_PROJECT_GLOBS = ("**/.env*", "**/*.pem", "**/*.key", "**/*.tfstate*", "**/credentials*.json", "**/.npmrc",
                         "**/.netrc", "**/.pypirc", "**/id_*", "**/*.p12", "**/*.jks", ".git/config")
 MARKETPLACE = "software-factory-marketplace"  # the plugin is taken from this marketplace's cache only, never a lookalike
-CHECK_SUBS = ("verdicts", "trend")  # the retro-check commands that take one project's path and scan file
+# The retro-check commands the launcher runs for a factory row, and the file each one writes in the run folder (outside
+# work/, so the agent reads them and cannot write them, #192). The names come from the slug only.
+CHECK_FILES = {"verdicts": "{slug}-verdicts.json", "trend": "{slug}-trend.json", "lessons": "{slug}-lessons.json",
+               "kpis": "kpis.json"}
+SCAN_CHECKS = ("verdicts", "trend")  # these two take one project's path and scan file
+CHECK_LIMIT = 1_000_000  # bytes of a check's output; more becomes an error object
 # The only characters a project path may hold. Anything else (a quote, `$`, a glob character, a parenthesis, a
 # backslash, `#`, `;`, a newline) can change a permission rule or the command it matches, so such a path is refused.
 SAFE_PROJECT = re.compile(r"[A-Za-z0-9 ._/@+-]+")
 MAX_PROJECTS_PER_DAY = 5
 LOG_LIMIT = 1_000_000  # bytes; a bigger retro.log moves to retro.log.1
 NO_ACCESS = "Operation not permitted"  # the EPERM text macOS privacy gives a process without access to a folder
+CLAIMED, EXISTS, REFUSED = "claimed", "exists", "refused"  # the three results of a claim
+CLAIM_REFUSED = "claim-refused"  # the fixed word retro-failed holds when a claim was refused
 CLAIMS = "retro-started"  # in <state>: <day>-project-<hash> is made by the day's first run of a project (the
 # SessionStart hook keeps its per-folder stamps here too and removes older days)
 
@@ -107,12 +124,6 @@ def read_rule(folder):
     return f"Read(/{folder}/**)"  # absolute paths in permission rules take a leading '//'; others are cwd-relative
 
 
-def spellings(path):
-    """Every way the agent may write a path in a command: plain and double-quoted. A path with a space has no plain
-    spelling, because the shell would split it into more arguments than the rule names. The quoted one is last."""
-    return [f'"{path}"'] if " " in path else [path, f'"{path}"']
-
-
 def safe_rule_path(path):
     """True when the path holds only SAFE_PROJECT characters, so it cannot split a tool list into another rule (#422)."""
     return bool(SAFE_PROJECT.fullmatch(str(path)))
@@ -125,36 +136,22 @@ def report_only_tools(root, run_dir):
     return [read_rule(run_dir), read_rule(root), f"Edit(/{run_dir / WORK_DIR}/**)"]
 
 
-def check_commands(root, run_dir, project, slug):
-    """{sub: every accepted spelling of that retro-check command line}. The double-quoted one is last: it is the line
-    the prompt gives the agent, and the one allow rule per sub that always exists. The one source for the prompt
-    lines and the allow rules, so they cannot drift (D-1)."""
-    metrics = f"{run_dir}/{slug}.json"
-    return {sub: [f"python3 {root}/scripts/retro-check {sub} --project {p} --metrics {m}"
-                  for m in spellings(metrics) for p in spellings(project)] for sub in CHECK_SUBS}
+def check_files(run_dir, slug):
+    """{sub: the file the launcher writes that check's JSON to}. The one source for the writes and the prompt."""
+    return {sub: run_dir / name.format(slug=slug) for sub, name in CHECK_FILES.items()}
 
 
-def check_lines(root, run_dir, project, slug):
-    """The lines the prompt gives the agent: the double-quoted spelling of each command."""
-    return [spellings[-1] for spellings in check_commands(root, run_dir, project, slug).values()]
-
-
-def allowed_tools(root, state, run_dir, project, slug):
+def allowed_tools(root, state, run_dir, project):
     """One rule per allowed command. No network, git, MCP or scan tool. Edit rules (the only ones that grant writes)
     cover <run>/work and upstream/ and nothing else, so the launcher's files stay out of reach (#154, #172, #192).
     Reads cover only this run, overlay/ and upstream/, the plugin and the due project (#197). Claude Code checks Grep and
-    Glob against Read rules, so they get no rule of their own. verdicts and trend are exact argv (no other project), in
-    up to four spellings (see check_commands), so the agent's own quoting still matches (D-1). The project path must
-    pass safe_project() (run_agent checks): it goes into the rules as written."""
+    Glob against Read rules, so they get no rule of their own. The read-only checks (verdicts, trend, kpis, lessons)
+    have no rule: the launcher runs them (run_checks). The project path must pass safe_project() (run_agent checks): it
+    goes into the Read rule as written."""
     assert safe_project(project), "project path must pass safe_project() before it goes into a rule"
     check = f"Bash(python3 {root}/scripts/retro-check"
     rules = [read_rule(folder) for folder in (run_dir, state / "overlay", state / "upstream", root, project)]
-    rules.append(f"{check} apply *)")
-    for spellings in check_commands(root, run_dir, project, slug).values():
-        rules += [f"Bash({line})" for line in spellings]
-    rules += [f"{check} lessons)",
-              f"{check} scrub *)",
-              f"{check} publish *)"]
+    rules += [f"{check} apply *)", f"{check} scrub *)", f"{check} publish *)"]
     rules += [f"Edit(/{folder}/**)" for folder in (run_dir / WORK_DIR, state / "upstream")]
     return rules
 
@@ -198,16 +195,56 @@ def path_hash(project):
     return hashlib.sha256(project.encode()).hexdigest()
 
 
-def claim(state, day, project):
-    """True for the first run of the day for this project. Two sessions starting at once must not run it twice."""
-    claims = state / CLAIMS
-    claims.mkdir(parents=True, exist_ok=True)
+def claim_file(state, name):
+    """CLAIMED for the first run to make <state>/retro-started/<name>, EXISTS for a later one, REFUSED when a link or
+    another error stands in the way. The state folder is sandbox-writable and this launcher is not: a link planted as the
+    claims folder or the stamp is refused (one log line, nothing created through it). REFUSED is told apart from EXISTS so
+    a planted link shows as a failure and not as "already ran today" (CWE-778)."""
     try:
-        os.close(os.open(claims / f"{day}-project-{path_hash(project)[:16]}", os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                         0o600))
-    except FileExistsError:
-        return False
-    return True
+        fd = os.open(safe_overlay().make_dir(state / CLAIMS), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as err:
+        return claim_refused(state, err)
+    try:
+        os.close(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd))
+    except FileExistsError as err:  # O_EXCL also reports a planted link here, even a dangling one
+        try:
+            is_link = stat.S_ISLNK(os.lstat(name, dir_fd=fd).st_mode)
+        except OSError as gone:  # the stamp was removed after O_EXCL failed (CWE-367): refuse, never crash
+            return claim_refused(state, gone)
+        return claim_refused(state, err) if is_link else EXISTS
+    except OSError as err:
+        return claim_refused(state, err)
+    finally:
+        os.close(fd)
+    return CLAIMED
+
+
+def claim_refused(state, err):
+    try:
+        log_line(state / "retro.log", f"claim refused: {type(err).__name__}")
+    except OSError:
+        pass  # the log is as unreachable as the claims folder: the refusal still starts nothing
+    return REFUSED
+
+
+def claim(state, day, project):
+    """CLAIMED for the first run of the day for this project. Two sessions starting at once must not run it twice."""
+    return claim_file(state, f"{day}-project-{path_hash(project)[:16]}")
+
+
+def log_slug(path):
+    """The folder name for a log line, spelled as retro-scan's slug_of spells it (keep in step), so one project reads the
+    same in the scan's lines and the launcher's. slug_map names run folders and stays as it is."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", Path(path).name)[:60]
+
+
+def drop_unsafe(due, log):
+    """The rows whose path passes safe_project(), one log line for each other row. Done before the cap and the claim, so a
+    bad path takes no daily slot and no claim (S-3, CWE-400)."""
+    for row in due:
+        if not safe_project(row["project"]):
+            log_line(log, f"skipped {log_slug(row['project'])}: bad-project")
+    return [row for row in due if safe_project(row["project"])]
 
 
 def fail(state, words):
@@ -272,21 +309,25 @@ def agent_command(root, state, run_dir, row, slug, prompt):
     run also loses Bash: read-only shell commands would run without an allow rule and reach past the Read rules (#422)."""
     project = row["project"]
     report_only = is_report_only(row)
-    allowed = (report_only_tools(root, run_dir) if report_only else allowed_tools(root, state, run_dir, project, slug))
+    allowed = (report_only_tools(root, run_dir) if report_only else allowed_tools(root, state, run_dir, project))
     denied = [*disallowed_tools(Path.home(), project), *(["Bash"] if report_only else [])]
     return ["claude", "-p", prompt, "--plugin-dir", str(root), "--agent", "software-factory:retro",
-            "--permission-mode", "dontAsk", "--setting-sources", "project", "--strict-mcp-config",
+            "--permission-mode", "dontAsk", "--setting-sources", SETTING_SOURCES, "--strict-mcp-config",
             "--disallowedTools", *denied,
             "--allowedTools", *allowed]
 
 
-def agent_env(output_cap=None):
+def agent_env(cwd, output_cap=None):
     """The scrub variable makes Claude Code ignore --permission-mode (spike), so the child must not inherit it. A meeting
     call also gets an output cap (CLAUDE_CODE_MAX_OUTPUT_TOKENS: not in `claude --help`, so the reply validation caps
-    every text again)."""
+    every text again). Git may not search above the working folder's parent, and a bare repo needs an explicit opt-in."""
     env = dict(os.environ, RETRO_HEADLESS="1", **({"CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(output_cap)} if output_cap else {}))
     env.pop("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", None)
     env.pop("CLAUDECODE", None)  # started from a session's hook: the child is its own session, not a nested one
+    for name in [n for n in env if n.startswith("GIT_CONFIG") or n in ("GIT_DIR", "GIT_WORK_TREE")]:
+        del env[name]
+    env.update(GIT_CEILING_DIRECTORIES=os.path.realpath(Path(cwd).parent), GIT_CONFIG_COUNT="1",
+               GIT_CONFIG_KEY_0="safe.bareRepository", GIT_CONFIG_VALUE_0="explicit")
     return env
 
 
@@ -311,9 +352,9 @@ def prompt_for(root, state, run_dir, row, slug):
     if is_report_only(row):
         return (f"Report only: yes. {head}Do the report-only steps: write the report to {run_dir}/{WORK_DIR}/{slug}.md. "
                 f"You have no Bash tool: run no command.")
-    lines = "\n".join(check_lines(root, run_dir, row["project"], slug))
-    return (f"{head}For verdicts and trend, run these command lines exactly as written, nothing added or "
-            f"re-quoted:\n{lines}")
+    files = "\n".join(f"{sub}: {path}" for sub, path in check_files(run_dir, slug).items())
+    return (f"{head}The launcher already ran the read-only checks. Read their output, never run them. Each file is "
+            f"JSON, or {{\"error\": \"<check>-failed\"}} when the check failed:\n{files}")
 
 
 def scrub_report(root, run_dir, slug, log):
@@ -331,7 +372,61 @@ def scrub_report(root, run_dir, slug, log):
     return None
 
 
-def run_agent(root, state, run_dir, project, slug, log):
+def run_check(root, sub, project, scan_file, slug, log):
+    """The text to write for one check: its stdout re-encoded as JSON, or an error object (one log line says why)."""
+    argv = [sys.executable, str(root / "scripts" / "retro-check"), sub,
+            *(["--project", project, "--metrics", str(scan_file)] if sub in SCAN_CHECKS else [])]
+    try:
+        run = subprocess.run(argv, capture_output=True, text=True, timeout=SCAN_TIMEOUT)
+        if run.returncode:
+            reason = f"exit {run.returncode}"
+        elif len(run.stdout.encode()) > CHECK_LIMIT:
+            reason = "output too large"
+        else:
+            return json.dumps(json.loads(run.stdout))
+    except subprocess.TimeoutExpired:
+        reason = "timeout"
+    except ValueError:
+        reason = "output not JSON"
+    except OSError:
+        reason = "not started"
+    log_line(log, f"check {sub} failed for {slug}: {reason}")
+    return json.dumps({"error": f"{sub}-failed"})
+
+
+def run_checks(root, run_dir, project, slug, log, trend_scan=None):
+    """Run the read-only retro-check commands for one factory project and write each result in <run>/, where the agent
+    reads it. A failed check is an error object, never a failed run. The trend check reads trend_scan (this run's 7-day
+    scan) when there is one, else the daily scan: the trend compares weeks (F-2)."""
+    for sub, path in check_files(run_dir, slug).items():
+        scan_file = trend_scan if sub == "trend" and trend_scan else run_dir / f"{slug}.json"
+        text = run_check(root, sub, project["project"], scan_file, slug, log)
+        safe_overlay().write_text_safe(path, text + "\n")
+
+
+def week_row(root, run_dir, project, slug, log, now):
+    """The 7-day scan file this run wrote and stored as a week row, or None: a project with a week row under 7 days old
+    gets none, and a failure is one log line, never a failed retro (R9). A failed store logs its own line (from
+    store_kpis) and gives none. now is an aware datetime."""
+    week = run_dir / f"{slug}-week.json"
+    try:
+        store = load_script(root, "kpi_store.py")
+        if store.has_recent_week(store.project_key(project["project"]), now):
+            return None
+        since = (now - datetime.timedelta(days=7)).isoformat(timespec="seconds")
+        run = subprocess.run([sys.executable, str(root / "scripts" / "retro-scan"), "--project", project["project"],
+                              "--since", since, "--out", str(week)], capture_output=True, text=True, timeout=SCAN_TIMEOUT)
+        if run.returncode:
+            raise RuntimeError(f"scan exit {run.returncode}")
+        if not week.is_file():
+            raise RuntimeError("scan wrote no file")
+        return week if store_kpis(root, week, slug, log, "week") else None  # no stored row, no trend input
+    except Exception as err:  # noqa: BLE001 - see docstring
+        log_line(log, f"week row failed for {slug}: {type(err).__name__}")
+        return None
+
+
+def run_agent(root, state, run_dir, project, slug, log, now=None):
     """Failure word, or None when the headless run succeeded."""
     if too_broad(project["project"]) or not safe_project(project["project"]):
         return "bad-project"  # a read rule on the whole home folder or disk would defeat the scoping (#197)
@@ -342,56 +437,69 @@ def run_agent(root, state, run_dir, project, slug, log):
     problem = scan_project(root, run_dir, project, slug)
     if problem:
         return problem
+    if not is_report_only(project):
+        trend_scan = week_row(root, run_dir, project, slug, log, now or datetime.datetime.now(datetime.timezone.utc))
+        run_checks(root, run_dir, project, slug, log, trend_scan)
     (run_dir / WORK_DIR).mkdir(exist_ok=True)
     prompt = prompt_for(root, state, run_dir, project, slug)
     try:
         with open_log(log) as out:
-            run = subprocess.run(agent_command(root, state, run_dir, project, slug, prompt),
-                                 stdout=out, stderr=subprocess.STDOUT, cwd=str(run_dir), timeout=AGENT_TIMEOUT,
-                                 env=agent_env())
+            word, run = private_call(log, lambda cwd: subprocess.run(
+                agent_command(root, state, run_dir, project, slug, prompt), stdout=out, stderr=subprocess.STDOUT,
+                cwd=str(cwd), timeout=AGENT_TIMEOUT, env=agent_env(cwd)))
     except subprocess.TimeoutExpired:
         return "agent-timeout"
     except OSError:
         return "agent-not-started"
+    if word:
+        return word
     if run.returncode:
         return f"agent-failed {run.returncode}"
     return scrub_report(root, run_dir, slug, log) if is_report_only(project) else None
 
 
-def store_kpis(root, run_dir, slug, log):
-    """Append the run's scorecard to the KPI store (RT-015). A failure is one log line, never a failed retro."""
-    cmd = [sys.executable, str(root / "scripts" / "kpi_store.py"), "append", "--scan", str(run_dir / f"{slug}.json"),
-           "--kind", "daily"]
+def store_kpis(root, scan, slug, log, kind):
+    """Append a scan's scorecard to the KPI store as a daily or week row (RT-015). A failure is one log line, never a
+    failed retro. True when the row was stored."""
+    cmd = [sys.executable, str(root / "scripts" / "kpi_store.py"), "append", "--scan", str(scan), "--kind", kind]
     with open_log(log) as out:
         run = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, timeout=SCAN_TIMEOUT)
         if run.returncode:
             out.write(f"retro: kpi store append failed for {slug}: exit {run.returncode}\n")
+    return not run.returncode
 
 
 def run_project(root, state, run_dir, project, slug, log):
-    """run_agent(), but an unexpected error ends only this project: its type goes to the log, the others still run."""
+    """run_agent(), but an unexpected error ends only this project: its type goes to the log, the others still run.
+    The daily row is stored after any agent result (exit, timeout); an unexpected raise skips it on purpose."""
     try:
         word = run_agent(root, state, run_dir, project, slug, log)
-        if not word:
-            store_kpis(root, run_dir, slug, log)
+        scan = run_dir / f"{slug}.json"
+        if scan.is_file():  # the scan is the project's numbers, whatever the agent did after it
+            store_kpis(root, scan, slug, log, "daily")
         return word
     except Exception as err:  # noqa: BLE001 - see docstring
         log_line(log, f"{type(err).__name__} while running {slug}")
         return "run-error"
 
 
-def run_digest(root, log):
-    """Build and send the day's digest after the last project. A failure puts one line in the log and nothing else:
-    the retro run's own result never depends on the mail (RT-010)."""
+def run_digest(root, log, steps=("build", "send")):
+    """Build and send the day's digest after the last project (steps=("build",): build only, for a meeting on demand).
+    A failure puts one line in the log and nothing else:
+    the retro run's own result never depends on the mail (RT-010). One exception: a mail sent while a settings, memory or
+    MCP file was planted in its working folder (send exit 3) returns the word digest-cwd-planted, so the run shows as failed."""
     try:
-        for sub in ("build", "send"):
+        for sub in steps:
             with open_log(log) as out:
                 run = subprocess.run([sys.executable, str(root / "scripts" / "retro-digest"), sub],
                                      stdout=out, stderr=subprocess.STDOUT, timeout=SCAN_TIMEOUT)
+            if sub == "send" and run.returncode == 3:  # retro-digest FLAGGED_EXIT
+                return "digest-cwd-planted"
             if run.returncode:
                 raise RuntimeError(f"exit {run.returncode}")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as err:
         log_line(log, f"digest {sub} failed: {type(err).__name__}")
+    return None
 
 
 def load_script(root, name):
@@ -426,7 +534,7 @@ def meeting_agent_command(root, meeting, kind, prompt, settings, role=None, scan
     if not all(safe_rule_path(p) for p in (root, meeting, *scans)):  # not an assert: python -O would drop it
         raise ValueError("paths must be rule-safe before they go into a rule")
     common = ["claude", "-p", prompt, "--plugin-dir", str(root), "--permission-mode", "dontAsk",
-              "--setting-sources", "project", "--strict-mcp-config"]
+              "--setting-sources", SETTING_SOURCES, "--strict-mcp-config"]
     denied = ["--disallowedTools", *DISALLOWED, "Bash", *(read_rule(Path.home() / f) for f in SECRET_FOLDERS)]
     if kind == "role":  # --tools "" does not hide Glob and Grep (spike): deny them too, so two layers hold
         return [*common, "--agent", f"software-factory:{role}", "--model", settings["role_model"], "--tools", "", *denied,
@@ -436,17 +544,39 @@ def meeting_agent_command(root, meeting, kind, prompt, settings, role=None, scan
     return [*common, "--agent", "software-factory:retro", "--model", settings["lead_model"], *denied, "--allowedTools", *allowed]
 
 
-def call_model(argv, timeout, output_cap, cwd):
-    """(exit code, stdout) of one meeting call, or (None, word) for "timeout" or "error". The model's text is returned
-    to the caller and never logged (it is untrusted and may hold a secret)."""
+def private_call(log, start):
+    """(word, result) of start(folder) run in a fresh private working folder (S-1). word is None when the call ran clean,
+    else a fixed failure word and result is None: cwd-planted (nothing started), cwd-planted-after (a settings, memory
+    or MCP file appeared during the call, so its output is not used) or cwd-not-empty. A timeout or OSError from start
+    goes to the caller; the folder is removed first."""
+    overlay, home = safe_overlay(), Path.home()
     try:
-        run = subprocess.run(argv, capture_output=True, text=True, cwd=str(cwd), timeout=max(1, timeout),
-                             env=agent_env(output_cap), stdin=subprocess.DEVNULL)  # an open pipe costs a 3 s wait per call
+        with overlay.headless_folder() as folder:
+            if overlay.planted(folder, home):
+                log_line(log, "headless start refused: cwd-planted")
+                return "cwd-planted", None
+            result = start(folder)
+            if overlay.planted(folder, home):
+                log_line(log, "headless run failed: cwd-planted-after")
+                return "cwd-planted-after", None
+            return None, result
+    except overlay.HeadlessFolderError:
+        log_line(log, "headless run failed: cwd-not-empty")
+        return "cwd-not-empty", None
+
+
+def call_model(argv, timeout, output_cap, log):
+    """(exit code, stdout) of one meeting call, or (None, word) for "timeout" or "error" (also for a refused folder: the
+    reason is in the log). The model's text is returned to the caller and never logged (it is untrusted)."""
+    try:
+        word, run = private_call(log, lambda cwd: subprocess.run(
+            argv, capture_output=True, text=True, cwd=str(cwd), timeout=max(1, timeout), env=agent_env(cwd, output_cap),
+            stdin=subprocess.DEVNULL))  # an open pipe costs a 3 s wait per call
     except subprocess.TimeoutExpired:
         return None, "timeout"
     except OSError:
         return None, "error"
-    return run.returncode, run.stdout
+    return (None, "error") if word else (run.returncode, run.stdout)
 
 
 def role_prompt(meeting, role):
@@ -512,17 +642,17 @@ def hold_meeting(root, state, day, scans, settings, log, mod):
     meeting.mkdir(parents=True, exist_ok=True)
     mod.write_status(meeting, "running")
     deadline = time.monotonic() + MEETING_TIMEOUT
-    left = lambda cap: min(cap, deadline - time.monotonic())  # noqa: E731
+    left = lambda cap, reserve=0: min(cap, deadline - reserve - time.monotonic())  # noqa: E731
     roles = mod.prepare(day, [str(s) for s in scans], root, meeting, settings["max_roles"])
     if not roles["heard"]:
         mod.write_status(meeting, "not-held", "no-roles")
         return "not-held", "no-roles"
     for role in roles["heard"]:
-        if left(ROLE_TIMEOUT) <= 0:
+        if left(ROLE_TIMEOUT, LEAD_TIMEOUT) <= 0:  # the lead call keeps its share of the deadline
             mod.reject(meeting, role, "timeout")
             continue
         code, out = call_model(meeting_agent_command(root, meeting, "role", role_prompt(meeting, role), settings, role=role),
-                               left(ROLE_TIMEOUT), ROLE_OUTPUT_TOKENS, meeting)
+                               left(ROLE_TIMEOUT, LEAD_TIMEOUT), ROLE_OUTPUT_TOKENS, log)
         if code is None:  # out is the fixed word "timeout" or "error"
             mod.reject(meeting, role, out)
         elif code:
@@ -533,7 +663,7 @@ def hold_meeting(root, state, day, scans, settings, log, mod):
                 log_line(log, f"meeting role {role} reply rejected: {kind}")
     clear_lead_work(meeting)
     code, word = call_model(meeting_agent_command(root, meeting, "lead", lead_prompt(root, meeting), settings),
-                            left(LEAD_TIMEOUT), LEAD_OUTPUT_TOKENS, meeting)
+                            left(LEAD_TIMEOUT), LEAD_OUTPUT_TOKENS, log)
     if code is None or code:
         reason = "lead-timeout" if word == "timeout" else "lead-failed"
         mod.write_status(meeting, "failed", reason)
@@ -548,7 +678,7 @@ def hold_report_only_meeting(root, state, day, scans, settings, log, mod):
     clear_lead_work(meeting)
     mod.write_status(meeting, "running")
     code, word = call_model(meeting_agent_command(root, meeting, "report-only", report_only_prompt(root, meeting, scans), settings,
-                                                  scans=scans), LEAD_TIMEOUT, REPORT_ONLY_OUTPUT_TOKENS, meeting)
+                                                  scans=scans), LEAD_TIMEOUT, REPORT_ONLY_OUTPUT_TOKENS, log)
     minutes = meeting / WORK_DIR / "meeting.md"
     if code is None or code or not minutes.is_file():
         reason = "lead-timeout" if word == "timeout" else "lead-failed"
@@ -567,11 +697,12 @@ def log_line(log, message):
     safe_overlay().append_text_safe(log, f"retro: {message}\n")
 
 
-def day_scans(day_dir):
+def day_scans(day_dir, include_now=False):
     """The scan files of a day's project folders: <slug>/<slug>.json. Meeting folders start with "_" and a `.now` folder
-    is a run on demand: neither is a project of the daily run."""
+    is a run on demand: neither is a project of the daily run (only a meeting on demand counts `.now` folders)."""
     return [p for p in sorted(day_dir.glob("*/*.json"))
-            if p.stem == p.parent.name and not p.parent.name.startswith("_") and not p.parent.name.endswith(".now")]
+            if p.stem == p.parent.name and not p.parent.name.startswith("_")
+            and (include_now or not p.parent.name.endswith(".now"))]
 
 
 def is_factory_scan(path):
@@ -582,13 +713,14 @@ def is_factory_scan(path):
         return False
 
 
-def run_meeting(root, state, day, log):
+def run_meeting(root, state, day, log, include_now=False):
     """The daily meeting after the project loop (RT-017). Returns a failure word for retro-failed or None. Never raises:
     an unexpected error becomes the state `failed: run-error`. A day with no scan file holds no meeting and leaves no
-    status (the digest reads a missing meeting folder as not held)."""
+    status (the digest reads a missing meeting folder as not held). include_now: the meeting on demand also covers
+    today's `.now` scans."""
     try:
         day_dir = state / "retros" / day
-        if not day_scans(day_dir):
+        if not day_scans(day_dir, include_now):
             return None
         mod = load_script(root, "retro-meeting")
         settings = meeting_settings(load_overlay())
@@ -597,20 +729,26 @@ def run_meeting(root, state, day, log):
             meeting.mkdir(parents=True, exist_ok=True)
             mod.write_status(meeting, "off", "disabled")
             return None
-        scans = mod.unlisted_scans(state)
+        scans = mod.unlisted_scans(state, include_now=include_now)
         factory = [s for s in scans if is_factory_scan(s)]
-        report_only = [s for s in day_scans(day_dir) if s in scans and s not in factory]
-        word = None
-        if factory and claim_meeting(state, day, "meeting"):
-            result, reason = hold_meeting(root, state, day, factory, settings, log, mod)
-            if result == "failed":
-                word = f"meeting-failed {reason}"
-        elif not factory and not (meeting / "status.json").is_file():
+        report_only = [s for s in day_scans(day_dir, include_now) if s in scans and s not in factory]
+        word, claims = None, []
+        if factory:
+            claims.append(claim_meeting(state, day, "meeting"))
+            if claims[-1] == CLAIMED:
+                result, reason = hold_meeting(root, state, day, factory, settings, log, mod)
+                if result == "failed":
+                    word = f"meeting-failed {reason}"
+        elif not (meeting / "status.json").is_file():
             meeting.mkdir(parents=True, exist_ok=True)
             mod.write_status(meeting, "not-held", "no-projects")
-        if report_only and claim_meeting(state, day, "meeting-report-only"):
-            hold_report_only_meeting(root, state, day, report_only, settings, log, mod)
-        return word
+        if report_only:
+            claims.append(claim_meeting(state, day, "meeting-report-only"))
+            if claims[-1] == CLAIMED:
+                hold_report_only_meeting(root, state, day, report_only, settings, log, mod)
+        if EXISTS in claims:
+            log_line(log, "meeting already held today")
+        return word or (CLAIM_REFUSED if REFUSED in claims else None)
     except Exception as err:  # noqa: BLE001 - one failed meeting must not stop the digest
         log_line(log, f"{type(err).__name__} while running the meeting")
         stop_running_meetings(state, day)
@@ -631,13 +769,7 @@ def stop_running_meetings(state, day):
 
 def claim_meeting(state, day, name):
     """True for the first run of the day to hold this meeting (a second launcher run holds none)."""
-    claims = state / CLAIMS
-    claims.mkdir(parents=True, exist_ok=True)
-    try:
-        os.close(os.open(claims / f"{day}-{name}", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    except FileExistsError:
-        return False
-    return True
+    return claim_file(state, f"{day}-{name}")  # CLAIMED, EXISTS or REFUSED
 
 
 def start_log(log):
@@ -662,14 +794,44 @@ def check_due():
     return 0
 
 
+def folder_argument(value):
+    if not value:  # an empty scope would read as "every project"
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(prog="retro-daily")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check", action="store_true", help="log the due count and the env this launcher sees")
+    modes.add_argument("--under", metavar="FOLDER", type=folder_argument, help="check only the projects this folder covers")
+    modes.add_argument("--meeting", action="store_true", help="hold the meeting now, covering today's runs on demand")
+    return parser.parse_args()
+
+
+def meeting_on_demand(state, root, log):
+    """--meeting: the meeting for the scans no meeting covered yet, `.now` runs included, then the digest build (never a
+    send). No scan waiting: one log line, no claim, no model call."""
+    today = datetime.date.today().isoformat()
+    waiting = set(load_script(root, "retro-meeting").unlisted_scans(state, include_now=True))
+    if not waiting.intersection(day_scans(state / "retros" / today, include_now=True)):
+        log_line(log, "no scans for a meeting")
+        return 0
+    words = [run_meeting(root, state, today, log, include_now=True), run_digest(root, log, steps=("build",))]
+    return fail(state, [w for w in words if w]) if any(words) else 0
+
+
 def main():
-    args = sys.argv[1:]
-    if args == ["--check"]:
+    try:
+        args = parse_args()
+    except SystemExit as stop:  # argparse printed its one usage line to stderr
+        return stop.code
+    if args.check:
         return check_due()
-    under = args[1] if len(args) == 2 and args[0] == "--under" else None
-    if args and not under:
-        print("usage: retro-daily [--check | --under FOLDER]", file=sys.stderr)
+    if args.meeting and os.environ.get("RETRO_HEADLESS") == "1":  # a headless run must not start more headless runs
+        print("retro: --meeting is refused in a headless run", file=sys.stderr)
         return 2
+    under = args.under
     state = state_dir()
     root = plugin_root()
     if not root:
@@ -679,28 +841,41 @@ def main():
         start_log(log)  # every run leaves a line, so a run that found nothing is told apart from one that never ran
     except OSError:  # a linked retro.log: stop, but say so at the next session start (stderr goes nowhere there)
         return fail(state, ["log-link"])
+    if args.meeting:
+        return meeting_on_demand(state, root, log)
     due, problem = scan_due(root, log, under)
     if problem:
         return fail(state, [problem])
     if not due:
+        log_line(log, f"nothing due (scope {log_slug(under) if under else 'all'})")
         # shortcut: retro-failed holds the last run's result, so a clean run for one project clears another's failure
         # (already shown at a session start); keep a line per project if that hides failures
         (state / "retro-failed").unlink(missing_ok=True)
         return 0
     today = datetime.date.today().isoformat()
     # factory first (stable), so the cap never drops one for a report-only row; report-only rows by most sessions
+    if not under:  # a bad path is dropped before the sort, the cap and the claim: no slot, no daily failure (S-3)
+        due = drop_unsafe(due, log)
+        if not due:
+            return 0
     due = sorted(due, key=lambda d: (is_report_only(d), -d.get("sessions", 0) if is_report_only(d) else 0))
-    due = [d for d in due[:MAX_PROJECTS_PER_DAY] if claim(state, today, d["project"])]
-    if not due:  # another run today has these projects; its result stays in retro-failed
+    due = due[:MAX_PROJECTS_PER_DAY]
+    claims = {d["project"]: claim(state, today, d["project"]) for d in due}
+    refused = REFUSED in claims.values()
+    due = [d for d in due if claims[d["project"]] == CLAIMED]
+    if not due and refused:  # a link or error at the claims folder: say so at the next session start
+        return fail(state, [CLAIM_REFUSED])
+    if not due:  # every claim hit an existing stamp: another run today has these projects; its result stays in retro-failed
+        log_line(log, "due projects already ran today")
         return 0
     day_dir = state / "retros" / today
     slugs = {p: free_slug(day_dir, p, s) for p, s in slug_map([d["project"] for d in due]).items()}
     folders = {d["project"]: project_folder(day_dir, d, slugs[d["project"]]) for d in due}
     results = [(d, run_project(root, state, folders[d["project"]], d, slugs[d["project"]], log)) for d in due]
     meeting_word = run_meeting(root, state, today, log)
-    run_digest(root, log)
+    digest_word = run_digest(root, log)
     failures = [f"{word} {slugs[d['project']]}" for d, word in results if word]
-    failures += [meeting_word] if meeting_word else []
+    failures += [w for w in (CLAIM_REFUSED if refused else None, meeting_word, digest_word) if w]
     if failures:
         return fail(state, failures)
     (state / "retro-failed").unlink(missing_ok=True)

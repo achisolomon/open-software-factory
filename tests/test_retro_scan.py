@@ -4,6 +4,7 @@ import ast
 import contextlib
 import datetime
 import errno
+import functools
 import importlib.machinery
 import importlib.util
 import io
@@ -11,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,6 +49,19 @@ def result(call_id, text, t, cwd, error=True, branch="main"):
             "message": {"content": [{"type": "tool_result", "tool_use_id": call_id, "content": text, "is_error": error}]}}
 
 
+def fake_ssh(base, body):
+    """PATH with a folder holding an `ssh` script of this body first, so no test reaches a network."""
+    folder = base / "bin"
+    folder.mkdir(exist_ok=True)
+    script = folder / "ssh"
+    script.write_text("#!/bin/sh\n" + body)
+    script.chmod(0o755)
+    return f"{folder}:{os.environ['PATH']}"
+
+
+RELAY_SSH = 'for last; do :; done\nexec sh -c "git ${last#git-}"\n'  # runs the remote command on a local folder
+
+
 class Fixture:
     def __init__(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="retro-scan-")
@@ -56,8 +71,17 @@ class Fixture:
         self.repo = self.base / "work" / "app"
         (self.repo / "docs" / "factory").mkdir(parents=True)
         (self.repo / "docs" / "factory" / "status.md").write_text("# Status\n")
+        (self.repo / ".git").mkdir()
+        (self.repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         (self.base / "work" / "notes").mkdir(parents=True)
         self.count = 0
+        self.extra_env = {}
+
+    def register_worktree(self, folder, name):
+        """The entry git keeps in the main checkout for a linked worktree, pointing back at it."""
+        entry = self.repo / ".git" / "worktrees" / name
+        entry.mkdir(parents=True)
+        (entry / "gitdir").write_text(f"{folder}/.git\n")
 
     def session(self, cwd, rows, subagents=()):
         self.count += 1
@@ -74,7 +98,8 @@ class Fixture:
 
     def env(self, **extra):
         env = dict(os.environ, CLAUDE_PROJECTS_DIR=str(self.projects), SOFTWARE_FACTORY_HOME=str(self.state),
-                   CLAUDE_USER_SETTINGS=str(self.state / "settings.json"))
+                   CLAUDE_USER_SETTINGS=str(self.state / "settings.json"), HOME=str(self.base))  # projects sit inside home
+        env.update(self.extra_env)
         env.update(extra)
         return env
 
@@ -109,13 +134,18 @@ class DiscoverTests(unittest.TestCase):
         (folder / "docs" / "factory" / "status.md").write_text("# Status\n")
         return str(folder)
 
+    def git_folder(self, folder):
+        (Path(folder) / ".git").mkdir()
+        (Path(folder) / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        return folder
+
     def edit(self, call_id, file_path, t, cwd):
         return {"type": "assistant", "timestamp": iso(t), "cwd": cwd, "message": {"content": [
             {"type": "tool_use", "id": call_id, "name": "Edit", "input": {"file_path": file_path}}]}}
 
     def test_a_parent_folder_session_counts_for_the_project_it_worked_in_most(self):
         work, repo = str(self.f.base / "work"), str(self.f.repo)
-        other = self.factory("work", "group", "other")
+        other = self.git_folder(self.factory("work", "group", "other"))
         rows = [user("start", NOW - 90, work), self.edit("e1", repo + "/README.md", NOW - 80, work),
                 self.edit("e2", other + "/a.py", NOW - 70, work), self.edit("e3", other + "/b.py", NOW - 60, work),
                 bash("b1", f'git -C "{other}" status', NOW - 50, work),
@@ -151,6 +181,8 @@ class DiscoverTests(unittest.TestCase):
         relative = self.factory("work", "worktrees", "fix-2")
         Path(sibling, ".git").write_text(f"gitdir: {repo}/.git/worktrees/fix-1\n")
         Path(relative, ".git").write_text("gitdir: ../../app/.git/worktrees/fix-2\n")  # git 2.48 relative paths
+        self.f.register_worktree(sibling, "fix-1")
+        self.f.register_worktree(relative, "fix-2")
         for cwd in (sibling + "/src", sibling + "/docs", relative):
             self.f.session(cwd, [user("go", NOW - 60, cwd)])
         found = self.f.run("--discover")
@@ -170,7 +202,7 @@ class DiscoverTests(unittest.TestCase):
 
     def test_an_even_split_between_two_projects_counts_for_neither(self):
         work, repo = str(self.f.base / "work"), str(self.f.repo)
-        other = self.factory("work", "other")
+        other = self.git_folder(self.factory("work", "other"))
         rows = [user("go", NOW - 60, work)]
         rows += [self.edit(f"e{k}", f"{(repo, other)[k % 2]}/f{k}", NOW - 50 + k, work) for k in range(6)]
         self.f.session(work, rows)
@@ -210,6 +242,7 @@ class DiscoverTests(unittest.TestCase):
         beside = self.f.base / "work" / "app-feature"
         beside.mkdir()
         (beside / ".git").write_text(f"gitdir: {repo}/.git/worktrees/app-feature\n")
+        self.f.register_worktree(beside, "app-feature")
         self.f.session(work, [user("go", NOW - 60, work)] + [
             self.edit(f"e{k}", f"{beside}/f{k}.py", NOW - 50 + k, str(beside)) for k in range(3)])
         self.assertEqual([(p["project"], p["sessions"]) for p in self.f.run("--discover")], [(repo, 1)])
@@ -281,7 +314,7 @@ class MeasureTests(unittest.TestCase):
             bash("b", "rtk gh pr create --title x", t + 3, r, off=True),
             result("b", "https://github.com/o/r/pull/1", t + 4, r, error=False),
             bash("c", "cd web && npm test", t + 5, r),
-            result("c", "PreToolUse:Bash hook error: Blocked: cd X && cmd chains do not match allow rules", t + 6, r),
+            result("c", "PreToolUse:Bash hook error: Blocked: no `cd X && cmd` chains (they run outside the sandbox)", t + 6, r),
             bash("d", "python3 /private/tmp/claude-501/x/scratchpad/run_tests.py", t + 7, r, off=True),
             result("d", "ok", t + 8, r, error=False),
             user("perfect, thanks", t + 9, r),
@@ -296,7 +329,7 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(m["sandbox_off"].get("python3 <script>"), 1)
         self.assertEqual(m["errors_by_class"].get("sandbox"), 1)
         self.assertEqual(m["errors_by_class"].get("hook-block"), 1)
-        self.assertTrue(any("cd X" in k for k in m["hook_blocks"]), m["hook_blocks"])
+        self.assertEqual(m["hook_blocks"], {"user-hook-cd-chain": 1})
         self.assertEqual(m["gh_writes"], {"sandboxed": 1, "sandbox-off": 1})
         self.assertEqual(m["user_message_counts"], {"correction": 1, "praise": 1})
         self.assertEqual(len(m["user_messages"]["correction"]), 1)
@@ -609,6 +642,8 @@ class RobustnessTests(unittest.TestCase):
         other = self.f.base / "work" / "other"
         (other / "docs" / "factory").mkdir(parents=True)
         (other / "docs" / "factory" / "status.md").write_text("# Status\n")
+        (other / ".git").mkdir()
+        (other / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         for repo in (self.repo, str(other)):
             self.f.session(repo, [user("a", NOW - 100, repo)])
             self.f.session(repo, [user("b", NOW - 50, repo)])
@@ -622,6 +657,8 @@ class RobustnessTests(unittest.TestCase):
         other = work / "other"
         (other / "docs" / "factory").mkdir(parents=True)
         (other / "docs" / "factory" / "status.md").write_text("# Status\n")
+        (other / ".git").mkdir()
+        (other / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         for repo in (self.repo, str(other)):
             self.f.session(repo, [user("a", NOW - 100, repo)])
             self.f.session(repo, [user("b", NOW - 50, repo)])
@@ -637,19 +674,13 @@ class RobustnessTests(unittest.TestCase):
         self.assertEqual(home, [])  # a session in the home folder starts no retro
         self.assertEqual(asked.count(str(other)), 1)  # git ran only where the folder covers the project
 
-    def test_remote_main_never_prompts_and_has_a_short_timeout(self):
-        completed = subprocess.CompletedProcess([], 0, stdout="abc\trefs/heads/main\n", stderr="")
-        with mock.patch.object(self.scan.subprocess, "run", return_value=completed) as run:
-            self.assertEqual(self.scan.remote_main(self.repo), ("abc", None))
-        self.assertEqual(run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
-        self.assertLessEqual(run.call_args.kwargs["timeout"], 30)
-
     def test_due_reports_a_project_whose_remote_cannot_be_read(self):
         r = self.repo
         self.f.session(r, [user("a", NOW - 100, r)])
         self.f.session(r, [user("b", NOW - 50, r)])
         self.assertEqual(self.f.run("--due"), [])
-        self.assertIn(f"skipped {r}", self.f.stderr)
+        self.assertIn(f"skipped {Path(r).name}: remote-error", self.f.stderr)
+        self.assertNotIn(r, self.f.stderr)
 
     def test_github_says_when_the_list_limit_truncates(self):
         bin_dir = self.f.base / "bin"
@@ -662,6 +693,147 @@ class RobustnessTests(unittest.TestCase):
         self.assertEqual((m["github"]["prs_truncated"], m["github"]["ci_runs_truncated"]), (True, False))
 
 
+HOOK_MESSAGES = {  # one real message form per row of HOOK_SLUGS, made-up names
+    "approvals-not-approved": "PreToolUse:Bash hook error: Software Factory approvals: not yet approved by the owner. "
+                              "Return Status: blocked to the Team Lead with Needs: run `terraform apply`.",
+    "approvals-ask": "PreToolUse:Bash hook error: Software Factory approvals: software-developer asks for Bash: "
+                     "npm publish. Reply yes to approve.",
+    "approvals": "PreToolUse:Bash hook error: Software Factory approvals: the ledger is unreadable.",
+    "reply-check": "Stop hook error: Software Factory reply check:\n- Status line missing.\nFix your reply.",
+    "ask-no-owner-tag": "PreToolUse:AskUserQuestion hook error: Blocked: the question 'Pick a db' has a recommended "
+                        "option and no owner tag.",
+    "no-wait": "PreToolUse:Bash hook error: Software Factory: this command blocks your turn (sleep 90). "
+               "Do not wait in the foreground.",
+    "gate-gh-only": "PreToolUse:Bash hook error: Software Factory gate: this agent may run only `gh` from the shell.",
+    "gate-file-write": "PreToolUse:Bash hook error: Software Factory gate: `cat >` writes a file from the shell. "
+                       "Use the Edit or Write tool.",
+    "gate": "PreToolUse:Bash hook error: Software Factory gate: `git push` is external. Approve only if asked.",
+    "gmail-send-only": "PreToolUse:mcp hook error: Software Factory: only send_message may run during the digest send.",
+    "gmail-guard-failed": "PreToolUse:mcp hook error: Software Factory: the digest send guard failed.",
+    "project-bounds": "PreToolUse:Write hook error: Software Factory: `/work/other/a.txt` is outside the project "
+                      "folder /work/acme-notes.",
+    "project-bounds-load": "hook error: Software Factory: project bounds hook cannot load overlay.py (boom).",
+    "retro-approve": "PreToolUse:Bash hook error: Software Factory: retro-check approve, drop, retire change the overlay.",
+    "shell-form": "PreToolUse:Bash hook error: Software Factory: shell form (contract 9.15). Run instead: git status",
+    "model-fable": "PreToolUse:Agent hook error: Blocked: acme-planner on `fable`. Fable is used only when asked.",
+    "model-haiku-lookup": "PreToolUse:Agent hook error: Blocked: Explore is a read-only lookup and runs on `haiku`.",
+    "model-effort": "PreToolUse:Agent hook error: Blocked: software-developer on effort `low`. Code work never runs low.",
+    "model-missing": "PreToolUse:Agent hook error: Blocked: dispatch of software-developer has no explicit `model`.",
+    "user-hook-cd-chain": "PreToolUse:Bash hook error: Blocked: no `cd X && cmd` chains (they run outside the sandbox "
+                          "and prompt). Use absolute paths.",
+    "user-hook-sleep": "PreToolUse:Bash hook error: Blocked: no `sleep N; cmd` polling. Use Monitor with an until-loop.",
+    "user-hook-variable-path": "PreToolUse:Bash hook error: Blocked: a shell variable used as the path of `git -C` "
+                               "cannot be matched by a rule.",
+    "user-hook-loop": "PreToolUse:Bash hook error: Blocked: a `for` loop around git, terraform, gcloud or gh "
+                      "cannot be matched by a rule and prompts.",
+    "classifier-no-verdict": "PreToolUse hook: the auto mode classifier returned no verdict for this command.",
+    "hook-denied": "PreToolUse:mcp hook error: Software Factory: one mail per run.",
+}
+
+
+CATCH_ALL_OK = ("Software Factory: x.",)  # whole-text wrapper around a reason that has its own literal and row
+
+
+def deny_literals():
+    """Every string literal in plugin/hooks that opens like a deny message; an f-string placeholder becomes `x`."""
+    opening = re.compile(r"(?:Blocked: |Software Factory(?! overlay)[a-z ]*: )")  # the overlay text is context, not a deny
+    found = []
+    for hook in sorted((ROOT / "hooks").glob("*.py")):
+        nodes = list(ast.walk(ast.parse(hook.read_text())))
+        parts = set()  # pieces of a bigger string expression: only the whole is a message
+        for n in nodes:
+            parts.update(id(c) for c in string_pieces(n))
+        for node in nodes:
+            if id(node) in parts or not (is_str(node) or string_pieces(node)):
+                continue
+            text = flatten(node)
+            if opening.match(text):
+                found.append((hook.name, text))
+    return found
+
+
+def is_str(node):
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def string_pieces(node):
+    """The parts of an f-string, a `a + b` sum or a `"".join([...])` call; else nothing."""
+    if isinstance(node, ast.JoinedStr):
+        return node.values
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return [node.left, node.right]
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join"
+            and is_str(node.func.value) and len(node.args) == 1 and isinstance(node.args[0], (ast.List, ast.Tuple))):
+        return node.args[0].elts
+    return []
+
+
+def flatten(node):
+    # shortcut: str.format, % formatting and joins over names stay unread (a name becomes `x`), widen when a hook uses them
+    if is_str(node):
+        return node.value
+    pieces = string_pieces(node)
+    if not pieces:
+        return "x"
+    separator = node.func.value.value if isinstance(node, ast.Call) else ""
+    return separator.join(flatten(p) for p in pieces)
+
+
+class HookSlugTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture()
+        self.scan = load_module()
+        self.repo = str(self.f.repo)
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def hook_blocks_for(self, message):
+        t = NOW - 600
+        rows = [bash("a", "echo hi", t, self.repo), result("a", message, t + 1, self.repo)]
+        path = self.f.session(self.repo, rows)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            found = self.scan.scan_file(path, NOW - 3600, NOW + 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(found["errors"]["hook-block"], 1, message)
+        return dict(found["hook_blocks"])
+
+    def test_every_table_row_has_a_real_message_that_scans_to_exactly_that_slug(self):
+        slugs = [slug for _, slug in self.scan.HOOK_SLUGS]
+        self.assertEqual(sorted(HOOK_MESSAGES), sorted(slugs))
+        for slug, message in HOOK_MESSAGES.items():
+            with self.subTest(slug=slug):
+                self.assertEqual(self.hook_blocks_for(message), {slug: 1})
+
+    def test_every_deny_message_in_the_hooks_matches_a_row(self):
+        literals = deny_literals()
+        self.assertGreaterEqual(len(literals), 15)  # 19 today; zero means the collector broke
+        for hook, text in literals:
+            with self.subTest(hook=hook, text=text[:60]):
+                slug = self.scan.hook_reason(text)
+                self.assertNotEqual(slug, "unlisted")
+                # the catch-all row must not hide a deleted specific row
+                if slug == "hook-denied":
+                    self.assertTrue(text.startswith(CATCH_ALL_OK), text)
+
+    def test_the_user_level_cd_chain_text_is_never_other(self):
+        key = next(iter(self.hook_blocks_for(HOOK_MESSAGES["user-hook-cd-chain"])))
+        self.assertEqual(key, "user-hook-cd-chain")
+
+    def test_an_unknown_hook_text_is_unlisted(self):
+        self.assertEqual(self.hook_blocks_for("PreToolUse:Bash hook error: a brand new acme-shop rule"),
+                         {"unlisted": 1})
+
+    def test_every_slug_fits_the_meeting_key_pattern(self):
+        loader = importlib.machinery.SourceFileLoader("retro_meeting_under_test", str(ROOT / "scripts" / "retro-meeting"))
+        meeting = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(meeting)
+        slugs = [slug for _, slug in self.scan.HOOK_SLUGS] + ["unlisted"]
+        self.assertGreater(len(slugs), 20)
+        self.assertEqual([s for s in slugs if not meeting.REASON_KEY.fullmatch(s)], [])
+
+
 class DueTests(unittest.TestCase):
     def setUp(self):
         self.f = Fixture()
@@ -672,8 +844,9 @@ class DueTests(unittest.TestCase):
         run("-C", self.repo, "init")
         run("-C", self.repo, "add", ".")
         run("-C", self.repo, "commit", "-m", "init")
-        run("-C", self.repo, "remote", "add", "origin", str(origin))
-        run("-C", self.repo, "push", "origin", "HEAD:main")
+        run("-C", self.repo, "remote", "add", "origin", f"ssh://acme-git.invalid{origin}")
+        self.f.extra_env["PATH"] = fake_ssh(self.f.base, RELAY_SSH)
+        run("-C", self.repo, "push", str(origin), "HEAD:main")  # by path: the origin url is reachable through a fake ssh only
         self.sha = subprocess.run(["git", "-C", self.repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 
     def tearDown(self):
@@ -720,10 +893,14 @@ class PlainRepoTests(unittest.TestCase):
     def setUp(self):
         self.f = Fixture()
         self.home = self.f.base / "home"
-        self.web = self.f.base / "work" / "acme web"  # a space: the encoded folder name cannot be decoded back
-        (self.web / ".git").mkdir(parents=True)
-        self.home.mkdir()
+        self.web = self.home / "work" / "acme web"  # a space: the encoded folder name cannot be decoded back
+        self.make_repo(self.web)
         self.f.state.mkdir()
+
+    @staticmethod
+    def make_repo(folder):
+        (folder / ".git").mkdir(parents=True)
+        (folder / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
 
     def tearDown(self):
         self.f.tmp.cleanup()
@@ -839,8 +1016,8 @@ class PlainRepoTests(unittest.TestCase):
 
     def test_a_repo_under_a_hidden_folder_is_a_project_like_any_other(self):
         self.setting("all")
-        clone = self.f.base / "work" / ".cache" / "clone"
-        (clone / ".git").mkdir(parents=True)
+        clone = self.home / "work" / ".cache" / "clone"
+        self.make_repo(clone)
         self.session(clone)
         self.session(clone)
         self.assertEqual([r["project"] for r in self.due()], [str(clone)])  # the 5 a day cap bounds the cost
@@ -871,19 +1048,21 @@ class PlainRepoTests(unittest.TestCase):
         top = self.f.base / "top"
         (top / ".git").mkdir(parents=True)
         self.home = top / "home"
-        self.home.mkdir()
+        self.web = self.home / "web"
+        self.make_repo(self.web)
         self.assertEqual(self.sessions_in_home_and_a_plain_repo(), [str(self.web)])
 
     def test_a_case_variant_of_the_home_folder_is_still_the_home_folder(self):
         variant = self.home.with_name("HOME")
-        if variant.exists() is False:
-            return  # case-sensitive file system: no variant exists to test (CI forbids skips)
-        (self.home / ".git").mkdir()
-        self.setting("all")
-        for cwd in (variant, variant / "proj"):
-            self.session(cwd)
-            self.session(cwd)
-        self.assertEqual(self.due(), [])
+        if variant.exists():
+            (self.home / ".git").mkdir()
+            self.setting("all")
+            for cwd in (variant, variant / "proj"):
+                self.session(cwd)
+                self.session(cwd)
+            self.assertEqual(self.due(), [])
+        else:  # case-sensitive file system: HOME is another folder, which does not exist
+            self.assertFalse(os.path.lexists(variant))
 
     def test_a_gitdir_with_dotdot_cannot_leave_the_main_checkouts_worktrees_folder(self):
         self.setting("all")
@@ -902,6 +1081,8 @@ class PlainRepoTests(unittest.TestCase):
         inner = self.web / "tools" / "app"
         (inner / "docs" / "factory").mkdir(parents=True)
         (inner / "docs" / "factory" / "status.md").write_text("# Status\n")
+        (inner / ".git").mkdir()
+        (inner / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         self.session(inner)
         self.session(inner)
         self.session(self.web)
@@ -910,8 +1091,8 @@ class PlainRepoTests(unittest.TestCase):
 
     def test_a_folder_above_several_repos_votes_for_the_one_it_worked_in(self):
         self.setting("all")
-        work, other = self.f.base / "work", self.f.base / "work" / "other"
-        (other / ".git").mkdir(parents=True)
+        work = self.web.parent
+        self.make_repo(work / "other")
         calls = [bash(f"b{k}", f'git -C "{self.web}" status', NOW - 50 + k, str(work)) for k in range(3)]
         for _ in range(2):
             self.session_rows(work, [user("go", NOW - 60, str(work)), *calls])
@@ -947,6 +1128,314 @@ class PlainRepoTests(unittest.TestCase):
         with mock.patch.dict(os.environ, self.f.env()), mock.patch.object(scan, "remote_main", return_value=("abc", None)):
             row, reason = scan.due_row(str(self.f.repo), [(None, None, str(self.f.repo), NOW)] * 2)
         self.assertEqual((row["sha"], "report_only" in row, reason), ("abc", False, None))
+
+
+class RemoteMainTests(unittest.TestCase):
+    """remote_main reads the origin URL from the project's own config file and runs git from "/", so nothing in the
+    project's config or in a planted repo around the working folder is ever loaded. No test reaches a network: a fake
+    ssh is first on PATH and every host is a .invalid name."""
+
+    def setUp(self):
+        self.f = Fixture()
+        self.base = self.f.base
+        (self.base / "home").mkdir()
+        self.marker, self.ssh_called = self.base / "marker", self.base / "ssh-called"
+        path = fake_ssh(self.base, f'echo "$@" >> {self.ssh_called}\nexit 255\n')
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.base / "home"), "PATH": path})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(os.chdir, os.getcwd())
+        self.scan = load_module()
+        self.project = str(self.base / "acme-notes")
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def touch_marker(self):
+        """A git config value that, when run as a command, creates the marker file (quoted so # stays in the value)."""
+        return f'"touch {self.marker} #"'
+
+    def origin(self, url, remote_lines="", more=""):
+        git = Path(self.project) / ".git"
+        git.mkdir(parents=True, exist_ok=True)
+        (git / "HEAD").write_text("ref: refs/heads/main\n")
+        (git / "config").write_text(f'[remote "origin"]\n\turl = {url}\n{remote_lines}{more}')
+
+    def plant_layout(self, folder, bare):
+        (folder / "objects").mkdir(parents=True)
+        (folder / "refs").mkdir()
+        (folder / "HEAD").write_text("ref: refs/heads/main\n")
+        (folder / "config").write_text(
+            f"[core]\n\tbare = {bare}\n\tsshCommand = {self.touch_marker()}\n"
+            '[url "ssh://planted-host.invalid/"]\n\tinsteadOf = ssh://acme-git.invalid/\n')
+
+    def assert_fake_ssh_reached_the_real_host(self):
+        self.assertFalse(self.marker.exists())
+        self.assertIn("acme-git.invalid", self.ssh_called.read_text())
+        self.assertNotIn("planted-host", self.ssh_called.read_text())
+
+    def test_uploadpack_in_the_repo_config_is_never_run(self):
+        self.origin("ssh://acme-git.invalid/acme/notes.git", f"\tuploadpack = {self.touch_marker()}\n")
+        self.scan.remote_main(self.project)
+        self.assert_fake_ssh_reached_the_real_host()
+        self.assertIn("git-upload-pack", self.ssh_called.read_text())
+
+    def test_sshcommand_in_the_repo_config_is_never_run(self):
+        self.origin("ssh://acme-git.invalid/acme/notes.git", more=f"[core]\n\tsshCommand = {self.touch_marker()}\n")
+        self.scan.remote_main(self.project)
+        self.assert_fake_ssh_reached_the_real_host()
+
+    def test_other_url_forms_are_refused_and_nothing_runs(self):
+        for url in (f"ext::touch {self.marker}", "file:///acme/notes.git", str(self.base), "git://acme-notes.invalid/x.git",
+                    "http://acme-notes.invalid/x.git", "https://acme notes.invalid/x.git"):
+            with self.subTest(url=url):
+                self.origin(url)
+                self.assertEqual(self.scan.remote_main(self.project), (None, "url-refused"))
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.ssh_called.exists())
+
+    def test_dash_and_odd_ssh_hosts_are_refused_and_a_plain_host_is_tried(self):
+        for url in ("git@-oProxyCommand=x:acme/notes.git", "ssh://-oProxyCommand=x/acme/notes.git",
+                    "ssh://acme_git.invalid/acme/notes.git", "git@acme git.invalid:acme/notes.git",
+                    "git@-oFoo:acme/notes.git", "ssh://-oFoo/acme/notes.git", "ssh://-F@acme.invalid/x"):
+            with self.subTest(url=url):
+                self.origin(url)
+                self.assertEqual(self.scan.remote_main(self.project), (None, "url-refused"))
+        self.assertFalse(self.ssh_called.exists())
+        self.origin("git@acme-git.invalid:acme/notes.git")
+        self.assertNotEqual(self.scan.remote_main(self.project)[1], "url-refused")
+        self.assertIn("acme-git.invalid", self.ssh_called.read_text())
+
+    def test_a_bare_repo_planted_in_the_working_folder_is_not_used(self):
+        state = self.base / "state"
+        self.plant_layout(state, "true")
+        self.origin("ssh://acme-git.invalid/acme/notes.git")
+        os.chdir(state)
+        self.scan.remote_main(self.project)
+        self.assert_fake_ssh_reached_the_real_host()
+
+    def test_a_git_pointer_planted_in_the_working_folder_is_not_used(self):
+        state, scratch = self.base / "state", self.base / "scratch"
+        state.mkdir()
+        self.plant_layout(scratch, "false")
+        (state / ".git").write_text(f"gitdir: {scratch}\n")
+        self.origin("ssh://acme-git.invalid/acme/notes.git")
+        os.chdir(state)
+        self.scan.remote_main(self.project)
+        self.assert_fake_ssh_reached_the_real_host()
+
+    def test_include_path_in_the_repo_config_is_not_honored(self):
+        extra = self.base / "extra.config"
+        extra.write_text(f'[remote "origin"]\n\turl = ssh://planted-host.invalid/x.git\n[core]\n\tsshCommand = {self.touch_marker()}\n')
+        self.origin("https://acme-notes.invalid/x.git", more=f"[include]\n\tpath = {extra}\n")
+        _sha, reason = self.scan.remote_main(self.project)
+        self.assertIn("acme-notes.invalid", reason)
+        self.assertFalse(self.marker.exists() or self.ssh_called.exists())
+
+    def test_insteadof_in_the_repo_config_does_not_rewrite_the_origin(self):
+        self.origin("https://acme-notes.invalid/x.git",
+                    more='[url "ssh://planted-host.invalid/"]\n\tinsteadOf = https://acme-notes.invalid/\n')
+        _sha, reason = self.scan.remote_main(self.project)
+        self.assertIn("acme-notes.invalid", reason)
+        self.assertFalse(self.ssh_called.exists())
+
+    def test_each_git_call_runs_from_root_with_a_clean_env_and_explicit_bare_repos(self):
+        self.origin("https://acme-notes.invalid/x.git")
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append((argv, kwargs))
+            out = "https://acme-notes.invalid/x.git\n" if "config" in argv else "abc\trefs/heads/main\n"
+            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+        planted = {"GIT_DIR": "x", "GIT_WORK_TREE": "x", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.sshCommand",
+                   "GIT_CONFIG_VALUE_0": f"touch {self.marker}", "GIT_CONFIG_GLOBAL": "/x",
+                   "GIT_SSH_COMMAND": f"touch {self.marker}", "GIT_SSH": "/x", "GIT_PROXY_COMMAND": "/x",
+                   "GIT_EXEC_PATH": "/x", "GIT_ALLOW_PROTOCOL": "ext"}
+        with mock.patch.dict(os.environ, planted), mock.patch.object(self.scan.subprocess, "run", side_effect=fake_run):
+            result = self.scan.remote_main(self.project)
+        self.assertEqual((result, len(seen)), (("abc", None), 2))
+        for argv, kwargs in seen:
+            self.assertEqual(kwargs["cwd"], "/")
+            self.assertIn("safe.bareRepository=explicit", argv)
+            self.assertEqual({k for k in kwargs["env"] if k.startswith("GIT_")}, {"GIT_TERMINAL_PROMPT"})
+            self.assertEqual(kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+            self.assertLessEqual(kwargs["timeout"], 30)
+        ls_remote = seen[1][0]
+        for flag in ("protocol.allow=never", "protocol.https.allow=always", "protocol.ssh.allow=always"):
+            self.assertIn(["-c", flag], [ls_remote[i:i + 2] for i in range(len(ls_remote) - 1)])
+        self.assertFalse(self.marker.exists())
+
+    def test_https_origins_are_accepted_as_is_because_curl_is_the_transport(self):
+        self.assertTrue(self.scan.ORIGIN_URL.fullmatch("https://acme-notes.invalid/x.git"))
+        self.assertTrue(self.scan.ORIGIN_URL.fullmatch("https://-oX=y/z"))
+
+
+class UnscopedDueTests(unittest.TestCase):
+    """An unscoped run (no --under, as a home-folder session starts it) keeps only verified project roots."""
+
+    def setUp(self):
+        self.f = Fixture()  # its HOME is the fixture base, so every folder below sits inside home
+        self.base = self.f.base
+        patcher = mock.patch.dict(os.environ, self.f.env())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.scan = load_module()
+        self.scan.factory_below.cache_clear()
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def project(self, folder, git="folder", sessions=2):
+        """A factory project with sessions (two by default). git: a real .git folder, a pointer file, or a link to a real one."""
+        (folder / "docs" / "factory").mkdir(parents=True)
+        (folder / "docs" / "factory" / "status.md").write_text("# Status\n")
+        if git == "folder":
+            (folder / ".git").mkdir()
+            (folder / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        elif git == "pointer":
+            (folder / ".git").write_text("gitdir: ../elsewhere\n")
+        else:
+            real = self.base / f"real-git-{folder.name}"
+            real.mkdir()
+            (real / "HEAD").write_text("ref: refs/heads/main\n")
+            (folder / ".git").symlink_to(real)
+        for _ in range(sessions):
+            self.f.session(str(folder), [user("go", NOW - 60, str(folder))])
+        return str(folder)
+
+    def due(self, under=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(self.scan, "remote_main", return_value=("abc", None)):
+            rows, _skipped = self.scan.due(under)
+        self.assertEqual(out.getvalue(), "")
+        return sorted(r["project"] for r in rows), err.getvalue()
+
+    def due_cli(self, remote):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(self.scan, "remote_main", side_effect=remote):
+            code = self.scan.main(["--due"])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_run_that_finds_nothing_due_says_why_for_each_project_and_sums_them_up(self):  # RF-07
+        unchanged = self.project(self.base / "work" / "acme-same")
+        self.project(self.base / "work" / "acme-new", sessions=1)
+        unreadable = self.project(self.base / "work" / "acme-down")
+        self.f.state.mkdir(parents=True, exist_ok=True)
+        (self.f.state / "retro-metrics.jsonl").write_text(json.dumps({"project": unchanged, "sha": "abc"}) + "\n")
+        remote = {unchanged: ("abc", None), unreadable: (None, f"boom at {unreadable}")}
+        code, out, err = self.due_cli(lambda project: remote.get(project, ("abc", None)))
+        self.assertEqual((code, out), (0, "[]\n"))
+        self.assertEqual(sorted(err.splitlines()), sorted([
+            "retro-scan: skipped acme-same: main-unchanged", "retro-scan: skipped acme-new: sessions-below-2",
+            "retro-scan: skipped acme-down: remote-error",
+            "retro-scan: due 0 of 3 (main-unchanged 1, sessions-below-2 1, remote-error 1, refused 0)"]))
+
+    def test_the_skip_report_caps_project_lines_and_never_prints_a_path(self):  # RF-07
+        skipped = [{"project": f"{self.base}/work/acme-{n}", "reason": "main-unchanged"} for n in range(100)]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(self.scan, "due", return_value=([], skipped)):
+            code = self.scan.main(["--due"])
+        lines = err.getvalue().splitlines()
+        self.assertEqual((code, out.getvalue(), len(lines)), (0, "[]\n", 22))
+        self.assertEqual(lines[20], "retro-scan: and 80 more")
+        self.assertEqual(lines[21], "retro-scan: due 0 of 100 (main-unchanged 100, sessions-below-2 0, remote-error 0, refused 0)")
+        self.assertNotIn(str(self.base), err.getvalue())
+
+    def test_refused_roots_share_the_line_cap_and_are_counted_in_the_summary(self):  # RF-07
+        for n in range(25):  # each suite spans the repo below it, so the suite is refused and the repo is kept
+            suite = self.base / "work" / f"suite-{n:02d}"
+            self.project(suite / "acme-a")
+            self.project(suite)
+        code, out, err = self.due_cli(lambda project: ("abc", None))
+        lines = err.splitlines()
+        self.assertEqual((code, len(json.loads(out))), (0, 25))
+        self.assertEqual(len([l for l in lines if l.startswith("retro-scan: refused ")]), 20)
+        self.assertLessEqual(len([l for l in lines if ": skipped " in l or ": refused " in l]), 20)
+        self.assertIn("retro-scan: and 5 more", lines)
+        self.assertTrue(lines[-1].endswith("refused 25)"), lines[-1])
+        self.assertNotIn(str(self.base), err)
+
+    def test_an_ancestor_that_spans_repos_is_refused_and_the_repos_below_are_kept(self):
+        suite = self.base / "work" / "suite"
+        kept = [self.project(suite / "acme-a"), self.project(suite / "acme-b")]
+        self.project(suite)
+        projects, err = self.due()
+        self.assertEqual(projects, kept)
+        self.assertIn("retro-scan: refused suite: spans-repos\n", err)
+
+    def test_an_ancestor_over_an_undiscovered_repo_is_refused_as_spans_repos(self):
+        # residual: hidden folders, node_modules, .git files and repos deeper than BELOW_DEPTH are not counted
+        suite = self.base / "work" / "suite"
+        self.project(suite)
+        (suite / "libs" / "acme-shop" / ".git").mkdir(parents=True)
+        projects, err = self.due()
+        self.assertEqual(projects, [])
+        self.assertIn("retro-scan: refused suite: spans-repos\n", err)
+
+    def test_a_git_pointer_file_or_link_is_refused_and_a_real_repo_is_kept(self):
+        kept = self.project(self.base / "work" / "acme-ok")
+        self.project(self.base / "work" / "acme-pointer", git="pointer")
+        self.project(self.base / "work" / "acme-link", git="link")
+        projects, err = self.due()
+        self.assertEqual(projects, [kept])  # a pointer or link is no factory root, so it is never discovered
+        self.assertEqual(err, "")
+
+    def test_home_and_folders_above_or_outside_it_are_refused(self):
+        home = self.base / "work"
+        (home / "acme-notes").mkdir(parents=True)
+        for root, word in ((home, "home-or-above"), (self.base, "home-or-above"), (self.base / "elsewhere", "home-or-above"),
+                           (home / "acme-notes", "git-not-a-folder")):
+            with self.subTest(root=str(root)):
+                self.assertEqual(self.scan.refusal(str(root), home, []), word)
+
+    def test_a_project_below_a_non_factory_repo_with_a_git_pointer_does_not_map_to_a_factory_ancestor(self):
+        suite = self.base / "suite"
+        (suite / "docs" / "factory").mkdir(parents=True)
+        (suite / "docs" / "factory" / "status.md").write_text("# Status\n")
+        shop = suite / "acme-shop"
+        (shop / "src").mkdir(parents=True)
+        (shop / ".git").write_text(f"gitdir: {self.base}/gitdirs/shop\n")  # a folder not called .git
+        (suite / "other").mkdir()
+        (suite / ".git").mkdir()
+        (suite / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        self.assertEqual(self.scan.project_root(str(suite / "other")), str(suite))
+        self.assertIsNone(self.scan.project_root(str(shop / "src")))
+
+    def test_a_planted_ancestor_with_a_git_pointer_file_is_no_factory_root_scoped_or_not(self):
+        ancestor = self.base / "planted"
+        (ancestor / "docs" / "factory").mkdir(parents=True)
+        (ancestor / "docs" / "factory" / "status.md").write_text("# Status\n")
+        (ancestor / ".git").write_text("gitdir: ../elsewhere\n")
+        sub = ancestor / "plain" / "deep"
+        sub.mkdir(parents=True)
+        for _ in range(2):
+            self.f.session(str(sub), [user("go", NOW - 60, str(sub))])
+        self.assertIsNone(self.scan.project_root(str(sub)))
+        self.assertEqual(self.due(str(sub))[0], [])
+        self.assertEqual(self.due()[0], [])
+
+    def test_a_scoped_root_that_spans_repos_is_refused(self):
+        suite = self.base / "work" / "suite"
+        self.project(suite)
+        (suite / "libs" / "acme-shop" / ".git").mkdir(parents=True)
+        projects, err = self.due(str(suite))
+        self.assertEqual(projects, [])
+        self.assertIn("retro-scan: refused suite: spans-repos\n", err)
+
+    def test_a_symlinked_home_and_its_target_both_count_as_home(self):
+        real, link = self.base / "home-real", self.base / "home-link"
+        (real / "proj" / "docs" / "factory").mkdir(parents=True)
+        (real / "proj" / "docs" / "factory" / "status.md").write_text("# Status\n")
+        link.symlink_to(real)
+        with mock.patch.dict(os.environ, {"HOME": str(self.base / "elsewhere")}):
+            self.assertEqual(self.scan.factory_below(str(real)), (str(real / "proj"),))  # control: not home here
+        self.scan.factory_below.cache_clear()
+        with mock.patch.dict(os.environ, {"HOME": str(link)}):
+            self.assertEqual((self.scan.factory_below(str(real)), self.scan.factory_below(str(link))), ((), ()))
 
 
 def assistant(t, cwd, text=None, *tools):
@@ -1802,6 +2291,353 @@ class BusinessChecksTests(DeliveryTestCase):
     def test_the_hash_input_cannot_be_forged_with_a_tab_in_a_name(self):  # nit
         module = load_module()
         self.assertNotEqual(module.block_hash([["a", "b\tc", None]]), module.block_hash([["a\tb", "c", None]]))
+
+
+class WorktreeLogTests(DeliveryTestCase):
+    """RF-10: mistakes.md and flow.md written in task worktrees count, read through the capped, link-refusing reader."""
+    LINE = "- {} | developer | {} | {} | what | Rule: r | promoted: -"
+
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                                           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"})
+        env.start()
+        self.addCleanup(env.stop)
+        for leaked in ("GIT_DIR", "GIT_WORK_TREE"):
+            os.environ.pop(leaked, None)
+        self.proj = self.f.base / "acme-notes"
+        (self.proj / "docs" / "factory").mkdir(parents=True)
+        self.git("init", "-q", folder=self.proj)
+        self.git("commit", "--allow-empty", "-q", "-m", "init", folder=self.proj)
+        self.module = load_module()
+
+    def add_worktree(self, path):
+        self.git("worktree", "add", "-q", "--detach", str(path), folder=self.proj)
+        return Path(path)
+
+    def put(self, folder, *lines, name="mistakes.md"):
+        path = Path(folder) / "docs" / "factory" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n")
+        return path
+
+    def defect(self, theme="splash-size", date=TODAY):
+        return self.LINE.format(date, "defect", theme)
+
+    def lines(self):
+        return self.module.mistake_lines(str(self.proj))
+
+    def other_project_log(self):
+        """A mistakes.md of another project that a link in a worktree could expose."""
+        return self.put(self.f.base / "other", self.defect("secret-theme"))
+
+    def porcelain(self, *paths):
+        return "".join(f"worktree {p}\0HEAD abc\0detached\0\0" for p in (self.proj, *paths))
+
+    def patched_listing(self, *paths):
+        return mock.patch.object(self.module, "git_out", return_value=self.porcelain(*paths))
+
+    def test_defects_per_pr_counts_a_mistakes_md_that_exists_only_in_a_task_worktree(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.put(wt, self.defect("a-one"), self.defect("b-two"), self.defect("c-three", date="2020-01-01"))
+        self.f.session(str(self.proj), [user("go", NOW - 100, str(self.proj))])
+        card = self.f.run("--project", str(self.proj), "--since", iso(NOW - 3600), **self.fake_gh(prs=1))["scorecard"]
+        self.assertEqual(card["defects_per_pr"], {"value": 2.0})
+        self.assertNotIn("kpi_store", self.f.stderr)
+
+    def test_a_line_in_the_main_checkout_and_a_worktree_counts_once_and_distinct_lines_all_count(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.put(self.proj, self.defect("shared-one"), self.defect("main-only"))
+        self.put(wt, self.defect("shared-one"), self.defect("tree-only"))
+        self.assertEqual(sorted(t for _d, _k, t in self.lines()), ["main-only", "shared-one", "tree-only"])
+
+    def test_every_worktree_is_read_not_only_the_first(self):
+        for n in (1, 2, 3):
+            self.put(self.add_worktree(self.proj / ".claude" / "worktrees" / f"t-{n}"), self.defect(f"theme-{n}"))
+        self.assertEqual(sorted(t for _d, _k, t in self.lines()), ["theme-1", "theme-2", "theme-3"])
+
+    def test_no_file_anywhere_leaves_the_why_as_no_mistakes_md(self):
+        self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.f.session(str(self.proj), [user("go", NOW - 100, str(self.proj))])
+        card = self.f.run("--project", str(self.proj), "--since", iso(NOW - 3600), **self.fake_gh(prs=1))["scorecard"]
+        self.assertEqual(card["defects_per_pr"], {"value": None, "why": "no mistakes.md"})
+
+    def test_flow_md_lines_of_main_and_worktree_are_merged_without_repeats(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        started = "2026-01-01T10:00Z | T-001 | started | x"
+        self.put(self.proj, started, name="flow.md")
+        self.put(wt, started, "2026-01-01T12:00Z | T-001 | prod | x", name="flow.md")
+        events = self.module.flow_events(str(self.proj))
+        self.assertEqual([kind for _t, _item, kind in events], ["started", "prod"])
+
+    def test_a_worktree_outside_the_project_folder_is_not_read(self):
+        self.put(self.add_worktree(self.f.base / "elsewhere-wt"), self.defect())
+        self.assertIsNone(self.lines())
+
+    def test_a_sibling_folder_with_a_shared_name_prefix_is_not_read(self):
+        self.put(self.add_worktree(self.f.base / "acme-notes-private"), self.defect())
+        self.assertIsNone(self.lines())
+
+    def test_a_mistakes_md_that_is_a_symlink_in_a_worktree_is_not_read(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        (wt / "docs" / "factory").mkdir(parents=True)
+        (wt / "docs" / "factory" / "mistakes.md").symlink_to(self.other_project_log())
+        self.assertIsNone(self.lines())
+
+    def test_a_docs_symlink_in_a_worktree_is_not_followed(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.other_project_log()
+        (wt / "docs").symlink_to(self.f.base / "other" / "docs")
+        self.assertIsNone(self.lines())
+
+    def test_a_docs_factory_symlink_in_a_worktree_is_not_followed(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.other_project_log()
+        (wt / "docs").mkdir()
+        (wt / "docs" / "factory").symlink_to(self.f.base / "other" / "docs" / "factory")
+        self.assertIsNone(self.lines())
+
+    def test_a_worktree_folder_that_is_a_symlink_to_a_folder_inside_the_project_is_not_followed(self):
+        target = self.proj / "inside"
+        self.put(target, self.defect("inside-theme"))
+        folder = self.proj / ".claude" / "worktrees" / "t-1"
+        folder.parent.mkdir(parents=True)
+        folder.symlink_to(target)
+        with self.patched_listing(folder):
+            self.assertIsNone(self.lines())
+
+    def test_a_docs_folder_swapped_for_a_link_after_the_listing_is_not_read(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.put(wt, self.defect("real-theme"))
+        self.other_project_log()
+        kept = self.module.project_worktrees(str(self.proj))
+        shutil.rmtree(wt / "docs")
+        (wt / "docs").symlink_to(self.f.base / "other" / "docs")
+        with mock.patch.object(self.module, "project_worktrees", return_value=kept):
+            self.assertIsNone(self.lines())
+
+    def test_two_different_lines_with_the_same_date_kind_and_theme_both_count(self):
+        self.put(self.proj, self.defect("same-theme"), self.defect("same-theme").replace("what", "other what"))
+        self.assertEqual(len(self.lines()), 2)
+
+    def test_two_flow_lines_with_the_same_time_item_and_kind_but_different_text_both_count(self):
+        self.put(self.proj, "2026-01-01T10:00Z | T-001 | started | x", "2026-01-01T10:00Z | T-001 | started | y",
+                 name="flow.md")
+        self.assertEqual(len(self.module.flow_events(str(self.proj))), 2)
+
+    def test_worktree_themes_and_items_never_reach_the_output(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.put(wt, self.defect("zz-wt-theme"))
+        self.put(wt, "2026-01-01T10:00Z | ZZ-901 | started | x", name="flow.md")
+        self.f.session(str(self.proj), [user("go", NOW - 100, str(self.proj))])
+        out = self.f.run("--project", str(self.proj), "--since", iso(NOW - 3600), **self.fake_gh(prs=1))
+        self.assertNotIn("zz-wt-theme", json.dumps(out) + self.f.stderr)
+        self.assertNotIn("ZZ-901", json.dumps(out) + self.f.stderr)
+
+    def test_a_prunable_worktree_whose_folder_was_deleted_is_skipped(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.put(wt, self.defect())
+        shutil.rmtree(wt)
+        self.assertIn("worktree " + str(wt), subprocess.run([*GIT, "-C", str(self.proj), "worktree", "list", "--porcelain"],
+                                                            capture_output=True, text=True, check=True).stdout)
+        self.assertIsNone(self.lines())
+
+    def test_a_file_over_the_byte_cap_is_read_only_up_to_the_cap(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.put(wt, self.defect("kept-one"), "x" * 600, self.defect("past-the-cap"))
+        with mock.patch.object(self.module, "DECISIONS_MAX_BYTES", 400):
+            self.assertEqual([t for _d, _k, t in self.lines()], ["kept-one"])
+
+    def test_only_fifty_worktrees_are_read(self):
+        folders = []
+        for n in range(60):
+            folder = self.proj / ".claude" / "worktrees" / f"w{n}"
+            self.put(folder, self.defect(f"theme-{n}"))
+            folders.append(folder)
+        with self.patched_listing(*folders):
+            self.assertEqual(sorted(t for _d, _k, t in self.lines()), sorted(f"theme-{n}" for n in range(50)))
+
+    def test_a_worktree_path_holding_a_newline_is_one_entry(self):
+        folder = self.proj / ".claude" / "worktrees" / "a\nb"
+        self.put(folder, self.defect("odd-name"))
+        with self.patched_listing(folder):
+            self.assertEqual([t for _d, _k, t in self.lines()], ["odd-name"])
+
+    def test_a_path_starting_with_a_dash_is_one_entry_that_is_never_passed_to_git(self):
+        with self.patched_listing("-evil") as git_out, mock.patch.object(self.module.subprocess, "run") as run:
+            self.assertIsNone(self.lines())
+        run.assert_not_called()
+        git_out.assert_called_once_with(str(self.proj), "worktree", "list", "--porcelain", "-z")
+
+    def test_a_failed_worktree_listing_leaves_the_main_checkout_log_counted(self):
+        self.put(self.proj, self.defect("main-only"))
+        with mock.patch.object(self.module, "git_out", return_value=None):
+            self.assertEqual([t for _d, _k, t in self.lines()], ["main-only"])
+
+
+    # RF-10b: the scan says whether a factory file is in main, only in a worktree or missing, and counts unmerged reviews.
+    REPORT = "| ID | Severity |\n|---|---|\n| F-1 | Major |\n"
+
+    @functools.cached_property
+    def wt(self):
+        return self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+
+    def make_main_the_default_branch(self):
+        for words in (["update-ref", "refs/remotes/origin/main", "HEAD"],
+                      ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]):
+            self.git(*words, folder=self.proj)
+
+    def report(self, folder, name="r.md", text=REPORT):
+        path = Path(folder) / "docs" / "reviews" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def unmerged(self):
+        return self.module.reviews_not_merged(str(self.proj))
+
+    def files(self):
+        return self.module.factory_files(str(self.proj), self.unmerged())
+
+    def why(self):
+        return self.module.majors_first_review_metric(str(self.proj), NOW - 3600, NOW, self.unmerged())["why"]
+
+    def scandir_of(self, *entries, raises=None):
+        """A stand-in for os.scandir over the given (name, is_file result) pairs; `raises` makes the listing itself fail."""
+        def fake(_path):
+            if raises:
+                raise raises
+            listed = [mock.Mock(is_file=mock.Mock(side_effect=r) if isinstance(r, Exception) else mock.Mock(return_value=r))
+                      for _n, r in entries]
+            for entry, (name, _r) in zip(listed, entries):
+                entry.name = name
+            return contextlib.nullcontext(iter(listed))
+        return mock.patch.object(self.module.os, "scandir", fake)
+
+    def test_the_main_log_is_read_once_when_it_exists(self):
+        self.put(self.proj, self.defect(), name="mistakes.md")
+        real = self.module.read_factory_file
+        with mock.patch.object(self.module, "read_factory_file", side_effect=real) as read:
+            self.assertEqual(self.module.factory_file_state(str(self.proj), "mistakes.md"), "main")
+        self.assertEqual(read.call_count, 1)
+
+    def test_a_report_removed_between_listing_and_check_is_skipped_and_the_rest_still_count(self):
+        self.make_main_the_default_branch()
+        self.report(self.wt)
+        with self.scandir_of(("gone.md", FileNotFoundError()), ("kept.md", True)):
+            self.assertEqual(self.unmerged(), 1)
+
+    def test_a_reviews_folder_removed_before_it_is_listed_counts_zero(self):
+        self.make_main_the_default_branch()
+        self.report(self.wt)
+        with self.scandir_of(raises=FileNotFoundError()):
+            self.assertEqual(self.unmerged(), 0)
+
+    def test_only_the_first_entries_up_to_the_cap_are_examined(self):
+        self.make_main_the_default_branch()
+        for n in range(5):
+            self.report(self.wt, name=f"r{n}.md")
+        with mock.patch.object(self.module, "MAX_REVIEW_FILES", 2):
+            self.assertEqual(self.unmerged(), 2)
+
+    def test_a_folder_named_like_a_report_and_a_non_markdown_file_are_not_counted(self):
+        self.make_main_the_default_branch()
+        self.report(self.wt, name="notes.txt")
+        (self.wt / "docs" / "reviews" / "dir.md").mkdir()
+        self.assertEqual(self.unmerged(), 0)
+
+    def test_a_log_only_in_a_worktree_is_worktree_only(self):
+        self.put(self.wt, self.defect(), name="mistakes.md")
+        self.assertEqual(self.files()["mistakes.md"], "worktree-only")
+
+    def test_a_log_in_the_main_checkout_is_main_even_when_a_worktree_has_it_too(self):
+        self.put(self.proj, self.defect(), name="mistakes.md")
+        self.put(self.wt, self.defect(), name="mistakes.md")
+        self.assertEqual(self.files()["mistakes.md"], "main")
+
+    def test_a_log_nowhere_is_missing_and_each_log_is_judged_on_its_own(self):
+        self.put(self.wt, "2026-01-01T10:00Z | T-001 | started | x", name="flow.md")
+        self.assertEqual(self.files(), {"mistakes.md": "missing", "flow.md": "worktree-only", "reviews_not_merged": 0})
+
+    def test_an_untracked_report_in_a_worktree_is_one_not_merged_and_the_why_says_so(self):
+        self.make_main_the_default_branch()
+        self.report(self.wt)
+        self.assertEqual(self.files()["reviews_not_merged"], 1)
+        self.assertEqual(self.why(), "no review reports in the window (1 not merged)")
+
+    def test_the_why_stays_plain_when_nothing_is_unmerged(self):
+        self.make_main_the_default_branch()
+        self.assertEqual(self.why(), "no review reports in the window")
+
+    def test_a_report_already_on_the_default_branch_is_not_counted(self):
+        wt = self.wt  # created before the commit so no lazy git call runs mid-test
+        self.report(self.proj)
+        self.git("add", "docs/reviews", folder=self.proj)
+        self.git("commit", "-q", "-m", "review", folder=self.proj)
+        self.make_main_the_default_branch()
+        self.report(wt)
+        self.assertEqual(self.files()["reviews_not_merged"], 0)
+
+    def test_the_same_report_name_in_two_worktrees_counts_once(self):
+        self.make_main_the_default_branch()
+        self.report(self.wt)
+        self.report(self.add_worktree(self.proj / ".claude" / "worktrees" / "t-2"))
+        self.assertEqual(self.files()["reviews_not_merged"], 1)
+
+    def test_a_report_that_is_a_symlink_is_not_counted(self):
+        self.make_main_the_default_branch()
+        target = self.report(self.f.base / "other")
+        (self.wt / "docs" / "reviews").mkdir(parents=True)
+        (self.wt / "docs" / "reviews" / "r.md").symlink_to(target)
+        self.assertEqual(self.files()["reviews_not_merged"], 0)
+        self.assertEqual(self.why(), "no review reports in the window")
+
+    def test_a_docs_folder_that_is_a_symlink_hides_its_reports(self):
+        self.make_main_the_default_branch()
+        self.report(self.f.base / "other")
+        (self.wt / "docs").symlink_to(self.f.base / "other" / "docs")
+        self.assertEqual(self.files()["reviews_not_merged"], 0)
+
+    def test_a_reviews_folder_that_is_a_symlink_hides_its_reports(self):
+        self.make_main_the_default_branch()
+        self.report(self.f.base / "other")
+        (self.wt / "docs").mkdir()
+        (self.wt / "docs" / "reviews").symlink_to(self.f.base / "other" / "docs" / "reviews")
+        self.assertEqual(self.files()["reviews_not_merged"], 0)
+
+    # The worktree filter drops these folders first, so the two tests above cannot fail on reviews_not_merged itself;
+    # these hand the folder to it directly.
+    def test_reviews_not_merged_itself_refuses_a_docs_link(self):
+        self.make_main_the_default_branch()
+        self.report(self.f.base / "other")
+        (self.wt / "docs").symlink_to(self.f.base / "other" / "docs")
+        with mock.patch.object(self.module, "project_worktrees", return_value=[str(self.wt)]):
+            self.assertEqual(self.unmerged(), 0)
+
+    def test_reviews_not_merged_itself_refuses_a_reviews_link(self):
+        self.make_main_the_default_branch()
+        self.report(self.f.base / "other")
+        (self.wt / "docs").mkdir()
+        (self.wt / "docs" / "reviews").symlink_to(self.f.base / "other" / "docs" / "reviews")
+        with mock.patch.object(self.module, "project_worktrees", return_value=[str(self.wt)]):
+            self.assertEqual(self.unmerged(), 0)
+
+    def test_a_worktree_whose_docs_factory_is_a_link_is_not_counted_at_all(self):
+        self.make_main_the_default_branch()
+        self.report(self.wt)
+        (self.wt / "docs" / "factory").symlink_to(self.f.base)
+        self.assertEqual(self.unmerged(), 0)
+
+    def test_the_scan_field_holds_only_fixed_words_and_a_count_and_no_stdout(self):
+        self.put(self.wt, self.defect("zz-wt-theme"), name="mistakes.md")
+        self.report(self.wt, text="zz-secret-body")
+        self.f.session(str(self.proj), [user("go", NOW - 100, str(self.proj))])
+        out = self.f.run("--project", str(self.proj), "--since", iso(NOW - 3600), "--no-github")
+        field = out["factory_files"]
+        self.assertEqual(set(field), {"mistakes.md", "flow.md", "reviews_not_merged"})
+        self.assertLessEqual({field["mistakes.md"], field["flow.md"]}, {"main", "worktree-only", "missing"})
+        self.assertIsInstance(field["reviews_not_merged"], int)
+        self.assertNotIn("zz-", json.dumps(field))
 
 
 if __name__ == "__main__":

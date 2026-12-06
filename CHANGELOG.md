@@ -2,6 +2,38 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.12.1 (2026-12-06)
+
+A fix release for the daily retro, its meeting and its KPIs. Update soon.
+
+**What to do:** nothing is required. To hold the retro meeting now instead of waiting for the daily run, run `retro-daily --meeting`.
+
+- **Role names match.** The meeting and the dispatch merge strip the plugin prefix from role names, so every role's work is counted under one name. (#719)
+- **A quiet day is logged.** When the daily run has nothing due, it writes one line to `retro.log` saying so. (#720)
+- **The day stamp waits for real work.** The retro marks a day as done only after a run that found work, so a day that failed early runs again. (#721)
+- **The launcher runs the checks.** KPIs, verdicts and the trend are computed by the launcher, not by the headless agent. (#722)
+- **Meeting on demand.** `retro-daily --meeting` holds the retro meeting now. The Project Manager's and Product Manager's replies are recorded through the launcher. (#724)
+- **Logs across worktrees.** The scan reads the mistakes and flow logs from every worktree of a project, counts each line once, and lists reviews that never reached the main branch. Worktree data only feeds numbers, never names. (#725)
+- **Heard list from real replies.** The meeting's heard list comes from validated reply files only. (#726)
+- **A KPI row every run.** Each run appends one KPI row per project, plus one weekly row, in a single store. (#727)
+- **Fixed hook-block reasons.** Hook blocks are mapped to a fixed table of reasons when the scan runs. (#728)
+- **Every active role is invited.** The meeting invites every active roster role, up to a cap of 12. Roles over the cap are listed in the minutes. A day with no dispatches holds no meeting. (#729)
+- **The meeting is written once.** Running the meeting's last step again no longer adds duplicate rows. (#731)
+- **Tokens per PR excludes cache reads.** It drops by definition, so compare it only with rows from this release on. (#732)
+- **The digest reads the right KPI row.** The daily digest scorecard no longer shows empty KPIs when the weekly row exists. (#735)
+- **Security.** Headless retro calls now start in a fresh private folder, and the unscoped due check verifies project roots and ignores repo git settings.
+
+**Behavior changes:**
+
+- A project root must have its own `.git` folder, or be a verified linked worktree. A subfolder of a monorepo with no `.git` of its own no longer counts as a project.
+- On macOS, headless calls start under your user temp folder, not the session's `TMPDIR`. They are refused when that folder is the retro state folder or inside it, or when a configured headless folder is not an absolute folder of yours.
+- Run `retro-daily --meeting` inside the sandbox only. On Linux the headless calls still start under `TMPDIR`.
+- The retro on/off switch still sits where a sandboxed agent can write. It moves in a later release. (#733)
+
+**First like-for-like week:** the first weekly row lands on the first run after you install, so the first week-over-week comparison comes 7 days later.
+
+**Not in this release:** #723 is a machine setup change, and #730 moves to a later minor. No behavior eval was run for this release.
+
 ## 0.12.0 (2026-12-06)
 
 A new SRE Engineer agent that makes alerts actionable. It never applies infrastructure, and it asks nothing new until you use it.

@@ -4,6 +4,7 @@ Scorecard keys stay flat and unrenamed; a group only says which keys belong toge
 group value of several projects is combined ("sum" for counts, "mean" for ratios and medians). Stdlib only.
 """
 
+import datetime
 import re
 
 KPI_GROUPS = (
@@ -20,16 +21,20 @@ KPI_GROUPS = (
         ("repeat_rate", "Repeat rate", "mean"),
         ("majors_first_review", "Majors per review at first review", "mean"))),
     ("cost", "Cost", (
-        ("tokens_per_pr", "Tokens per PR", "mean"),)),
+        ("tokens_per_pr", "Tokens per PR (no cache reads)", "mean"),)),
     ("speed", "Speed", (
         ("time_to_done_h", "Time to done (hours)", "mean"),
         ("median_run_min", "Median run time (minutes)", "mean"))),
 )
 # In the scorecard but outside the four groups.
 SUPPORTING = ("touches", "compact_touches", "repeat_ask_rate", "autonomy_ratio", "median_run_calls", "business_checks",
-              "task_cycle_h")
+              "task_cycle_h", "tokens_per_pr_with_cache_reads")
+SUPPORTING_LABELS = {"tokens_per_pr_with_cache_reads": "Tokens per PR, cache reads included"}
+SUPPORTING_SOURCE = {"tokens_per_pr_with_cache_reads": "tokens_per_pr"}  # supporting key: the scorecard entry it reads
+LEGACY_TOKENS_WHY = "counted cache reads before 0.12.1"
 # Keys whose scorecard value is a dict: how it reduces to one number.
-SCALARS = {"tokens_per_pr": lambda v: sum(v.values()), "time_to_done_h": lambda v: v["median"],
+SCALARS = {"tokens_per_pr": lambda v: sum(v.values()) - v.get("cache_read", 0),
+           "tokens_per_pr_with_cache_reads": lambda v: sum(v.values()), "time_to_done_h": lambda v: v["median"],
            "majors_first_review": lambda v: v["per_review"]}
 HEADLINE_FALLBACK = {"approval_prompts": "ask_hits", "corrections": "corrections"}  # rows made before RT-009
 
@@ -44,14 +49,51 @@ def day_of(record):
     return day if DAY.fullmatch(day) else None
 
 
-def day_rows(records, day):
-    """(groups, whys) of the day's newest record of each project: the store is the one source (RT-015)."""
+def is_day_row(record):
+    """False for a 7-day week row: its sums are not one day's numbers (F-1)."""
+    return record.get("kind") != "week" and record.get("window_days") != 7
+
+
+def is_week_row(record):
+    """True for a 7-day week row. window_days must be the int 7: rows from before 0.12.1 have none."""
+    return record.get("kind") == "week" and type(record.get("window_days")) is int and record["window_days"] == 7
+
+
+def row_pair(record):
+    """(groups, whys) of a store record. A row made before 0.12.1 has no `tokens_per_pr_with_cache_reads`: its tokens
+    counted cache reads, so they are not comparable and read as not measured."""
+    groups, whys = record["groups"], dict(record.get("whys") or {})
+    cost = groups.get("cost") or {}
+    if "tokens_per_pr_with_cache_reads" not in (record.get("supporting") or {}) and cost.get("tokens_per_pr") is not None:
+        groups = dict(groups, cost=dict(cost, tokens_per_pr=None))
+        whys["tokens_per_pr"] = LEGACY_TOKENS_WHY
+    return groups, whys
+
+
+def newest_per_project(records, keep):
+    """{slug: (row day, newest record)} over the day rows whose day `keep` accepts. Newest means the latest day, then
+    the latest `at`."""
     newest = {}
     for record in records:
-        slug = record.get("project_slug")
-        if day_of(record) == day and (slug not in newest or str(record.get("at")) >= str(newest[slug].get("at"))):
-            newest[slug] = record
-    return [(r["groups"], r.get("whys") or {}) for r in newest.values()]
+        slug, row_day = record.get("project_slug"), day_of(record)
+        if not (is_day_row(record) and row_day and keep(row_day)):
+            continue
+        held = newest.get(slug)
+        if held is None or (row_day, str(record.get("at"))) >= (held[0], str(held[1].get("at"))):
+            newest[slug] = (row_day, record)
+    return newest
+
+
+def day_rows(records, day):
+    """(groups, whys) of the day's newest daily record of each project: the store is the one source (RT-015)."""
+    return [row_pair(r) for _d, r in newest_per_project(records, lambda d: d == day).values()]
+
+
+def newest_rows(records, day, lookback_days=7):
+    """[(row day, record)] of each project's newest daily record that ended on or before `day`, at most
+    `lookback_days` earlier. A project with none in that span is left out."""
+    oldest = (datetime.date.fromisoformat(day) - datetime.timedelta(days=lookback_days)).isoformat()
+    return list(newest_per_project(records, lambda d: oldest <= d <= day).values())
 
 
 def combine(values, how):

@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import unicodedata
@@ -80,6 +81,125 @@ def is_home_or_above(folder, home):
         return any(os.path.samestat(os.stat(folder), os.stat(p)) for p in (home, *home.parents))
     except OSError:
         return folder == home or folder in home.parents
+
+
+def is_below_home(folder, home):
+    """True when home is a folder above folder, compared by file identity. A folder that is gone is not below."""
+    try:
+        return any(os.path.samestat(os.stat(p), os.stat(home)) for p in Path(folder).parents)
+    except OSError:
+        return False
+
+
+# what a session loads from its folder or parents, and the entries that make git treat a folder as a repository
+PLANTED_NAMES = (".claude", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json", ".git", "HEAD")
+# Where headless working folders are made. None is the system temp folder. A folder under <CLAUDE_PLUGIN_DATA> was not
+# chosen: the spike did not show that a sandboxed write there is refused (RF-14, question 3 not run).
+HEADLESS_PARENT = None
+
+
+class HeadlessFolderError(Exception):
+    """The private working folder was not empty when the call ended, so it was left in place (word: cwd-not-empty)."""
+
+
+def _same_folder(a, b):
+    try:
+        return os.path.samestat(os.stat(a), os.stat(b))
+    except OSError:
+        return False
+
+
+def _skipped(name, folder, home):
+    """True for the two entries every session loads anyway: home's own .claude, and the user's memory file in
+    <home>/.claude when the headless parent sits inside it. By file identity, so a link or case variant cannot hide one."""
+    if name == ".claude" and _same_folder(folder, home):
+        return True
+    user_dir = Path(os.path.realpath(home / ".claude"))
+    parent = None if HEADLESS_PARENT is None else Path(os.path.realpath(HEADLESS_PARENT))
+    inside = parent is not None and user_dir in (parent, *parent.parents)
+    return name == "CLAUDE.md" and inside and _same_folder(folder, user_dir)
+
+
+def planted(folder, home):
+    """The PLANTED_NAMES found in folder or any folder above it (lstat only, any entry type, no link followed). A sandboxed session can write most folders, so a file here would load into a headless call."""
+    real = Path(os.path.realpath(folder))
+    found = []
+    for level in (real, *real.parents):
+        for name in PLANTED_NAMES:
+            try:
+                os.lstat(level / name)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:  # cannot look: fail closed
+                pass
+            if not _skipped(name, level, Path(home)) and name not in found:
+                found.append(name)
+    return found
+
+
+def check_headless_parent(parent):
+    """Refuse (one stderr line, OSError) a parent that is not an absolute, existing, non-link folder owned by this user,
+    or that is the state folder or inside it. The value can come from the environment of whoever started the launcher
+    (R3-02, and TMPDIR when HEADLESS_PARENT is None), so it is checked at every use. Returns the real path to use."""
+    try:
+        info = os.lstat(parent) if Path(parent).is_absolute() else None
+    except OSError:
+        info = None
+    if info is None or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or _inside_state(parent):
+        print("retro: the headless parent is not an absolute, existing folder of this user outside the state folder (no link); refusing",
+              file=sys.stderr)
+        raise OSError(errno.EINVAL, "the headless parent is refused", str(parent))
+    return os.path.realpath(parent)
+
+
+def darwin_temp():
+    """macOS's per-user temp folder, which the session sandbox cannot write; None on other systems. On macOS a missing
+    value refuses the call (OSError) rather than falling back to the sandbox-writable TMPDIR."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        temp = os.confstr(65537)  # _CS_DARWIN_USER_TEMP_DIR: CPython has no name for it, only the number
+    except (ValueError, OSError):
+        temp = None
+    if not temp:
+        print("retro: macOS did not name the user temp folder; refusing", file=sys.stderr)
+        raise OSError(errno.EINVAL, "the user temp folder is unknown")
+    return temp
+
+
+def system_temp():
+    """The system temp folder as a real path, refused when it is the state folder or inside it. On macOS it is the
+    per-user temp folder, never the caller's TMPDIR: a session's TMPDIR is a folder its sandbox can write (S-1).
+    Only the state-folder rule applies: /tmp is a link on macOS and owned by root on Linux, and mkdtemp makes a 0700
+    folder. shortcut: on Linux TMPDIR is still trusted; a sandboxed --meeting keeps any harm inside the sandbox."""
+    temp = darwin_temp() or tempfile.gettempdir()
+    if _inside_state(temp):
+        print("retro: the temp folder is the state folder or inside it; refusing", file=sys.stderr)
+        raise OSError(errno.EINVAL, "the temp folder is refused", temp)
+    return os.path.realpath(temp)
+
+
+def _inside_state(parent):
+    """True when parent is the state folder or inside it, compared by file identity on each ancestor."""
+    real = Path(os.path.realpath(parent))
+    return any(_same_folder(level, state_dir()) for level in (real, *real.parents))
+
+
+@contextmanager
+def headless_folder():
+    """A fresh private (0700) working folder for one headless call, removed afterwards with rmdir only: rmtree is not
+    safe against a link swapped in during the call. HeadlessFolderError if something is left in it."""
+    parent = check_headless_parent(HEADLESS_PARENT) if HEADLESS_PARENT is not None else system_temp()
+    folder = tempfile.mkdtemp(prefix="sf-retro-", dir=parent)
+    try:
+        yield Path(folder)
+    finally:
+        try:
+            os.rmdir(folder)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise HeadlessFolderError("cwd-not-empty") from None
 
 
 def state_dir():

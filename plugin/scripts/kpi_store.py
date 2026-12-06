@@ -5,7 +5,9 @@
   kpi_store.py import                                     add the rows of retro-metrics.jsonl once (idempotent)
 
 This is the only code that touches the store, so a later backend (a database, a sheet) replaces this one file.
-Record: {schema, at, project_slug, since, until, kind, groups: {attention, quality, cost, speed}, whys}. A KPI that was
+Record: {schema, at, project_slug, project_key, since, until, window_days, kind, groups: {attention, quality, cost,
+speed}, supporting: {key: number or null}, whys}. project_key (12 hex of the realpath's sha256) tells apart projects
+whose slugs collide; `retro-check trend` reads only the 7-day week rows. A KPI that was
 not measured is null, never 0; `whys` says why. No project paths, only the slug. State: <state>/kpi/history.jsonl.
 The daily meeting (RT-017) keeps its commitments and its list of covered scan folders in <state>/kpi/meetings.jsonl,
 an append-only stream of {type: commitment | close | discussed} rows written only by the functions below.
@@ -13,9 +15,13 @@ Stdlib only, Python 3.9+.
 """
 
 import argparse
+import contextlib
 import datetime
+import fcntl
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -41,17 +47,44 @@ def slug_of(project):
     return re.sub(r"[^a-z0-9]", "-", Path(project).name.lower())[:16]
 
 
-def make_record(scan, kind):
-    """The record of a scan (retro-scan output) or of a retro-metrics.jsonl row (since and until at the top)."""
-    window = scan.get("window") or scan
-    groups, whys = retro_kpi.groups_of(scan)
-    return {"schema": SCHEMA, "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-            "project_slug": slug_of(scan["project"]), "since": window.get("since"), "until": window.get("until"),
-            "kind": kind, "groups": groups, "whys": whys}
+def project_key(project):
+    """Not a path: 12 hex of the sha256 of the project's realpath. Slugs cut at 16 characters can collide, this cannot."""
+    return hashlib.sha256(os.path.realpath(project).encode()).hexdigest()[:12]
 
 
 def is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def parse_time(text):
+    """An aware datetime of an ISO time (naive reads as UTC), or None."""
+    try:
+        moment = datetime.datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=datetime.timezone.utc)
+
+
+def window_days(since, until):
+    """Whole days from since to until, or None when either is not a time."""
+    start, end = parse_time(since), parse_time(until)
+    return None if start is None or end is None else (end - start).days
+
+
+def make_record(scan, kind):
+    """The record of a scan (retro-scan output) or of a retro-metrics.jsonl row (since and until at the top)."""
+    window = scan.get("window") or scan
+    groups, whys = retro_kpi.groups_of(scan)
+    card = scan.get("scorecard") or {}
+    supporting = {}
+    for key in retro_kpi.SUPPORTING:
+        value = retro_kpi.scalar(key, card.get(retro_kpi.SUPPORTING_SOURCE.get(key, key)))[0]
+        supporting[key] = value if is_number(value) else None
+    return {"schema": SCHEMA, "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "project_slug": slug_of(scan["project"]), "project_key": project_key(scan["project"]),
+            "since": window.get("since"), "until": window.get("until"),
+            "window_days": window_days(window.get("since"), window.get("until")),
+            "kind": kind, "groups": groups, "supporting": supporting, "whys": whys}
 
 
 def sound(record):
@@ -80,6 +113,23 @@ def read(project=None, since=None):
             continue
         if (project is None or record.get("project_slug") == project) and (since is None or str(record.get("until")) >= since):
             yield record
+
+
+def week_rows(key):
+    """The project's 7-day week rows, oldest first. window_days must be the int 7: rows from before 0.12.1 have none."""
+    rows = [r for r in read() if r.get("kind") == "week" and r.get("project_key") == key
+            and type(r.get("window_days")) is int and r["window_days"] == 7]
+    earliest = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)  # a row with no readable time sorts first
+    return sorted(rows, key=lambda r: parse_time(r.get("until")) or earliest)
+
+
+def has_recent_week(key, now):
+    """True when a week row of the project ended less than 7 days before now (an aware datetime)."""
+    for row in week_rows(key):
+        ended = parse_time(row.get("until"))
+        if ended is not None and now - ended < datetime.timedelta(days=7):
+            return True
+    return False
 
 
 def append(record):
@@ -133,14 +183,28 @@ def append_meeting_row(row):
     overlay.append_text_safe(meetings_file(), json.dumps(dict(row, schema=SCHEMA), ensure_ascii=False) + "\n")
 
 
+@contextlib.contextmanager
+def meetings_lock():
+    """Hold an exclusive lock on <state>/kpi/meetings.lock around a read-check-append. The OS frees it if the process
+    dies, so a crash never blocks the rerun that completes the missing rows."""
+    with overlay.open_append_safe(meetings_file().with_suffix(".lock")) as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+
+
 def append_commitment(day, role, text, kpi, expected, baseline, carrier, overlay_id=None, horizon_days=7):
-    """Record one open commitment and return it. The id is stable: c-<day>-<role>-<n>."""
-    taken = sum(1 for r in read_meeting_rows() if r["type"] == "commitment" and r.get("day") == day and r.get("role") == role)
-    record = {"type": "commitment", "id": f"c-{day.replace('-', '')}-{role}-{taken + 1}", "day": day, "role": role,
-              "text": text, "kpi": kpi, "expected": expected, "baseline": baseline, "horizon_days": horizon_days,
-              "carrier": carrier, "overlay_id": overlay_id}
-    append_meeting_row(record)
-    return record
+    """Record one open commitment and return it; the stored row when the same day, role, KPI and text is already there.
+    The id is stable: c-<day>-<role>-<n>."""
+    with meetings_lock():
+        same = [r for r in read_meeting_rows() if r["type"] == "commitment" and r.get("day") == day and r.get("role") == role]
+        for row in same:
+            if row.get("kpi") == kpi and row.get("text") == text:
+                return row
+        record = {"type": "commitment", "id": f"c-{day.replace('-', '')}-{role}-{len(same) + 1}", "day": day, "role": role,
+                  "text": text, "kpi": kpi, "expected": expected, "baseline": baseline, "horizon_days": horizon_days,
+                  "carrier": carrier, "overlay_id": overlay_id}
+        append_meeting_row(record)
+        return record
 
 
 def read_commitments(only_open=False):
@@ -156,12 +220,19 @@ def read_commitments(only_open=False):
 
 
 def close_commitment(commitment_id, outcome):
-    append_meeting_row({"type": "close", "id": commitment_id, "outcome": outcome})
+    """Close one commitment; an id that already has a close row is left alone."""
+    with meetings_lock():
+        if any(r["type"] == "close" and r.get("id") == commitment_id for r in read_meeting_rows()):
+            return
+        append_meeting_row({"type": "close", "id": commitment_id, "outcome": outcome})
 
 
 def mark_discussed(day, slug):
-    """Note that one project's scan folder (day and slug) was covered by a meeting."""
-    append_meeting_row({"type": "discussed", "day": day, "slug": slug})
+    """Note that one project's scan folder (day and slug) was covered by a meeting; once only."""
+    with meetings_lock():
+        if (day, slug) in read_discussed():
+            return
+        append_meeting_row({"type": "discussed", "day": day, "slug": slug})
 
 
 def read_discussed():
