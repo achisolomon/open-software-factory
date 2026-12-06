@@ -160,6 +160,21 @@ class RetroSessionHookTests(unittest.TestCase):
         self.assertEqual(len(list(stamps.iterdir())), 1)
         self.assertFalse((stamps / "2020-01-01-abc").exists())
 
+    def test_a_link_planted_as_the_stamp_folder_is_not_followed_and_nothing_is_deleted(self):
+        target = self.base / "user-files"
+        target.mkdir()
+        (target / "keep.txt").write_text("keep")
+        (self.state / "retro-started").symlink_to(target)
+        self.assertEqual(self.start(str(self.base / "work" / "app")), [])
+        self.assertEqual([p.name for p in target.iterdir()], ["keep.txt"])
+
+    def test_a_folder_that_cannot_be_compared_with_home_starts_nothing_and_prints_nothing(self):
+        import overlay
+        with mock.patch.object(overlay, "is_home_or_above", return_value=True), \
+                mock.patch("os.path.samestat", side_effect=FileNotFoundError("gone")):
+            self.assertEqual(self.start(str(self.home)), [])
+        self.assertEqual(len(self.start(str(self.home))), 1)  # same fixture starts once the folder is readable
+
     def test_a_broken_input_never_blocks_the_session(self):
         r = subprocess.run([sys.executable, str(ROOT / "hooks" / "retro_session.py")], input="not json",
                            capture_output=True, text=True, env=dict(os.environ, SOFTWARE_FACTORY_HOME=str(self.state)))

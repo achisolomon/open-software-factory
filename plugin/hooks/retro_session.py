@@ -24,15 +24,26 @@ def stamp_name(folder, day, slot):
 
 def claim_slot(stamps, folder, day, slot):
     """True for the first session in this folder in this slot of the day. Stamps of earlier days are removed."""
-    stamps.mkdir(parents=True, exist_ok=True)
-    for old in stamps.iterdir():
-        if not old.name.startswith(day):
-            old.unlink(missing_ok=True)
+    import overlay
+    # the state folder is sandbox-writable and this hook is not: never follow a link planted as the stamp folder
+    stamps = overlay.make_dir(stamps)
+    fd = os.open(stamps, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        os.close(os.open(stamps / stamp_name(folder, day, slot), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    except FileExistsError:
-        return False
-    return True
+        with os.scandir(fd) as entries:
+            old_names = [e.name for e in entries if not e.name.startswith(day)]
+        for name in old_names:
+            try:
+                os.unlink(name, dir_fd=fd)
+            except (FileNotFoundError, IsADirectoryError, PermissionError):
+                pass  # a folder or a racing delete is not a stamp
+        try:
+            os.close(os.open(stamp_name(folder, day, slot), os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                             0o600, dir_fd=fd))
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        os.close(fd)
 
 
 def launcher_args(folder, home):
