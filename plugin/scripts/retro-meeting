@@ -12,6 +12,10 @@
   retro-meeting status --meeting DIR [--set STATE [--reason WORD]]
         print or set DIR/status.json
 
+The meeting invites the Team Lead plus every roster role (an agent file of plugins/agents/, not retro or triage-classifier),
+at most 12 roles besides the lead (owner setting meeting.max_roles, 1 to 12); roles with dispatches come first, so the
+cap and the deadline cut idle roles first.
+
 A role reply is untrusted data: one JSON object with fixed keys, capped texts, a scorecard KPI and an expected move.
 Improvements and commitments live in kpi_store.py (D-21); the overlay is written only by `retro-check apply`.
 Stdlib only, Python 3.9+.
@@ -36,7 +40,7 @@ from retro_scrub import scrub_patterns, scrub_text  # noqa: E402
 
 MEETING_DIR = "_meeting"  # <state>/retros/<day>/_meeting/; the launcher skips folders that start with "_"
 REPORT_ONLY_DIR = "_meeting-report-only"  # the small meeting for repos that are not factory projects (D-2)
-MAX_ROLES = 8
+MAX_ROLES = 12  # the most roles, besides the lead, one meeting invites
 NOT_ROLES = ("retro", "triage-classifier")
 LEAD_ROLE = "team-lead"
 ROLE_NAME = re.compile(r"[a-z0-9-]{1,40}")
@@ -121,19 +125,25 @@ def invited_of(roles):
     return roles.get("invited", roles.get("heard", []))
 
 
+def roster(root):
+    """Every role the meeting can invite: the plugin's agent files named like a role, without the lead and NOT_ROLES."""
+    return sorted(p.stem for p in (root / "agents").glob("*.md")
+                  if p.is_file() and ROLE_NAME.fullmatch(p.stem) and p.stem not in NOT_ROLES and p.stem != LEAD_ROLE)
+
+
 def pick_roles(tables, root, max_roles=MAX_ROLES):
-    """(heard, not_heard): the Team Lead, then the roles with a dispatch, most dispatches first, capped. The scan's
-    agentType is transcript data, so a name counts only when plugins/agents/<name>.md exists. [(role, reason)]."""
+    """(heard, not_heard): the Team Lead, then every roster role, most dispatches first, then by name, capped. Idle
+    roles come last, so the cap cuts them first. The scan's agentType is transcript data, so only a roster name counts.
+    not_heard is [(role, "over-cap")]."""
     counts = collections.Counter()
     for table in tables:
         for key, row in table.items():
             role = role_of(key)
             if role is not None:
                 counts[role] += row.get("n", 0) if isinstance(row, dict) else 0
-    real = sorted((r for r in counts if counts[r] > 0 and r not in NOT_ROLES and r != LEAD_ROLE
-                   and (root / "agents" / f"{r}.md").is_file()), key=lambda r: (-counts[r], r))
+    ordered = sorted(roster(root), key=lambda r: (-counts[r], r))
     lead = [LEAD_ROLE] if (root / "agents" / f"{LEAD_ROLE}.md").is_file() else []
-    return lead + real[:max_roles], [(r, "over-cap") for r in real[max_roles:]]
+    return lead + ordered[:max_roles], [(r, "over-cap") for r in ordered[max_roles:]]
 
 
 def fold_keys(counts, known):
@@ -293,7 +303,9 @@ def scan_key(path):
 def prepare(day, scan_paths, root, meeting, max_roles=MAX_ROLES, today=None):
     """Write the meeting's inputs and return {heard, not_heard}. Closes nothing: assemble does, after the meeting held."""
     today = today or datetime.date.fromisoformat(day)
-    scans = [s for s in (read_json(p) for p in scan_paths) if isinstance(s, dict)]
+    readable = [(p, s) for p, s in ((p, read_json(p)) for p in scan_paths) if isinstance(s, dict)]  # an unreadable scan was not discussed
+    scans = [s for _p, s in readable]
+    max_roles = min(max(max_roles, 1), MAX_ROLES)
     tables = [s.get("dispatches") if isinstance(s.get("dispatches"), dict) else {} for s in scans]
     heard, not_heard = pick_roles(tables, root, max_roles)
     groups, _whys = retro_kpi.aggregate([retro_kpi.groups_of(s) for s in scans])
@@ -314,7 +326,7 @@ def prepare(day, scan_paths, root, meeting, max_roles=MAX_ROLES, today=None):
     write_json(Path(meeting) / "roles.json", {"invited": heard, "heard": [], "not_heard": not_heard})
     write_json(Path(meeting) / "kpis.json", now_flat)
     write_json(Path(meeting) / "judged.json", judged)
-    write_json(Path(meeting) / "discussed.json", sorted(scan_key(p) for p in scan_paths))
+    write_json(Path(meeting) / "discussed.json", sorted(scan_key(p) for p, _s in readable))
     return {"heard": heard, "not_heard": not_heard}
 
 
@@ -465,6 +477,14 @@ def render_minutes(day, heard, not_heard, projects, lead_text, judged, rows, now
     return "\n".join(lines) + "\n"
 
 
+def active_count(meeting, heard):
+    """How many heard roles had a dispatch (n > 0): an idle role answers too, so "heard" alone says little."""
+    def dispatched(role):
+        dispatch = (read_json(meeting / "inputs" / f"{role}.json") or {}).get("dispatch")
+        return isinstance(dispatch, dict) and dispatch.get("n", 0) > 0
+    return sum(1 for role in heard if dispatched(role))
+
+
 def assemble(day, meeting, extra_scrub=None):
     """Write minutes.md and status.json; returns (state, reason). The minutes are scrubbed (and by extra_scrub(path) ->
     True when clean, if given); a hit deletes them and the meeting fails (D-23). Commitments, closed outcomes and
@@ -513,7 +533,8 @@ def assemble(day, meeting, extra_scrub=None):
         kpi_store.append_commitment(day, role, imp_text, kpi, expected, now_flat.get(kpi), carrier, overlay_id)
     for covered_day, slug in discussed:
         kpi_store.mark_discussed(covered_day, slug)
-    write_json(meeting / "roles.json", {"invited": invited, "heard": list(replies), "not_heard": [list(u) for u in unheard]})
+    write_json(meeting / "roles.json", {"invited": invited, "heard": list(replies), "heard_active": active_count(meeting, replies),
+                                        "not_heard": [list(u) for u in unheard]})
     if set(replies) <= {LEAD_ROLE}:  # the lead alone is not a meeting of roles
         write_status(meeting, "partial", "no-roles")
         return "partial", "no-roles"
