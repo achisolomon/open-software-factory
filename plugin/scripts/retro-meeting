@@ -182,33 +182,37 @@ def week_before(rows, this_until):
     return found[-1] if found else None
 
 
-def compare_weeks(scans, day, records):
-    """The `kpis` block: this week's groups against last week's. A project with a week row gives its newest one and the
-    row 4 to 10 days before it; a project with none gives its scan, and when no project has one `last` is the newest
-    earlier daily row (the fallback)."""
-    this_pairs, last_pairs, this_days, last_days, fallback, seen = [], [], [], [], False, set()
+def week_pairs(scans):
+    """Per project, its newest week row and the one before it (or None). None overall when any project has no usable
+    week row, so this and last never mix windows."""
+    found, seen = [], set()
     for scan in scans:
         project = scan.get("project")
-        rows = kpi_store.week_rows(kpi_store.project_key(project)) if isinstance(project, str) and project else []
-        newest = rows[-1] if rows else None
-        if newest is None or kpi_store.parse_time(newest.get("until")) is None:
-            this_pairs.append(retro_kpi.groups_of(scan))
-            fallback = True
-        elif newest["until"] not in seen:
-            seen.add(newest["until"])
-            this_pairs.append((newest["groups"], newest.get("whys") or {}))
-            this_days.append(retro_kpi.day_of(newest))
-            before = week_before(rows, kpi_store.parse_time(newest["until"]))
-            if before is not None:
-                last_pairs.append((before["groups"], before.get("whys") or {}))
-                last_days.append(retro_kpi.day_of(before))
-    this = retro_kpi.aggregate(this_pairs)[0]
-    if not this_days:
-        return {"this": this, "last": last_period(records, day), "window": "since last retro"}
-    block = {"this": this, "window": "since last retro" if fallback else "7 days", "this_until": max(this_days),
-             "last": retro_kpi.aggregate(last_pairs)[0] if last_pairs else None,
-             "last_until": max(last_days) if last_days else None}
-    if not last_pairs:
+        key = kpi_store.project_key(project) if isinstance(project, str) and project else None
+        rows = kpi_store.week_rows(key) if key else []
+        if not rows or kpi_store.parse_time(rows[-1].get("until")) is None:
+            return None
+        if key not in seen:  # two scans of one project count once
+            seen.add(key)
+            found.append((rows[-1], week_before(rows, kpi_store.parse_time(rows[-1]["until"]))))
+    return found or None
+
+
+def compare_weeks(scans, day, records):
+    """The `kpis` block: this week's groups against last week's. When every project has a week row, `this` is their
+    newest rows and `last` the rows 4 to 10 days before them. When any project has none, the whole block falls back:
+    the scans for `this` and the newest earlier daily row for `last`."""
+    found = week_pairs(scans)
+    if found is None:
+        return {"this": retro_kpi.aggregate([retro_kpi.groups_of(s) for s in scans])[0],
+                "last": last_period(records, day), "window": "since last retro"}
+    pair = lambda row: (row["groups"], row.get("whys") or {})
+    befores = [before for _, before in found if before is not None]
+    block = {"this": retro_kpi.aggregate([pair(this) for this, _ in found])[0], "window": "7 days",
+             "this_until": max(retro_kpi.day_of(this) for this, _ in found),
+             "last": retro_kpi.aggregate([pair(b) for b in befores])[0] if befores else None,
+             "last_until": max(retro_kpi.day_of(b) for b in befores) if befores else None}
+    if not befores:
         block["last_reason"] = "no week row 4 to 10 days back"
     return block
 
