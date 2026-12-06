@@ -2,6 +2,21 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.12.0 (2026-12-06)
+
+A new SRE Engineer agent that makes alerts actionable, with the lint, hooks and evals that keep them that way.
+
+- **SRE Engineer agent.** Designs the alert table, reviews alert changes in a diff, consolidates the three-role alert review, fire-tests alerts on dev, runs the weekly alert review and writes root-cause records. It reads the cloud only through a read-only identity, never applies infrastructure and never writes Terraform. The Team Lead dispatches it in the phase playbook, and the contract, review checklist and DevOps agent point to it. (#364, #359, #354, #349)
+- **`actionable-alerts` skill.** The alert standard with levels and bands, a text template (subject with a priority prefix, five headings, numbered Do now steps), the three-role alert review, a fire test, a weekly review and a root-cause record, plus GCP pitfalls and a config example. (#346, #355, #363)
+- **`alert-lint`.** A script that checks alert tables and Terraform against the standard, including the AS-5d bands for every level, chained thresholds with `unless`, and budget banding. A project allowlist can only shrink: an entry that no longer matches must be removed. Config, allowlist and extra checks are read from the base ref, never from the task branch, and a missing base ref fails the check. (#347, #356, #357, #358, #360, #361, #362)
+- **P3 issue filer.** A template and a workflow example that file one issue per P3 alert and budget alert, with markers, a configured label and a comment that links the higher-level incident. (#348)
+- **`review-route` knows the `sre` role.** A change to alerts or to the alerts config marks the SRE review as required. (#350)
+- **Weekly alert review hook.** A hook tells you when the weekly alert review is due. (#351)
+- **SRE input to the retro.** The weekly review writes a retro input file, and the retro reads it only after the file passes validation. (#352)
+- **`gate.py` asks on alerting changes.** Mutating `gcloud` monitoring, logging and Pub/Sub verbs now ask for approval. (#353)
+- **`scripts/private-check`.** Checks a branch or a text file for private words, home paths, email addresses, personal identities and em dashes before you publish.
+- **Three new behavior evals.** The SRE builds the alert table for a feature, keeps an audit in line with past decisions, and rewrites a noisy alert. (#365)
+
 ## 0.11.3 (2026-12-06)
 
 A safety release for the scratch and worktree cleanup. Update soon.

@@ -52,7 +52,7 @@ BOUNDARY_LINES = {
 MODE_LINES = {
     "Alert PR review": (
         "- **Alert PR review**",
-        ["scripts/alert-lint --root . --base-ref <default branch>`", "not from the task branch", "An alert in the diff with no `approved` row in `alerts.md` is a Major finding"],
+        ["fetch the default branch", "scripts/alert-lint --root . --base-ref origin/<default branch>`", "not from the task branch", "An alert in the diff with no `approved` row in `alerts.md` is a Major finding"],
     ),
     "Weekly review": (
         "- **Weekly review**",
@@ -134,6 +134,14 @@ class SreAgentFileTests(unittest.TestCase):
         for mode, (anchor, fragments) in MODE_LINES.items():
             with self.subTest(mode=mode):
                 self.assertPinned(self.modes, anchor, fragments)
+
+    def test_quality_bar_runs_alert_lint_against_the_fetched_default_branch(self):
+        quality = self.body.split("# Quality bar", 1)[1].split("# Reply", 1)[0]
+        self.assertPinned(
+            quality,
+            "scripts/alert-lint",
+            ["After fetching the default branch", "scripts/alert-lint --root . --base-ref origin/<default branch>`", "on every table or Terraform change you review", "report its exit code"],
+        )
 
     def test_design_review_runs_on_opus_and_the_rest_on_sonnet(self):
         for mode in OUTPUT_PATHS:
