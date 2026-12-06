@@ -9,6 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1] / "plugin"
 STATE = Path("/h/.software-factory")
 RUN = STATE / "retros" / "2026-11-14" / "alpha"
+USER_ONLY = {"approve", "drop", "retire", "keep"}
 LAUNCHER_CHECKS = {"verdicts": "-verdicts.json", "trend": "-trend.json", "lessons": "-lessons.json", "kpis": "kpis.json"}
 
 
@@ -22,9 +23,10 @@ def load_daily():
 class RuleCoverageTests(unittest.TestCase):
     def setUp(self):
         text = (ROOT / "agents" / "retro.md").read_text(encoding="utf-8").split("\n---\n", 1)[1]  # past the front matter
-        # the Never section lists the commands the agent must not run, so it documents no step
-        self.lines = [line for line in text.splitlines() if "Never run" not in line and "Run only these" not in line]
-        self.mentions = [(line, sub) for line in self.lines for sub in re.findall(r"retro-check ([a-z]+)", line)]
+        self.lines = text.splitlines()
+        # the Never section names the user's answers as commands the agent must not run: they document no step
+        self.mentions = [(line, sub) for line in self.lines for sub in re.findall(r"retro-check ([a-z]+)", line)
+                         if sub not in USER_ONLY]
         self.documented = {sub for _, sub in self.mentions}
         rules = load_daily().allowed_tools(Path("/opt/plugin"), STATE, RUN, "/w/alpha")
         self.rule_subs = {m.group(1) for r in rules if (m := re.match(r"Bash\(python3 /opt/plugin/scripts/retro-check ([a-z]+)", r))}
@@ -43,6 +45,13 @@ class RuleCoverageTests(unittest.TestCase):
                 self.assertIn(LAUNCHER_CHECKS[sub], line, f"retro-check {sub}")
                 self.assertIn("scheduled run", line, f"retro-check {sub}")
         self.assertFalse(set(LAUNCHER_CHECKS) & self.rule_subs)
+
+    def test_the_allowed_subcommand_line_gives_a_scheduled_run_only_the_rule_commands(self):  # RF02-S2
+        (line,) = [l for l in self.lines if "run only these" in l]
+        scheduled, run_now = line.split("In a run now", 1)
+        names = lambda part: set(re.findall(r"`([a-z]+)`", part.split("Never run")[0]))
+        self.assertEqual(names(scheduled) - {"retro-check"}, self.rule_subs)
+        self.assertEqual(names(run_now), set(LAUNCHER_CHECKS))
 
     def test_the_launcher_files_named_in_the_agent_file_are_the_ones_the_launcher_writes(self):
         written = {path.name for path in self.daily.check_files(Path("<RUN>"), "<slug>").values()}

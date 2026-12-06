@@ -151,7 +151,7 @@ class RetroRulesTests(RuleLineTestCase):
         self.assertRuleLine(RETRO, "the first row is the baseline", ["holds no earlier row"])
 
     def test_retro_may_run_the_trend_subcommand(self):
-        self.assertRuleLine(RETRO, "Run only these `retro-check` subcommands", ["`trend`"])
+        self.assertRuleLine(RETRO, "run only these `retro-check` subcommands", ["`trend`"])
 
     def test_report_section_order_keeps_scorecard_before_changes(self):
         template = text(RETRO).split("# Report template", 1)[1]

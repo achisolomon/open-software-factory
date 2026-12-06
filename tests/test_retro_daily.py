@@ -17,7 +17,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1] / "plugin"
 
 EXPECTED_DENIED = [
-    "WebFetch", "WebSearch", "Agent", "mcp__*", "Bash(git *)", "Bash(gh *)", "Read(//h/.ssh/**)", "Read(//h/.aws/**)", "Read(//h/.config/gcloud/**)",
+    "WebFetch", "WebSearch", "Agent", "mcp__*",
+    *(f"Bash({prefix}{tool} *)" for tool in ("git", "gh")
+      for prefix in ("", "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/", "env ", "command ")),
+    "Read(//h/.ssh/**)", "Read(//h/.aws/**)", "Read(//h/.config/gcloud/**)",
     "Read(//w/alpha/**/.env*)", "Read(//w/alpha/**/*.pem)", "Read(//w/alpha/**/*.key)", "Read(//w/alpha/**/*.tfstate*)",
     "Read(//w/alpha/**/credentials*.json)", "Read(//w/alpha/**/.npmrc)", "Read(//w/alpha/**/.netrc)",
     "Read(//w/alpha/**/.pypirc)", "Read(//w/alpha/**/id_*)", "Read(//w/alpha/**/*.p12)", "Read(//w/alpha/**/*.jks)", "Read(//w/alpha/.git/config)"]
@@ -268,8 +271,10 @@ class RetroDailyTests(unittest.TestCase):
             return done(0)
 
         row = row or {"project": "/w/alpha", "report_only": False}
-        with mock.patch.object(self.daily.subprocess, "run", side_effect=fake_run):
+        out = io.StringIO()
+        with mock.patch.object(self.daily.subprocess, "run", side_effect=fake_run), contextlib.redirect_stdout(out):
             word = self.daily.run_agent(Path("/opt/plugin"), self.state, run_dir, row, "alpha", log)
+        self.assertEqual(out.getvalue(), "")  # F-14: the launcher prints nothing
         return word, checks, agents, seen, run_dir, log.read_text() if log.exists() else ""
 
     def test_the_launcher_writes_the_four_check_files_before_the_agent_starts_and_the_agent_has_no_rule_for_them(self):  # RF-02
@@ -296,8 +301,12 @@ class RetroDailyTests(unittest.TestCase):
         def timeout(sub):
             raise subprocess.TimeoutExpired(sub, 1)
 
+        def raise_os_error(sub):
+            raise OSError("no such interpreter")
+
         cases = {"exit 2": lambda sub: done(2, "{}"), "output too large": lambda sub: done(0, '"' + "x" * 1_000_000 + '"'),
-                 "output not JSON": lambda sub: done(0, "oops"), "timeout": timeout}
+                 "output not JSON": lambda sub: done(0, "oops"), "timeout": timeout,
+                 "not started": raise_os_error}
         for reason, bad in cases.items():
             with self.subTest(reason=reason):
                 word, _, agents, _, run_dir, log = self.run_agent_with_checks(
@@ -329,6 +338,32 @@ class RetroDailyTests(unittest.TestCase):
         self.assertFalse(set(self.CHECK_NAMES.values()) & set(seen))
         argv = agents[0]
         self.assertEqual(argv[argv.index("--allowedTools") + 1:], self.daily.report_only_tools(Path("/opt/plugin"), run_dir))
+
+    def test_the_real_retro_check_answers_the_launchers_argv_and_verdicts_retire_a_reverted_auto_entry(self):  # RF02-T2
+        project = self.base / "work" / "acme-notes"
+        run_dir = self.state / "retros" / "2026-11-14" / "acme-notes"
+        run_dir.mkdir(parents=True)
+        project.mkdir(parents=True)
+        (run_dir / "due.json").write_text(json.dumps([str(project)]))
+        (run_dir / "acme-notes.json").write_text(json.dumps({"project": str(project), "headline": {"errors": 5}}))
+        (self.state / "retro-metrics.jsonl").write_text(json.dumps(
+            {"project": str(project), "changes": [{"id": "live", "metric": "errors", "baseline": 1}]}) + "\n")
+        (self.state / "overlay").mkdir()
+        (self.state / "overlay" / "entries.jsonl").write_text(json.dumps(
+            {"id": "live", "status": "active", "text": "x", "went_live_at": "2026-11-14T00:00:00+00:00",
+             "went_live_by": "auto"}) + "\n")
+        daily = load("retro-daily")  # the real plugin root: no mocked retro-check
+        log = self.state / "run.log"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            daily.run_checks(ROOT, run_dir, {"project": str(project)}, "acme-notes", log)
+        self.assertEqual(out.getvalue(), "")
+        self.assertNotIn("check ", log.read_text() if log.exists() else "")  # no check failed
+        for path in daily.check_files(run_dir, "acme-notes").values():
+            self.assertNotEqual(json.loads(path.read_text()), {"error": f"{path.stem.split('-')[-1]}-failed"}, path.name)
+        self.assertEqual(json.loads((run_dir / "acme-notes-verdicts.json").read_text())[0]["verdict"], "reverted")
+        retired = [json.loads(line)["status"] for line in (self.state / "overlay" / "entries.jsonl").read_text().splitlines()]
+        self.assertEqual(retired, ["retired"])
 
     def test_a_failed_project_scan_skips_that_agent_run_only(self):
         self.scan_code = 2

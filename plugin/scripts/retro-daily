@@ -44,7 +44,11 @@ WORK_DIR = "work"  # the agent's only run subfolder; keep in step with retro-che
 # (spike on Claude Code 2.1.316: the plugin hook ran, a hook planted in the working folder did not).
 SETTING_SOURCES = ""
 # git and gh are denied on purpose: the launcher runs every read-only check, so the agent has no Bash rule for them (S-4)
-DISALLOWED = ("WebFetch", "WebSearch", "Agent", "mcp__*", "Bash(git *)", "Bash(gh *)")
+# A rule matches the bare command name only (CWE-184), so the usual other spellings are denied too. Unproven against a
+# steered agent: only an agent with no Bash at all (apply and publish run by the launcher) closes this fully.
+GIT_SPELLINGS = tuple(f"Bash({prefix}{tool} *)" for tool in ("git", "gh")
+                      for prefix in ("", "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/", "env ", "command "))
+DISALLOWED = ("WebFetch", "WebSearch", "Agent", "mcp__*", *GIT_SPELLINGS)
 SECRET_FOLDERS = (".ssh", ".aws", ".config/gcloud")  # never readable, even if a scoped rule would cover them
 SECRET_PROJECT_GLOBS = ("**/.env*", "**/*.pem", "**/*.key", "**/*.tfstate*", "**/credentials*.json", "**/.npmrc",
                         "**/.netrc", "**/.pypirc", "**/id_*", "**/*.p12", "**/*.jks", ".git/config")
@@ -340,6 +344,8 @@ def run_check(root, sub, project, scan_file, slug, log):
         reason = "timeout"
     except ValueError:
         reason = "output not JSON"
+    except OSError:
+        reason = "not started"
     log_line(log, f"check {sub} failed for {slug}: {reason}")
     return json.dumps({"error": f"{sub}-failed"})
 
