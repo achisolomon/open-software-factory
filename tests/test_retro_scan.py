@@ -2396,13 +2396,42 @@ class WorktreeLogTests(DeliveryTestCase):
         (wt / "docs" / "factory").symlink_to(self.f.base / "other" / "docs" / "factory")
         self.assertIsNone(self.lines())
 
-    def test_a_worktree_folder_that_is_a_symlink_is_not_followed(self):
-        self.other_project_log()
+    def test_a_worktree_folder_that_is_a_symlink_to_a_folder_inside_the_project_is_not_followed(self):
+        target = self.proj / "inside"
+        self.put(target, self.defect("inside-theme"))
         folder = self.proj / ".claude" / "worktrees" / "t-1"
         folder.parent.mkdir(parents=True)
-        folder.symlink_to(self.f.base / "other")
+        folder.symlink_to(target)
         with self.patched_listing(folder):
             self.assertIsNone(self.lines())
+
+    def test_a_docs_folder_swapped_for_a_link_after_the_listing_is_not_read(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.put(wt, self.defect("real-theme"))
+        self.other_project_log()
+        kept = self.module.project_worktrees(str(self.proj))
+        shutil.rmtree(wt / "docs")
+        (wt / "docs").symlink_to(self.f.base / "other" / "docs")
+        with mock.patch.object(self.module, "project_worktrees", return_value=kept):
+            self.assertIsNone(self.lines())
+
+    def test_two_different_lines_with_the_same_date_kind_and_theme_both_count(self):
+        self.put(self.proj, self.defect("same-theme"), self.defect("same-theme").replace("what", "other what"))
+        self.assertEqual(len(self.lines()), 2)
+
+    def test_two_flow_lines_with_the_same_time_item_and_kind_but_different_text_both_count(self):
+        self.put(self.proj, "2026-01-01T10:00Z | T-001 | started | x", "2026-01-01T10:00Z | T-001 | started | y",
+                 name="flow.md")
+        self.assertEqual(len(self.module.flow_events(str(self.proj))), 2)
+
+    def test_worktree_themes_and_items_never_reach_the_output(self):
+        wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
+        self.put(wt, self.defect("zz-wt-theme"))
+        self.put(wt, "2026-01-01T10:00Z | ZZ-901 | started | x", name="flow.md")
+        self.f.session(str(self.proj), [user("go", NOW - 100, str(self.proj))])
+        out = self.f.run("--project", str(self.proj), "--since", iso(NOW - 3600), **self.fake_gh(prs=1))
+        self.assertNotIn("zz-wt-theme", json.dumps(out) + self.f.stderr)
+        self.assertNotIn("ZZ-901", json.dumps(out) + self.f.stderr)
 
     def test_a_prunable_worktree_whose_folder_was_deleted_is_skipped(self):
         wt = self.add_worktree(self.proj / ".claude" / "worktrees" / "t-1")
@@ -2425,7 +2454,7 @@ class WorktreeLogTests(DeliveryTestCase):
             self.put(folder, self.defect(f"theme-{n}"))
             folders.append(folder)
         with self.patched_listing(*folders):
-            self.assertEqual(len(self.lines()), 50)
+            self.assertEqual(sorted(t for _d, _k, t in self.lines()), sorted(f"theme-{n}" for n in range(50)))
 
     def test_a_worktree_path_holding_a_newline_is_one_entry(self):
         folder = self.proj / ".claude" / "worktrees" / "a\nb"
@@ -2434,8 +2463,9 @@ class WorktreeLogTests(DeliveryTestCase):
             self.assertEqual([t for _d, _k, t in self.lines()], ["odd-name"])
 
     def test_a_path_starting_with_a_dash_is_one_entry_that_is_never_passed_to_git(self):
-        with self.patched_listing("-evil") as git_out:
+        with self.patched_listing("-evil") as git_out, mock.patch.object(self.module.subprocess, "run") as run:
             self.assertIsNone(self.lines())
+        run.assert_not_called()
         git_out.assert_called_once_with(str(self.proj), "worktree", "list", "--porcelain", "-z")
 
     def test_a_failed_worktree_listing_leaves_the_main_checkout_log_counted(self):
