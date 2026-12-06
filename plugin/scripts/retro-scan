@@ -38,6 +38,7 @@ import errno
 import fnmatch
 import functools
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -771,28 +772,47 @@ def factory_file_state(project, name):
     """`main` when the main checkout holds docs/factory/<name>, `worktree-only` when only a task worktree does, else `missing`."""
     if read_factory_file(os.path.realpath(project), name) is not None:
         return "main"
-    return "worktree-only" if factory_texts(project, name) else "missing"
+    found = any(read_factory_file(folder, name) is not None for folder in project_worktrees(project))
+    return "worktree-only" if found else "missing"
+
+
+def review_names(reviews):
+    """Names of the regular `.md` files among the first MAX_REVIEW_FILES entries of a reviews folder; links are left out.
+    A folder or entry that vanishes mid-scan (a session removing its worktree) is skipped, not fatal."""
+    names = []
+    try:
+        with os.scandir(reviews) as entries:
+            for entry in itertools.islice(entries, MAX_REVIEW_FILES):
+                try:
+                    if entry.name.endswith(".md") and entry.is_file(follow_symlinks=False):
+                        names.append(entry.name)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return names
 
 
 def reviews_not_merged(project):
-    """How many distinct review reports (regular files, no links) sit in task worktrees but not on the default branch."""
+    """How many distinct review reports (regular files, no links) sit in task worktrees but not on the default branch.
+    A worktree whose `docs` or `docs/reviews` is a link is skipped, and project_worktrees already drops one whose
+    `docs/factory` is a link."""
     ref = default_ref(project)
     merged = set((git_out(project, "ls-tree", "--name-only", ref, "docs/reviews/") or "").split("\n")) if ref else set()
     found = set()
     for folder in project_worktrees(project):
-        reviews = Path(folder, "docs", "reviews")
-        if reviews.is_symlink() or not reviews.is_dir():
+        docs = Path(folder, "docs")
+        if docs.is_symlink() or (docs / "reviews").is_symlink():
             continue
-        for report in sorted(reviews.glob("*.md"))[:MAX_REVIEW_FILES]:
-            if stat.S_ISREG(report.lstat().st_mode) and f"docs/reviews/{report.name}" not in merged:
-                found.add(report.name)
+        found.update(n for n in review_names(docs / "reviews") if f"docs/reviews/{n}" not in merged)
     return len(found)
 
 
-def factory_files(project):
-    """Fixed words and one count only: where each factory log lives, and review reports not yet on the default branch."""
+def factory_files(project, unmerged):
+    """Fixed words and one count only: where each factory log lives, and review reports not yet on the default branch
+    (counted once per scan by the caller)."""
     states = {name: factory_file_state(project, name) for name in FACTORY_LOGS}
-    return {**states, "reviews_not_merged": reviews_not_merged(project)}
+    return {**states, "reviews_not_merged": unmerged}
 
 
 def unique_lines(texts):
@@ -962,12 +982,12 @@ def majors_in(text):
     return sum(any(c.strip("* ").lower() in ("blocker", "major") for c in row) for row in cells)
 
 
-def majors_first_review_metric(project, since, until):
-    """Blocker and Major findings in the first committed version of each review report added in the window (local git)."""
+def majors_first_review_metric(project, since, until, unmerged):
+    """Blocker and Major findings in the first committed version of each review report added in the window (local git).
+    `unmerged` is the count of review reports only in worktrees (see reviews_not_merged)."""
     ref = default_ref(project)
     reports = review_additions(project, ref, since, until) if ref else []
     if not reports:
-        unmerged = reviews_not_merged(project)
         return metric(None, "no review reports in the window" + (f" ({unmerged} not merged)" if unmerged else ""))
     majors = sum(majors_in(git_out(project, "show", f"{commit}:{path}") or "") for commit, path in reports)
     return metric({"majors": majors, "reviews": len(reports), "per_review": round(majors / len(reports), 2)})
@@ -1252,13 +1272,13 @@ def business_checks_metric(project, requested):
     return metric([run_check(project, c["name"], c["command"], c["blob"]) for c in found["checks"][:MAX_CHECKS]])
 
 
-def delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks):
+def delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks, unmerged):
     """The metrics that need GitHub, mistakes.md or the project's own checks."""
     defects, repeats = mistake_metrics(project, since, until, gh_result)
     return {"tokens_per_pr": tokens_metric(usage, gh_result), "defects_per_pr": defects, "repeat_rate": repeats,
             "time_to_done_h": time_to_done_metric(project, since, until),
             "task_cycle_h": task_cycle_metric(project, since, until, with_github),
-            "majors_first_review": majors_first_review_metric(project, since, until),
+            "majors_first_review": majors_first_review_metric(project, since, until, unmerged),
             "business_checks": business_checks_metric(project, run_checks)}
 
 
@@ -1371,6 +1391,7 @@ def measure(project, since, until=None, branch=None, with_github=True, run_check
                 "hook_blocks": sum(total["hook_blocks"].values()), "sandbox_off": sum(total["sandbox_off"].values()),
                 "ask_hits": sum(total["ask_hits"].values()), "corrections": counts["correction"],
                 "dispatches": sum(len(v) for v in dispatches.values())}
+    unmerged = reviews_not_merged(project)
     rejected = sum(main["approvals"]["user-rejected"] for main in mains)
     owner_counts = {"approval_prompts": metric(headline["ask_hits"]), "corrections": metric(headline["corrections"]),
                     "interventions": metric(headline["corrections"] + rejected)}
@@ -1384,10 +1405,10 @@ def measure(project, since, until=None, branch=None, with_github=True, run_check
         "dispatches": dispatch_table(dispatches), "user_message_counts": dict(counts), "user_messages": samples,
         "headline": headline,
         "scorecard": {**scorecard(mains, project), **owner_counts,
-                      **delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks)},
+                      **delivery_scorecard(project, since, until, gh_result, usage, with_github, run_checks, unmerged)},
         "github": gh_result,
         "role_inputs": role_inputs(project, since, until),
-        "factory_files": factory_files(project),
+        "factory_files": factory_files(project, unmerged),
     }
 
 

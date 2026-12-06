@@ -2493,11 +2493,58 @@ class WorktreeLogTests(DeliveryTestCase):
         path.write_text(text)
         return path
 
+    def unmerged(self):
+        return self.module.reviews_not_merged(str(self.proj))
+
     def files(self):
-        return self.module.factory_files(str(self.proj))
+        return self.module.factory_files(str(self.proj), self.unmerged())
 
     def why(self):
-        return self.module.majors_first_review_metric(str(self.proj), NOW - 3600, NOW)["why"]
+        return self.module.majors_first_review_metric(str(self.proj), NOW - 3600, NOW, self.unmerged())["why"]
+
+    def scandir_of(self, *entries, raises=None):
+        """A stand-in for os.scandir over the given (name, is_file result) pairs; `raises` makes the listing itself fail."""
+        def fake(_path):
+            if raises:
+                raise raises
+            listed = [mock.Mock(is_file=mock.Mock(side_effect=r) if isinstance(r, Exception) else mock.Mock(return_value=r))
+                      for _n, r in entries]
+            for entry, (name, _r) in zip(listed, entries):
+                entry.name = name
+            return contextlib.nullcontext(iter(listed))
+        return mock.patch.object(self.module.os, "scandir", fake)
+
+    def test_the_main_log_is_read_once_when_it_exists(self):
+        self.put(self.proj, self.defect(), name="mistakes.md")
+        real = self.module.read_factory_file
+        with mock.patch.object(self.module, "read_factory_file", side_effect=real) as read:
+            self.assertEqual(self.module.factory_file_state(str(self.proj), "mistakes.md"), "main")
+        self.assertEqual(read.call_count, 1)
+
+    def test_a_report_removed_between_listing_and_check_is_skipped_and_the_rest_still_count(self):
+        self.make_main_the_default_branch()
+        self.report(self.wt)
+        with self.scandir_of(("gone.md", FileNotFoundError()), ("kept.md", True)):
+            self.assertEqual(self.unmerged(), 1)
+
+    def test_a_reviews_folder_removed_before_it_is_listed_counts_zero(self):
+        self.make_main_the_default_branch()
+        self.report(self.wt)
+        with self.scandir_of(raises=FileNotFoundError()):
+            self.assertEqual(self.unmerged(), 0)
+
+    def test_only_the_first_entries_up_to_the_cap_are_examined(self):
+        self.make_main_the_default_branch()
+        for n in range(5):
+            self.report(self.wt, name=f"r{n}.md")
+        with mock.patch.object(self.module, "MAX_REVIEW_FILES", 2):
+            self.assertEqual(self.unmerged(), 2)
+
+    def test_a_folder_named_like_a_report_and_a_non_markdown_file_are_not_counted(self):
+        self.make_main_the_default_branch()
+        self.report(self.wt, name="notes.txt")
+        (self.wt / "docs" / "reviews" / "dir.md").mkdir()
+        self.assertEqual(self.unmerged(), 0)
 
     def test_a_log_only_in_a_worktree_is_worktree_only(self):
         self.put(self.wt, self.defect(), name="mistakes.md")
@@ -2523,11 +2570,12 @@ class WorktreeLogTests(DeliveryTestCase):
         self.assertEqual(self.why(), "no review reports in the window")
 
     def test_a_report_already_on_the_default_branch_is_not_counted(self):
+        wt = self.wt  # created before the commit so no lazy git call runs mid-test
         self.report(self.proj)
-        self.git("add", "-A", folder=self.proj)
+        self.git("add", "docs/reviews", folder=self.proj)
         self.git("commit", "-q", "-m", "review", folder=self.proj)
         self.make_main_the_default_branch()
-        self.report(self.wt)
+        self.report(wt)
         self.assertEqual(self.files()["reviews_not_merged"], 0)
 
     def test_the_same_report_name_in_two_worktrees_counts_once(self):
@@ -2542,6 +2590,7 @@ class WorktreeLogTests(DeliveryTestCase):
         (self.wt / "docs" / "reviews").mkdir(parents=True)
         (self.wt / "docs" / "reviews" / "r.md").symlink_to(target)
         self.assertEqual(self.files()["reviews_not_merged"], 0)
+        self.assertEqual(self.why(), "no review reports in the window")
 
     def test_a_docs_folder_that_is_a_symlink_hides_its_reports(self):
         self.make_main_the_default_branch()
@@ -2555,6 +2604,29 @@ class WorktreeLogTests(DeliveryTestCase):
         (self.wt / "docs").mkdir()
         (self.wt / "docs" / "reviews").symlink_to(self.f.base / "other" / "docs" / "reviews")
         self.assertEqual(self.files()["reviews_not_merged"], 0)
+
+    # The worktree filter drops these folders first, so the two tests above cannot fail on reviews_not_merged itself;
+    # these hand the folder to it directly.
+    def test_reviews_not_merged_itself_refuses_a_docs_link(self):
+        self.make_main_the_default_branch()
+        self.report(self.f.base / "other")
+        (self.wt / "docs").symlink_to(self.f.base / "other" / "docs")
+        with mock.patch.object(self.module, "project_worktrees", return_value=[str(self.wt)]):
+            self.assertEqual(self.unmerged(), 0)
+
+    def test_reviews_not_merged_itself_refuses_a_reviews_link(self):
+        self.make_main_the_default_branch()
+        self.report(self.f.base / "other")
+        (self.wt / "docs").mkdir()
+        (self.wt / "docs" / "reviews").symlink_to(self.f.base / "other" / "docs" / "reviews")
+        with mock.patch.object(self.module, "project_worktrees", return_value=[str(self.wt)]):
+            self.assertEqual(self.unmerged(), 0)
+
+    def test_a_worktree_whose_docs_factory_is_a_link_is_not_counted_at_all(self):
+        self.make_main_the_default_branch()
+        self.report(self.wt)
+        (self.wt / "docs" / "factory").symlink_to(self.f.base)
+        self.assertEqual(self.unmerged(), 0)
 
     def test_the_scan_field_holds_only_fixed_words_and_a_count_and_no_stdout(self):
         self.put(self.wt, self.defect("zz-wt-theme"), name="mistakes.md")
