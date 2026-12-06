@@ -1478,8 +1478,20 @@ class CheckCliTests(unittest.TestCase):
         self.assertFalse(self.trend(1, history=(0, 0, 0, 0))["plateau"])
 
     def test_trend_skips_week_rows_with_no_numeric_value_for_the_key_and_a_corrupt_line(self):  # #262 item 1, RF-08
-        self.seed_store(self.store_row(10), self.store_row(None), self.store_row(3, key="questions"), raw=["{malformed"])
-        self.assertEqual(self.trend(10)["previous"], [10])
+        self.seed_store(self.store_row(10), raw=["{malformed"])
+        self.seed_store(self.store_row(None), self.store_row(3, key="questions"), self.store_row(12))
+        self.assertEqual(self.trend(10)["previous"], [10, 12])
+
+    def test_trend_orders_week_rows_by_time_not_by_text_when_the_offsets_differ(self):  # RF-08
+        early, late = self.store_row(1), self.store_row(2)
+        early["until"], late["until"] = "2026-11-10T01:00:00+05:00", "2026-11-10T00:00:00+00:00"  # 09-20:00Z, then 10-00:00Z
+        self.seed_store(late, early)
+        self.assertEqual(self.trend(3)["previous"], [1, 2])
+
+    def test_trend_on_a_scan_that_is_not_a_week_with_no_week_rows_reports_the_scan(self):  # RF-08
+        self.report()
+        out = self.trend_of(self.scan_of_days(1, touches=999))["touches"]
+        self.assertEqual(out, {"this_week": 999, "previous": [], "plateau": False})
 
     def test_trend_looks_further_back_when_the_newest_rows_lack_the_key(self):  # #227, #262 item 3
         self.seed_history(1, 2, 3, 4, 5)
@@ -1507,6 +1519,7 @@ class CheckCliTests(unittest.TestCase):
         self.state.mkdir(parents=True, exist_ok=True)
         (self.state / "retro-metrics.jsonl").write_text(
             json.dumps({"project": str(self.project), "kind": "daily", "scorecard": {"touches": {"value": 50}}}) + "\n")
+        self.seed_store(raw=["{malformed"])  # a store that holds no readable row must not fall back to the old file
         self.assertEqual(self.trend(10)["previous"], [])
 
     def test_trend_ignores_the_week_rows_of_another_project_with_the_same_slug(self):  # RF-08, F-8

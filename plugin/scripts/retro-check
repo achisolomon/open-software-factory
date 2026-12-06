@@ -537,15 +537,11 @@ def cmd_writable():
     return {"writable": True}, 0
 
 
-def is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
 def scorecard_values(source):
     """{key: value} for each numeric scorecard cell ({"value": n | null, "why": ...}) of a scan or a history row."""
     card = source.get("scorecard")
     cells = card.items() if isinstance(card, dict) else ()
-    return {k: c["value"] for k, c in cells if isinstance(c, dict) and is_number(c.get("value"))}
+    return {k: c["value"] for k, c in cells if isinstance(c, dict) and kpi_store.is_number(c.get("value"))}
 
 
 def plateaued(series):
@@ -562,7 +558,7 @@ def week_values(row):
     supporting = row.get("supporting")
     cells = [v for group in row["groups"].values() for v in group.items()]
     cells += supporting.items() if isinstance(supporting, dict) else ()
-    return {k: v for k, v in cells if is_number(v)}
+    return {k: v for k, v in cells if kpi_store.is_number(v)}
 
 
 def cmd_trend(project, metrics_path):

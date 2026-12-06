@@ -119,7 +119,8 @@ def week_rows(key):
     """The project's 7-day week rows, oldest first. window_days must be the int 7: rows from before 0.12.1 have none."""
     rows = [r for r in read() if r.get("kind") == "week" and r.get("project_key") == key
             and type(r.get("window_days")) is int and r["window_days"] == 7]
-    return sorted(rows, key=lambda r: str(r.get("until")))
+    earliest = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)  # a row with no readable time sorts first
+    return sorted(rows, key=lambda r: parse_time(r.get("until")) or earliest)
 
 
 def has_recent_week(key, now):
