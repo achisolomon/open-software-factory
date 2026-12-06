@@ -240,14 +240,18 @@ def project_root(cwd):
     worktree that holds its own tracked docs/factory/status.md."""
     if not cwd:
         return None
-    start = Path(WORKTREE.split(cwd, 1)[0])
+    start, home = Path(WORKTREE.split(cwd, 1)[0]), Path(os.path.realpath(Path.home()))
     # shortcut: a removed worktree outside .claude/worktrees or .worktrees is not mapped; add a pattern if one shows up
     for folder in (start, *start.parents):
-        main = main_checkout(folder)
+        if overlay.is_home_or_above(folder, home):
+            return None
+        main = verified_main_checkout(folder, home)
         if main and is_factory(main):
             return str(main)
         if is_factory(folder):
             return str(folder)
+        if os.path.lexists(folder / ".git"):  # a repo that is no factory project: its session is not an ancestor's
+            return None
     return None
 
 
@@ -300,8 +304,8 @@ def factory_below(cwd, plain=False):
     """Main checkouts of factory projects up to BELOW_DEPTH folders under cwd, and with plain also repos holding a .git
     folder. Hidden folders, node_modules and linked worktrees are skipped, and so is the home folder and anything above
     it (too wide, and it holds private folders)."""
-    top, home = Path(cwd), Path.home()
-    if top == home or top in home.parents:
+    top = Path(cwd)
+    if overlay.is_home_or_above(top, Path.home()):
         return ()
     found, level = [], [top]
     for _ in range(BELOW_DEPTH):
@@ -1312,11 +1316,37 @@ def last_retro(project):
     return rows[-1] if rows else None
 
 
+ORIGIN_URL = re.compile(  # https, ssh:// and git@host: only; an ssh host or user never starts with a dash
+    r"https://\S+|ssh://(?:[A-Za-z0-9._~%+][A-Za-z0-9._~%+-]*@)?[A-Za-z0-9.][A-Za-z0-9.-]*(?::\d+)?/\S*"
+    r"|git@[A-Za-z0-9.][A-Za-z0-9.-]*:\S+")
+
+
+def git_env():
+    """The environment for git calls: no GIT_DIR, GIT_WORK_TREE or GIT_CONFIG* that could point git at planted config."""
+    kept = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE") and not k.startswith("GIT_CONFIG")}
+    return {**kept, "GIT_TERMINAL_PROMPT": "0"}
+
+
+def git_outside_any_repo(*args):
+    """git run from "/" so it never discovers a repo (or planted config) around the working folder; bare repos are
+    never found implicitly."""
+    return subprocess.run(["git", "-c", "safe.bareRepository=explicit", *args], capture_output=True, text=True,
+                          timeout=REMOTE_TIMEOUT, cwd="/", env=git_env())
+
+
 def remote_main(project):
-    """(sha, None) of origin main, or (None, reason) when it cannot be read. Never prompts for credentials."""
+    """(sha, None) of origin main, or (None, reason) when it cannot be read. Never prompts for credentials. The URL is
+    read from the project's own config file (no includes, no insteadOf) and must look like https or ssh; the project's
+    other settings (uploadpack, sshCommand) are never loaded."""
     try:
-        r = subprocess.run(["git", "-C", project, "ls-remote", "origin", "refs/heads/main"], capture_output=True,
-                           text=True, timeout=REMOTE_TIMEOUT, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        url = git_outside_any_repo("config", "--file", f"{project}/.git/config", "--no-includes", "--get",
+                                   "remote.origin.url").stdout.strip()
+        if not url:
+            return None, "origin has no url"
+        if not ORIGIN_URL.fullmatch(url):
+            return None, "url-refused"
+        r = git_outside_any_repo("-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+                                 "-c", "protocol.ssh.allow=always", "ls-remote", url, "refs/heads/main")
     except subprocess.TimeoutExpired:
         return None, f"ls-remote timed out after {REMOTE_TIMEOUT}s"
     except OSError as e:
@@ -1386,15 +1416,47 @@ def due_row(root, sessions):
     return ({"project": root, "sha": sha, "since": iso(since), "sessions": n} if n >= 2 else None), None
 
 
+def under_home(folder, home):
+    try:
+        return any(os.path.samestat(os.stat(p), os.stat(home)) for p in Path(folder).parents)
+    except OSError:
+        return False
+
+
+def refusal(root, home, roots):
+    """The fixed word for why an unscoped run must not use this root, or None. The root must sit strictly inside home
+    (anything else is "home-or-above"), hold a real .git folder with HEAD, and span no other repo below it."""
+    if overlay.is_home_or_above(Path(root), home) or not under_home(root, home):
+        return "home-or-above"
+    git = Path(root) / ".git"
+    try:
+        real_git_folder = stat.S_ISDIR(os.lstat(git).st_mode) and os.path.isfile(git / "HEAD")
+    except OSError:
+        real_git_folder = False
+    if not real_git_folder:
+        return "git-not-a-folder"
+    # shortcut: a submodule's .git file is not counted; add it if a planted one ever matters
+    if any(r.startswith(root + os.sep) for r in roots) or factory_below(root, True):
+        return "spans-repos"
+    return None
+
+
 def due(under=None):
     """(projects due for a retro, projects skipped with a reason). Scans transcripts once for all projects. With under,
-    only the projects that folder covers are checked, so no other project's git is run."""
+    only the projects that folder covers are checked, so no other project's git is run. Without it, a root must pass
+    refusal() first: stderr gets one "retro-scan: refused <slug>: <word>" line per refused root."""
     sessions = list(main_sessions(scan_floor()))
     wanted = scope(under) if under else None
+    found = discover(sessions)
+    home, roots = Path(os.path.realpath(Path.home())), [p["project"] for p in found]
     out, skipped = [], []
-    for p in discover(sessions):
+    for p in found:
         root = p["project"]
         if wanted is not None and root not in wanted:
+            continue
+        word = None if wanted is not None else refusal(root, home, roots)
+        if word:
+            print(f"retro-scan: refused {re.sub(r'[^A-Za-z0-9._-]', '_', Path(root).name)[:60]}: {word}", file=sys.stderr)
             continue
         row, reason = due_row(root, sessions)
         if reason:
