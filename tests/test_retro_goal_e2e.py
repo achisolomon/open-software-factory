@@ -241,10 +241,15 @@ class RetroGoalEndToEnd(unittest.TestCase):
                 failures.append(err)
 
         threads = [threading.Thread(target=again) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        out, err = io.StringIO(), io.StringIO()
+        # redirect is process-wide, so it wraps the whole thread run, not each thread
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(out.getvalue(), "")
+        self.assertNotIn("skipped corrupt line", err.getvalue())
         self.assertEqual(failures, [])
         self.assertEqual([f.read_bytes() for f in files], before)
         ids = [c["id"] for c in self.store.read_commitments()]
@@ -258,16 +263,17 @@ class RetroGoalEndToEnd(unittest.TestCase):
 
     # ---- step 8: every roster role invited ----
 
-    def test_a_thirteen_role_roster_invites_twelve_idle_ones_last_and_counts_the_active_roles_heard(self):
-        names = [f"role-{n:02d}" for n in range(1, 14)]
+    def test_a_roster_one_over_the_cap_invites_the_idle_ones_last_and_counts_the_active_roles_heard(self):
+        cap = self.meet.MAX_ROLES
+        names = [f"role-{n:02d}" for n in range(1, cap + 2)]
         root = self.plugin_root("roster", names)
         scan = self.base / "roster-scan.json"
         scan.write_text(json.dumps(make_scan(self.notes, 1, 3, 2, {"software-factory:role-05": dispatch_row(2)})))
         meeting = self.state / "retros" / DAY / "_meeting-roster"
         self.prepare(meeting=meeting, root=root, scans=[str(scan)])
         roles = json.loads((meeting / "roles.json").read_text())
-        self.assertEqual(roles["invited"], [LEAD, "role-05", *[n for n in names if n != "role-05"][:11]])
-        self.assertEqual(roles["not_heard"], [["role-13", "over-cap"]])
+        self.assertEqual(roles["invited"], [LEAD, "role-05", *[n for n in names if n != "role-05"][:cap - 1]])
+        self.assertEqual(roles["not_heard"], [[names[-1], "over-cap"]])
         self.assertIsNone(json.loads((meeting / "inputs" / "role-01.json").read_text())["dispatch"])
         self.validate_all(roles=(LEAD, "role-05", "role-01"), meeting=meeting)
         self.assemble(meeting)
