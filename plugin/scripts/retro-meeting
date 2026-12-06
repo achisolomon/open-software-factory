@@ -116,6 +116,11 @@ def read_status(meeting):
 
 # ---- who joins ----
 
+def invited_of(roles):
+    """Who was invited. A 0.12.0 folder has only `heard`, which then holds the invited roles."""
+    return roles.get("invited", roles.get("heard", []))
+
+
 def pick_roles(tables, root, max_roles=MAX_ROLES):
     """(heard, not_heard): the Team Lead, then the roles with a dispatch, most dispatches first, capped. The scan's
     agentType is transcript data, so a name counts only when plugins/agents/<name>.md exists. [(role, reason)]."""
@@ -264,7 +269,7 @@ def prepare(day, scan_paths, root, meeting, max_roles=MAX_ROLES, today=None):
                     "commitments": [{k: c[k] for k in ("id", "text", "kpi", "baseline", "expected", "outcome")}
                                     for c in judged if c["role"] == role]})
         write_json(Path(meeting) / "inputs" / f"{role}.json", data)
-    write_json(Path(meeting) / "roles.json", {"heard": heard, "not_heard": not_heard})
+    write_json(Path(meeting) / "roles.json", {"invited": heard, "heard": [], "not_heard": not_heard})
     write_json(Path(meeting) / "kpis.json", now_flat)
     write_json(Path(meeting) / "judged.json", judged)
     write_json(Path(meeting) / "discussed.json", sorted(scan_key(p) for p in scan_paths))
@@ -323,8 +328,7 @@ def check_reply(text):
 
 def validate(meeting, role, text):
     """Check a reply and record it. Returns the rejection kind, or None when the reply was accepted."""
-    heard = (read_json(Path(meeting) / "roles.json") or {}).get("heard", [])
-    if role not in heard:
+    if role not in invited_of(read_json(Path(meeting) / "roles.json") or {}):
         raise MeetingError(f"{role!r} is not in this meeting")
     reply, kind = check_reply(text)
     write_json(Path(meeting) / "replies" / f"{role}.json", reply if reply else {"rejected": kind})
@@ -348,13 +352,13 @@ def select_candidates(meeting):
     """Write DIR/apply.jsonl with at most MAX_CANDIDATES of the lead's candidates and return
     {apply, owner_decides, over_cap} (candidate ids). A candidate that touches a gate, a review or a protected word is
     never applied: it is for the owner."""
-    heard = (read_json(Path(meeting) / "roles.json") or {}).get("heard", [])
+    invited = invited_of(read_json(Path(meeting) / "roles.json") or {})
     rows = overlay.read_jsonl(Path(meeting) / "work" / "candidates.jsonl")
     chosen = {"apply": [], "owner_decides": [], "over_cap": []}
     keep = []
     for row in rows:
         ident, role = row.get("id"), row.get("role")
-        if not isinstance(ident, str) or role not in heard:
+        if not isinstance(ident, str) or role not in invited:
             continue
         if is_protected(str(row.get("text", "")) + " " + str((row.get("target") or {}).get("heading", ""))):
             chosen["owner_decides"].append(ident)
@@ -426,9 +430,11 @@ def assemble(day, meeting, extra_scrub=None):
     meeting = Path(meeting)
     minutes = meeting / "minutes.md"
     minutes.unlink(missing_ok=True)
-    roles = read_json(meeting / "roles.json") or {"heard": [], "not_heard": []}
-    replies, unheard = {}, [(r, w) for r, w in roles["not_heard"]]
-    for role in roles["heard"]:
+    roles = read_json(meeting / "roles.json") or {}
+    invited = invited_of(roles)
+    # over-cap roles only: a rerun finds the roles it listed itself last time and must not list them twice
+    replies, unheard = {}, [(r, w) for r, w in roles.get("not_heard", []) if r not in invited]
+    for role in invited:
         reply = read_json(meeting / "replies" / f"{role}.json") or {"rejected": "no-reply"}
         if "rejected" in reply:
             unheard.append((role, reply["rejected"]))
@@ -463,6 +469,10 @@ def assemble(day, meeting, extra_scrub=None):
         kpi_store.append_commitment(day, role, imp_text, kpi, expected, now_flat.get(kpi), carrier, overlay_id)
     for covered_day, slug in discussed:
         kpi_store.mark_discussed(covered_day, slug)
+    write_json(meeting / "roles.json", {"invited": invited, "heard": list(replies), "not_heard": [list(u) for u in unheard]})
+    if set(replies) <= {LEAD_ROLE}:  # the lead alone is not a meeting of roles
+        write_status(meeting, "partial", "no-roles")
+        return "partial", "no-roles"
     called_unheard = [w for _r, w in unheard if w != "over-cap"]
     state = "partial" if called_unheard else "done"
     write_status(meeting, state)
