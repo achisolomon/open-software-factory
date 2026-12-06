@@ -33,7 +33,7 @@ SUPPORTING_LABELS = {"tokens_per_pr_with_cache_reads": "Tokens per PR, cache rea
 SUPPORTING_SOURCE = {"tokens_per_pr_with_cache_reads": "tokens_per_pr"}  # supporting key: the scorecard entry it reads
 LEGACY_TOKENS_WHY = "counted cache reads before 0.12.1"
 # Keys whose scorecard value is a dict: how it reduces to one number.
-SCALARS = {"tokens_per_pr": lambda v: sum(n for field, n in v.items() if field != "cache_read"),
+SCALARS = {"tokens_per_pr": lambda v: sum(v.values()) - v.get("cache_read", 0),
            "tokens_per_pr_with_cache_reads": lambda v: sum(v.values()), "time_to_done_h": lambda v: v["median"],
            "majors_first_review": lambda v: v["per_review"]}
 HEADLINE_FALLBACK = {"approval_prompts": "ask_hits", "corrections": "corrections"}  # rows made before RT-009

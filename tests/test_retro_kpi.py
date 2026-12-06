@@ -43,6 +43,7 @@ class GroupTableTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0)
         self.assertEqual([g["title"] for g in out["groups"]], ["Attention", "Quality", "Cost", "Speed"])
         self.assertEqual(out["supporting"], list(retro_kpi.SUPPORTING))
+        self.assertEqual(out["supporting_labels"], retro_kpi.SUPPORTING_LABELS)
 
 
 class ScalarTests(unittest.TestCase):
