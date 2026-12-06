@@ -38,6 +38,7 @@ ALLOWLIST = {
     ("gate.py", "urllib"),
     ("retro_session.py", "subprocess"),
     ("scratch.py", "subprocess"),
+    ("worktree_safety.py", "subprocess"),
 }
 HOOK_COMMAND = re.compile(r'python3 "\$\{CLAUDE_PLUGIN_ROOT\}/hooks/([a-z_]+\.py)"( [a-z][a-z-]*)?')
 FRONTMATTER_HOOKS = re.compile(r"^hooks:", re.MULTILINE)
