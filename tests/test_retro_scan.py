@@ -1163,11 +1163,10 @@ class RemoteMainTests(unittest.TestCase):
         self.assertNotIn("planted-host", self.ssh_called.read_text())
 
     def test_uploadpack_in_the_repo_config_is_never_run(self):
-        bare = self.base / "origin.git"
-        bare.mkdir()
-        self.origin(str(bare), f"\tuploadpack = {self.touch_marker()}\n")
-        self.assertEqual(self.scan.remote_main(self.project), (None, "url-refused"))
-        self.assertFalse(self.marker.exists())
+        self.origin("ssh://acme-git.invalid/acme/notes.git", f"\tuploadpack = {self.touch_marker()}\n")
+        self.scan.remote_main(self.project)
+        self.assert_fake_ssh_reached_the_real_host()
+        self.assertIn("git-upload-pack", self.ssh_called.read_text())
 
     def test_sshcommand_in_the_repo_config_is_never_run(self):
         self.origin("ssh://acme-git.invalid/acme/notes.git", more=f"[core]\n\tsshCommand = {self.touch_marker()}\n")
@@ -1185,7 +1184,8 @@ class RemoteMainTests(unittest.TestCase):
 
     def test_dash_and_odd_ssh_hosts_are_refused_and_a_plain_host_is_tried(self):
         for url in ("git@-oProxyCommand=x:acme/notes.git", "ssh://-oProxyCommand=x/acme/notes.git",
-                    "ssh://acme_git.invalid/acme/notes.git", "git@acme git.invalid:acme/notes.git"):
+                    "ssh://acme_git.invalid/acme/notes.git", "git@acme git.invalid:acme/notes.git",
+                    "git@-oFoo:acme/notes.git", "ssh://-oFoo/acme/notes.git", "ssh://-F@acme.invalid/x"):
             with self.subTest(url=url):
                 self.origin(url)
                 self.assertEqual(self.scan.remote_main(self.project), (None, "url-refused"))
@@ -1237,17 +1237,26 @@ class RemoteMainTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
 
         planted = {"GIT_DIR": "x", "GIT_WORK_TREE": "x", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.sshCommand",
-                   "GIT_CONFIG_VALUE_0": f"touch {self.marker}", "GIT_CONFIG_GLOBAL": "/x"}
+                   "GIT_CONFIG_VALUE_0": f"touch {self.marker}", "GIT_CONFIG_GLOBAL": "/x",
+                   "GIT_SSH_COMMAND": f"touch {self.marker}", "GIT_SSH": "/x", "GIT_PROXY_COMMAND": "/x",
+                   "GIT_EXEC_PATH": "/x", "GIT_ALLOW_PROTOCOL": "ext"}
         with mock.patch.dict(os.environ, planted), mock.patch.object(self.scan.subprocess, "run", side_effect=fake_run):
             result = self.scan.remote_main(self.project)
         self.assertEqual((result, len(seen)), (("abc", None), 2))
         for argv, kwargs in seen:
             self.assertEqual(kwargs["cwd"], "/")
             self.assertIn("safe.bareRepository=explicit", argv)
-            self.assertEqual({k for k in kwargs["env"] if k.startswith("GIT_CONFIG") or k in ("GIT_DIR", "GIT_WORK_TREE")}, set())
+            self.assertEqual({k for k in kwargs["env"] if k.startswith("GIT_")}, {"GIT_TERMINAL_PROMPT"})
             self.assertEqual(kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
             self.assertLessEqual(kwargs["timeout"], 30)
+        ls_remote = seen[1][0]
+        for flag in ("protocol.allow=never", "protocol.https.allow=always", "protocol.ssh.allow=always"):
+            self.assertIn(["-c", flag], [ls_remote[i:i + 2] for i in range(len(ls_remote) - 1)])
         self.assertFalse(self.marker.exists())
+
+    def test_https_origins_are_accepted_as_is_because_curl_is_the_transport(self):
+        self.assertTrue(self.scan.ORIGIN_URL.fullmatch("https://acme-notes.invalid/x.git"))
+        self.assertTrue(self.scan.ORIGIN_URL.fullmatch("https://-oX=y/z"))
 
 
 class UnscopedDueTests(unittest.TestCase):
@@ -1297,6 +1306,15 @@ class UnscopedDueTests(unittest.TestCase):
         self.project(suite)
         projects, err = self.due()
         self.assertEqual(projects, kept)
+        self.assertIn("retro-scan: refused suite: spans-repos\n", err)
+
+    def test_an_ancestor_over_an_undiscovered_repo_is_refused_as_spans_repos(self):
+        # residual: hidden folders, node_modules, .git files and repos deeper than BELOW_DEPTH are not counted
+        suite = self.base / "work" / "suite"
+        self.project(suite)
+        (suite / "libs" / "acme-shop" / ".git").mkdir(parents=True)
+        projects, err = self.due()
+        self.assertEqual(projects, [])
         self.assertIn("retro-scan: refused suite: spans-repos\n", err)
 
     def test_a_git_pointer_file_or_link_is_refused_and_a_real_repo_is_kept(self):

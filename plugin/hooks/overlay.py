@@ -82,6 +82,14 @@ def is_home_or_above(folder, home):
         return folder == home or folder in home.parents
 
 
+def is_below_home(folder, home):
+    """True when home is a folder above folder, compared by file identity. A folder that is gone is not below."""
+    try:
+        return any(os.path.samestat(os.stat(p), os.stat(home)) for p in Path(folder).parents)
+    except OSError:
+        return False
+
+
 def state_dir():
     default = Path.home() / ".software-factory"
     chosen = os.environ.get("SOFTWARE_FACTORY_HOME")

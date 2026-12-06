@@ -1322,8 +1322,9 @@ ORIGIN_URL = re.compile(  # https, ssh:// and git@host: only; an ssh host or use
 
 
 def git_env():
-    """The environment for git calls: no GIT_DIR, GIT_WORK_TREE or GIT_CONFIG* that could point git at planted config."""
-    kept = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE") and not k.startswith("GIT_CONFIG")}
+    """The environment for git calls: no GIT_* name at all (GIT_DIR, GIT_CONFIG*, GIT_SSH*, GIT_ALLOW_PROTOCOL...) that
+    could point git at planted config or commands."""
+    kept = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     return {**kept, "GIT_TERMINAL_PROMPT": "0"}
 
 
@@ -1339,8 +1340,8 @@ def remote_main(project):
     read from the project's own config file (no includes, no insteadOf) and must look like https or ssh; the project's
     other settings (uploadpack, sshCommand) are never loaded."""
     try:
-        url = git_outside_any_repo("config", "--file", f"{project}/.git/config", "--no-includes", "--get",
-                                   "remote.origin.url").stdout.strip()
+        url = git_outside_any_repo("config", "--file", f"{project}/.git/config", "--get",
+                                   "remote.origin.url").stdout.strip()  # --file never follows includes
         if not url:
             return None, "origin has no url"
         if not ORIGIN_URL.fullmatch(url):
@@ -1416,17 +1417,10 @@ def due_row(root, sessions):
     return ({"project": root, "sha": sha, "since": iso(since), "sessions": n} if n >= 2 else None), None
 
 
-def under_home(folder, home):
-    try:
-        return any(os.path.samestat(os.stat(p), os.stat(home)) for p in Path(folder).parents)
-    except OSError:
-        return False
-
-
 def refusal(root, home, roots):
     """The fixed word for why an unscoped run must not use this root, or None. The root must sit strictly inside home
     (anything else is "home-or-above"), hold a real .git folder with HEAD, and span no other repo below it."""
-    if overlay.is_home_or_above(Path(root), home) or not under_home(root, home):
+    if overlay.is_home_or_above(Path(root), home) or not overlay.is_below_home(root, home):
         return "home-or-above"
     git = Path(root) / ".git"
     try:
@@ -1435,7 +1429,8 @@ def refusal(root, home, roots):
         real_git_folder = False
     if not real_git_folder:
         return "git-not-a-folder"
-    # shortcut: a submodule's .git file is not counted; add it if a planted one ever matters
+    # shortcut: hidden folders, node_modules, .git files (submodules) and repos deeper than BELOW_DEPTH are not counted;
+    # add them if a planted one ever matters
     if any(r.startswith(root + os.sep) for r in roots) or factory_below(root, True):
         return "spans-repos"
     return None
