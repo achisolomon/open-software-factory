@@ -406,8 +406,9 @@ class SendTests(DigestTestCase):
         self.assertEqual(list((self.state / "approvals").glob("digest-send-*")), [], "the run files are removed")
 
     def test_a_file_planted_during_a_call_that_sent_keeps_the_marker_and_is_not_sent_again(self):
-        parent = self.state / "headless"
-        parent.mkdir()  # R3-02: the parent must exist already
+        outside = tempfile.TemporaryDirectory()  # the parent must exist and sit outside the state folder
+        self.addCleanup(outside.cleanup)
+        parent = Path(os.path.realpath(outside.name))
         patch = mock.patch.object(self.digest.overlay, "HEADLESS_PARENT", str(parent))
         patch.start()
         self.addCleanup(patch.stop)

@@ -460,6 +460,13 @@ class StoreTests(MeetingTestCase):
         self.kpi_store.mark_discussed(DAY, "alpha")
         self.assertEqual([p.stem for p in self.meet.unlisted_scans(self.state)], ["beta"])
 
+    def test_unlisted_scans_skips_now_folders_by_default_and_counts_them_with_include_now(self):  # RF-12, F-1
+        self.scan_file("alpha")
+        self.scan_file("acme-notes.now")
+        (self.state / "retros" / DAY / "_meeting").mkdir(parents=True)
+        self.assertEqual([p.stem for p in self.meet.unlisted_scans(self.state)], ["alpha"])
+        self.assertEqual([p.stem for p in self.meet.unlisted_scans(self.state, include_now=True)], ["acme-notes.now", "alpha"])
+
     def test_a_newer_schema_in_the_stream_is_refused_for_write(self):
         path = self.kpi_store.meetings_file()
         path.parent.mkdir(parents=True)

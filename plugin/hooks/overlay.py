@@ -138,24 +138,31 @@ def planted(folder, home):
 
 
 def check_headless_parent(parent):
-    """Refuse (one stderr line, OSError) a parent that is not an absolute, existing, non-link folder owned by this user.
-    The value can come from the environment of whoever started the launcher (R3-02), so it is checked at every use."""
+    """Refuse (one stderr line, OSError) a parent that is not an absolute, existing, non-link folder owned by this user,
+    or that is the state folder or inside it. The value can come from the environment of whoever started the launcher
+    (R3-02, and TMPDIR when HEADLESS_PARENT is None), so it is checked at every use. Returns the real path to use."""
     try:
         info = os.lstat(parent) if Path(parent).is_absolute() else None
     except OSError:
         info = None
-    if info is None or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-        print("retro: the headless parent is not an absolute, existing folder of this user (no link); refusing", file=sys.stderr)
+    if info is None or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or _inside_state(parent):
+        print("retro: the headless parent is not an absolute, existing folder of this user outside the state folder (no link); refusing",
+              file=sys.stderr)
         raise OSError(errno.EINVAL, "the headless parent is refused", str(parent))
+    return os.path.realpath(parent)
+
+
+def _inside_state(parent):
+    """True when parent is the state folder or inside it, compared by file identity on each ancestor."""
+    real = Path(os.path.realpath(parent))
+    return any(_same_folder(level, state_dir()) for level in (real, *real.parents))
 
 
 @contextmanager
 def headless_folder():
     """A fresh private (0700) working folder for one headless call, removed afterwards with rmdir only: rmtree is not
     safe against a link swapped in during the call. HeadlessFolderError if something is left in it."""
-    parent = HEADLESS_PARENT
-    if parent is not None:
-        check_headless_parent(parent)
+    parent = check_headless_parent(HEADLESS_PARENT if HEADLESS_PARENT is not None else tempfile.gettempdir())
     folder = tempfile.mkdtemp(prefix="sf-retro-", dir=parent)
     try:
         yield Path(folder)

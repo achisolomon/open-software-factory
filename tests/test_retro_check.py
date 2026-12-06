@@ -1019,6 +1019,19 @@ class CheckCliTests(unittest.TestCase):
         self.assertEqual([h["pattern"] for h in self.check("scrub", draft, "--day", "2026-11-14", code=1)["hits"]],
                          ["project name"])
 
+    def test_a_now_only_scan_does_not_free_the_project_name_so_minutes_naming_it_fail_the_scrub(self):  # RF-12
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "private-words.txt").write_text("Globex\n")
+        project = self.base / "claimed" / "globex"
+        (project / "docs" / "factory").mkdir(parents=True)
+        (project / "docs" / "factory" / "status.md").write_text("x")
+        scan = self.state / "retros" / "2026-11-14" / "globex.now" / "globex.now.json"
+        scan.parent.mkdir(parents=True)
+        scan.write_text(json.dumps({"project": str(project)}))
+        draft = self.base / "draft.md"
+        draft.write_text("Globex shipped late.\n")
+        self.check("scrub", draft, "--day", "2026-11-14", code=1)
+
     def test_a_day_scan_frees_the_name_of_a_known_factory_project_but_not_a_folder_without_status_md(self):  # #456
         self.state.mkdir(parents=True, exist_ok=True)
         (self.state / "retro-metrics.jsonl").write_text(

@@ -1508,6 +1508,15 @@ class MeetingLauncherTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
         return code, err.getvalue()
 
+    def test_day_scans_skips_now_folders_unless_asked_and_always_skips_meeting_folders(self):  # RF-12, F-1
+        self.put_scan("alpha", self.factory, day=TODAY)
+        self.put_now("acme-notes", self.factory)
+        self.put_scan("_meeting", self.factory, day=TODAY)
+        day_dir = self.state / "retros" / TODAY
+        names = lambda scans: [p.parent.name for p in scans]
+        self.assertEqual(names(self.daily.day_scans(day_dir)), ["alpha"])
+        self.assertEqual(names(self.daily.day_scans(day_dir, include_now=True)), ["acme-notes.now", "alpha"])
+
     def digest_steps(self):
         return [a[-1] for a in self.others if a[1].endswith("retro-digest")]
 
@@ -1515,7 +1524,7 @@ class MeetingLauncherTests(unittest.TestCase):
         self.assertIn("Bash", argv[argv.index("--disallowedTools") + 1:])
         self.assertIn("--strict-mcp-config", argv)
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
-        self.assertIn("--setting-sources", argv)
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "")  # no user, project or local settings load
         cwd = Path(kw["cwd"])
         self.assertTrue(cwd.name.startswith("sf-retro-"))
         self.assertEqual(Path(os.path.realpath(cwd.parent)), Path(os.path.realpath(parent)))
@@ -1542,6 +1551,8 @@ class MeetingLauncherTests(unittest.TestCase):
             self.assert_call_is_locked_down(argv, kw, parent)
         (lead, lead_kw), = [(c, kw) for c, kw in zip(self.calls, self.call_kwargs) if "--tools" not in c]
         self.assert_call_is_locked_down(lead, lead_kw, parent)
+        lead_denied = lead[lead.index("--disallowedTools") + 1:lead.index("--allowedTools")]  # same as the daily meeting lead
+        self.assertFalse({"Glob", "Grep"} & set(lead_denied))
         self.assertEqual(self.digest_steps(), ["build"])
         self.assertTrue((self.meeting(day=TODAY) / "minutes.md").is_file())
 
