@@ -82,6 +82,14 @@ def is_home_or_above(folder, home):
         return folder == home or folder in home.parents
 
 
+def is_below_home(folder, home):
+    """True when home is a folder above folder, compared by file identity. A folder that is gone is not below."""
+    try:
+        return any(os.path.samestat(os.stat(p), os.stat(home)) for p in Path(folder).parents)
+    except OSError:
+        return False
+
+
 # what a session loads from its folder or parents, and the entries that make git treat a folder as a repository
 PLANTED_NAMES = (".claude", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json", ".git", "HEAD")
 # Where headless working folders are made. None is the system temp folder. A folder under <CLAUDE_PLUGIN_DATA> was not

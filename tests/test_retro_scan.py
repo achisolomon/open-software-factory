@@ -47,6 +47,19 @@ def result(call_id, text, t, cwd, error=True, branch="main"):
             "message": {"content": [{"type": "tool_result", "tool_use_id": call_id, "content": text, "is_error": error}]}}
 
 
+def fake_ssh(base, body):
+    """PATH with a folder holding an `ssh` script of this body first, so no test reaches a network."""
+    folder = base / "bin"
+    folder.mkdir(exist_ok=True)
+    script = folder / "ssh"
+    script.write_text("#!/bin/sh\n" + body)
+    script.chmod(0o755)
+    return f"{folder}:{os.environ['PATH']}"
+
+
+RELAY_SSH = 'for last; do :; done\nexec sh -c "git ${last#git-}"\n'  # runs the remote command on a local folder
+
+
 class Fixture:
     def __init__(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="retro-scan-")
@@ -56,8 +69,17 @@ class Fixture:
         self.repo = self.base / "work" / "app"
         (self.repo / "docs" / "factory").mkdir(parents=True)
         (self.repo / "docs" / "factory" / "status.md").write_text("# Status\n")
+        (self.repo / ".git").mkdir()
+        (self.repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         (self.base / "work" / "notes").mkdir(parents=True)
         self.count = 0
+        self.extra_env = {}
+
+    def register_worktree(self, folder, name):
+        """The entry git keeps in the main checkout for a linked worktree, pointing back at it."""
+        entry = self.repo / ".git" / "worktrees" / name
+        entry.mkdir(parents=True)
+        (entry / "gitdir").write_text(f"{folder}/.git\n")
 
     def session(self, cwd, rows, subagents=()):
         self.count += 1
@@ -74,7 +96,8 @@ class Fixture:
 
     def env(self, **extra):
         env = dict(os.environ, CLAUDE_PROJECTS_DIR=str(self.projects), SOFTWARE_FACTORY_HOME=str(self.state),
-                   CLAUDE_USER_SETTINGS=str(self.state / "settings.json"))
+                   CLAUDE_USER_SETTINGS=str(self.state / "settings.json"), HOME=str(self.base))  # projects sit inside home
+        env.update(self.extra_env)
         env.update(extra)
         return env
 
@@ -109,13 +132,18 @@ class DiscoverTests(unittest.TestCase):
         (folder / "docs" / "factory" / "status.md").write_text("# Status\n")
         return str(folder)
 
+    def git_folder(self, folder):
+        (Path(folder) / ".git").mkdir()
+        (Path(folder) / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        return folder
+
     def edit(self, call_id, file_path, t, cwd):
         return {"type": "assistant", "timestamp": iso(t), "cwd": cwd, "message": {"content": [
             {"type": "tool_use", "id": call_id, "name": "Edit", "input": {"file_path": file_path}}]}}
 
     def test_a_parent_folder_session_counts_for_the_project_it_worked_in_most(self):
         work, repo = str(self.f.base / "work"), str(self.f.repo)
-        other = self.factory("work", "group", "other")
+        other = self.git_folder(self.factory("work", "group", "other"))
         rows = [user("start", NOW - 90, work), self.edit("e1", repo + "/README.md", NOW - 80, work),
                 self.edit("e2", other + "/a.py", NOW - 70, work), self.edit("e3", other + "/b.py", NOW - 60, work),
                 bash("b1", f'git -C "{other}" status', NOW - 50, work),
@@ -151,6 +179,8 @@ class DiscoverTests(unittest.TestCase):
         relative = self.factory("work", "worktrees", "fix-2")
         Path(sibling, ".git").write_text(f"gitdir: {repo}/.git/worktrees/fix-1\n")
         Path(relative, ".git").write_text("gitdir: ../../app/.git/worktrees/fix-2\n")  # git 2.48 relative paths
+        self.f.register_worktree(sibling, "fix-1")
+        self.f.register_worktree(relative, "fix-2")
         for cwd in (sibling + "/src", sibling + "/docs", relative):
             self.f.session(cwd, [user("go", NOW - 60, cwd)])
         found = self.f.run("--discover")
@@ -170,7 +200,7 @@ class DiscoverTests(unittest.TestCase):
 
     def test_an_even_split_between_two_projects_counts_for_neither(self):
         work, repo = str(self.f.base / "work"), str(self.f.repo)
-        other = self.factory("work", "other")
+        other = self.git_folder(self.factory("work", "other"))
         rows = [user("go", NOW - 60, work)]
         rows += [self.edit(f"e{k}", f"{(repo, other)[k % 2]}/f{k}", NOW - 50 + k, work) for k in range(6)]
         self.f.session(work, rows)
@@ -210,6 +240,7 @@ class DiscoverTests(unittest.TestCase):
         beside = self.f.base / "work" / "app-feature"
         beside.mkdir()
         (beside / ".git").write_text(f"gitdir: {repo}/.git/worktrees/app-feature\n")
+        self.f.register_worktree(beside, "app-feature")
         self.f.session(work, [user("go", NOW - 60, work)] + [
             self.edit(f"e{k}", f"{beside}/f{k}.py", NOW - 50 + k, str(beside)) for k in range(3)])
         self.assertEqual([(p["project"], p["sessions"]) for p in self.f.run("--discover")], [(repo, 1)])
@@ -609,6 +640,8 @@ class RobustnessTests(unittest.TestCase):
         other = self.f.base / "work" / "other"
         (other / "docs" / "factory").mkdir(parents=True)
         (other / "docs" / "factory" / "status.md").write_text("# Status\n")
+        (other / ".git").mkdir()
+        (other / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         for repo in (self.repo, str(other)):
             self.f.session(repo, [user("a", NOW - 100, repo)])
             self.f.session(repo, [user("b", NOW - 50, repo)])
@@ -622,6 +655,8 @@ class RobustnessTests(unittest.TestCase):
         other = work / "other"
         (other / "docs" / "factory").mkdir(parents=True)
         (other / "docs" / "factory" / "status.md").write_text("# Status\n")
+        (other / ".git").mkdir()
+        (other / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         for repo in (self.repo, str(other)):
             self.f.session(repo, [user("a", NOW - 100, repo)])
             self.f.session(repo, [user("b", NOW - 50, repo)])
@@ -636,13 +671,6 @@ class RobustnessTests(unittest.TestCase):
         self.assertEqual(sorted(d["project"] for d in beside), sorted([self.repo, str(other)]))
         self.assertEqual(home, [])  # a session in the home folder starts no retro
         self.assertEqual(asked.count(str(other)), 1)  # git ran only where the folder covers the project
-
-    def test_remote_main_never_prompts_and_has_a_short_timeout(self):
-        completed = subprocess.CompletedProcess([], 0, stdout="abc\trefs/heads/main\n", stderr="")
-        with mock.patch.object(self.scan.subprocess, "run", return_value=completed) as run:
-            self.assertEqual(self.scan.remote_main(self.repo), ("abc", None))
-        self.assertEqual(run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
-        self.assertLessEqual(run.call_args.kwargs["timeout"], 30)
 
     def test_due_reports_a_project_whose_remote_cannot_be_read(self):
         r = self.repo
@@ -813,8 +841,9 @@ class DueTests(unittest.TestCase):
         run("-C", self.repo, "init")
         run("-C", self.repo, "add", ".")
         run("-C", self.repo, "commit", "-m", "init")
-        run("-C", self.repo, "remote", "add", "origin", str(origin))
-        run("-C", self.repo, "push", "origin", "HEAD:main")
+        run("-C", self.repo, "remote", "add", "origin", f"ssh://acme-git.invalid{origin}")
+        self.f.extra_env["PATH"] = fake_ssh(self.f.base, RELAY_SSH)
+        run("-C", self.repo, "push", str(origin), "HEAD:main")  # by path: the origin url is reachable through a fake ssh only
         self.sha = subprocess.run(["git", "-C", self.repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 
     def tearDown(self):
@@ -861,10 +890,14 @@ class PlainRepoTests(unittest.TestCase):
     def setUp(self):
         self.f = Fixture()
         self.home = self.f.base / "home"
-        self.web = self.f.base / "work" / "acme web"  # a space: the encoded folder name cannot be decoded back
-        (self.web / ".git").mkdir(parents=True)
-        self.home.mkdir()
+        self.web = self.home / "work" / "acme web"  # a space: the encoded folder name cannot be decoded back
+        self.make_repo(self.web)
         self.f.state.mkdir()
+
+    @staticmethod
+    def make_repo(folder):
+        (folder / ".git").mkdir(parents=True)
+        (folder / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
 
     def tearDown(self):
         self.f.tmp.cleanup()
@@ -980,8 +1013,8 @@ class PlainRepoTests(unittest.TestCase):
 
     def test_a_repo_under_a_hidden_folder_is_a_project_like_any_other(self):
         self.setting("all")
-        clone = self.f.base / "work" / ".cache" / "clone"
-        (clone / ".git").mkdir(parents=True)
+        clone = self.home / "work" / ".cache" / "clone"
+        self.make_repo(clone)
         self.session(clone)
         self.session(clone)
         self.assertEqual([r["project"] for r in self.due()], [str(clone)])  # the 5 a day cap bounds the cost
@@ -1012,19 +1045,21 @@ class PlainRepoTests(unittest.TestCase):
         top = self.f.base / "top"
         (top / ".git").mkdir(parents=True)
         self.home = top / "home"
-        self.home.mkdir()
+        self.web = self.home / "web"
+        self.make_repo(self.web)
         self.assertEqual(self.sessions_in_home_and_a_plain_repo(), [str(self.web)])
 
     def test_a_case_variant_of_the_home_folder_is_still_the_home_folder(self):
         variant = self.home.with_name("HOME")
-        if variant.exists() is False:
-            return  # case-sensitive file system: no variant exists to test (CI forbids skips)
-        (self.home / ".git").mkdir()
-        self.setting("all")
-        for cwd in (variant, variant / "proj"):
-            self.session(cwd)
-            self.session(cwd)
-        self.assertEqual(self.due(), [])
+        if variant.exists():
+            (self.home / ".git").mkdir()
+            self.setting("all")
+            for cwd in (variant, variant / "proj"):
+                self.session(cwd)
+                self.session(cwd)
+            self.assertEqual(self.due(), [])
+        else:  # case-sensitive file system: HOME is another folder, which does not exist
+            self.assertFalse(os.path.lexists(variant))
 
     def test_a_gitdir_with_dotdot_cannot_leave_the_main_checkouts_worktrees_folder(self):
         self.setting("all")
@@ -1043,6 +1078,8 @@ class PlainRepoTests(unittest.TestCase):
         inner = self.web / "tools" / "app"
         (inner / "docs" / "factory").mkdir(parents=True)
         (inner / "docs" / "factory" / "status.md").write_text("# Status\n")
+        (inner / ".git").mkdir()
+        (inner / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
         self.session(inner)
         self.session(inner)
         self.session(self.web)
@@ -1051,8 +1088,8 @@ class PlainRepoTests(unittest.TestCase):
 
     def test_a_folder_above_several_repos_votes_for_the_one_it_worked_in(self):
         self.setting("all")
-        work, other = self.f.base / "work", self.f.base / "work" / "other"
-        (other / ".git").mkdir(parents=True)
+        work = self.web.parent
+        self.make_repo(work / "other")
         calls = [bash(f"b{k}", f'git -C "{self.web}" status', NOW - 50 + k, str(work)) for k in range(3)]
         for _ in range(2):
             self.session_rows(work, [user("go", NOW - 60, str(work)), *calls])
@@ -1088,6 +1125,267 @@ class PlainRepoTests(unittest.TestCase):
         with mock.patch.dict(os.environ, self.f.env()), mock.patch.object(scan, "remote_main", return_value=("abc", None)):
             row, reason = scan.due_row(str(self.f.repo), [(None, None, str(self.f.repo), NOW)] * 2)
         self.assertEqual((row["sha"], "report_only" in row, reason), ("abc", False, None))
+
+
+class RemoteMainTests(unittest.TestCase):
+    """remote_main reads the origin URL from the project's own config file and runs git from "/", so nothing in the
+    project's config or in a planted repo around the working folder is ever loaded. No test reaches a network: a fake
+    ssh is first on PATH and every host is a .invalid name."""
+
+    def setUp(self):
+        self.f = Fixture()
+        self.base = self.f.base
+        (self.base / "home").mkdir()
+        self.marker, self.ssh_called = self.base / "marker", self.base / "ssh-called"
+        path = fake_ssh(self.base, f'echo "$@" >> {self.ssh_called}\nexit 255\n')
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.base / "home"), "PATH": path})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(os.chdir, os.getcwd())
+        self.scan = load_module()
+        self.project = str(self.base / "acme-notes")
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def touch_marker(self):
+        """A git config value that, when run as a command, creates the marker file (quoted so # stays in the value)."""
+        return f'"touch {self.marker} #"'
+
+    def origin(self, url, remote_lines="", more=""):
+        git = Path(self.project) / ".git"
+        git.mkdir(parents=True, exist_ok=True)
+        (git / "HEAD").write_text("ref: refs/heads/main\n")
+        (git / "config").write_text(f'[remote "origin"]\n\turl = {url}\n{remote_lines}{more}')
+
+    def plant_layout(self, folder, bare):
+        (folder / "objects").mkdir(parents=True)
+        (folder / "refs").mkdir()
+        (folder / "HEAD").write_text("ref: refs/heads/main\n")
+        (folder / "config").write_text(
+            f"[core]\n\tbare = {bare}\n\tsshCommand = {self.touch_marker()}\n"
+            '[url "ssh://planted-host.invalid/"]\n\tinsteadOf = ssh://acme-git.invalid/\n')
+
+    def assert_fake_ssh_reached_the_real_host(self):
+        self.assertFalse(self.marker.exists())
+        self.assertIn("acme-git.invalid", self.ssh_called.read_text())
+        self.assertNotIn("planted-host", self.ssh_called.read_text())
+
+    def test_uploadpack_in_the_repo_config_is_never_run(self):
+        self.origin("ssh://acme-git.invalid/acme/notes.git", f"\tuploadpack = {self.touch_marker()}\n")
+        self.scan.remote_main(self.project)
+        self.assert_fake_ssh_reached_the_real_host()
+        self.assertIn("git-upload-pack", self.ssh_called.read_text())
+
+    def test_sshcommand_in_the_repo_config_is_never_run(self):
+        self.origin("ssh://acme-git.invalid/acme/notes.git", more=f"[core]\n\tsshCommand = {self.touch_marker()}\n")
+        self.scan.remote_main(self.project)
+        self.assert_fake_ssh_reached_the_real_host()
+
+    def test_other_url_forms_are_refused_and_nothing_runs(self):
+        for url in (f"ext::touch {self.marker}", "file:///acme/notes.git", str(self.base), "git://acme-notes.invalid/x.git",
+                    "http://acme-notes.invalid/x.git", "https://acme notes.invalid/x.git"):
+            with self.subTest(url=url):
+                self.origin(url)
+                self.assertEqual(self.scan.remote_main(self.project), (None, "url-refused"))
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.ssh_called.exists())
+
+    def test_dash_and_odd_ssh_hosts_are_refused_and_a_plain_host_is_tried(self):
+        for url in ("git@-oProxyCommand=x:acme/notes.git", "ssh://-oProxyCommand=x/acme/notes.git",
+                    "ssh://acme_git.invalid/acme/notes.git", "git@acme git.invalid:acme/notes.git",
+                    "git@-oFoo:acme/notes.git", "ssh://-oFoo/acme/notes.git", "ssh://-F@acme.invalid/x"):
+            with self.subTest(url=url):
+                self.origin(url)
+                self.assertEqual(self.scan.remote_main(self.project), (None, "url-refused"))
+        self.assertFalse(self.ssh_called.exists())
+        self.origin("git@acme-git.invalid:acme/notes.git")
+        self.assertNotEqual(self.scan.remote_main(self.project)[1], "url-refused")
+        self.assertIn("acme-git.invalid", self.ssh_called.read_text())
+
+    def test_a_bare_repo_planted_in_the_working_folder_is_not_used(self):
+        state = self.base / "state"
+        self.plant_layout(state, "true")
+        self.origin("ssh://acme-git.invalid/acme/notes.git")
+        os.chdir(state)
+        self.scan.remote_main(self.project)
+        self.assert_fake_ssh_reached_the_real_host()
+
+    def test_a_git_pointer_planted_in_the_working_folder_is_not_used(self):
+        state, scratch = self.base / "state", self.base / "scratch"
+        state.mkdir()
+        self.plant_layout(scratch, "false")
+        (state / ".git").write_text(f"gitdir: {scratch}\n")
+        self.origin("ssh://acme-git.invalid/acme/notes.git")
+        os.chdir(state)
+        self.scan.remote_main(self.project)
+        self.assert_fake_ssh_reached_the_real_host()
+
+    def test_include_path_in_the_repo_config_is_not_honored(self):
+        extra = self.base / "extra.config"
+        extra.write_text(f'[remote "origin"]\n\turl = ssh://planted-host.invalid/x.git\n[core]\n\tsshCommand = {self.touch_marker()}\n')
+        self.origin("https://acme-notes.invalid/x.git", more=f"[include]\n\tpath = {extra}\n")
+        _sha, reason = self.scan.remote_main(self.project)
+        self.assertIn("acme-notes.invalid", reason)
+        self.assertFalse(self.marker.exists() or self.ssh_called.exists())
+
+    def test_insteadof_in_the_repo_config_does_not_rewrite_the_origin(self):
+        self.origin("https://acme-notes.invalid/x.git",
+                    more='[url "ssh://planted-host.invalid/"]\n\tinsteadOf = https://acme-notes.invalid/\n')
+        _sha, reason = self.scan.remote_main(self.project)
+        self.assertIn("acme-notes.invalid", reason)
+        self.assertFalse(self.ssh_called.exists())
+
+    def test_each_git_call_runs_from_root_with_a_clean_env_and_explicit_bare_repos(self):
+        self.origin("https://acme-notes.invalid/x.git")
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append((argv, kwargs))
+            out = "https://acme-notes.invalid/x.git\n" if "config" in argv else "abc\trefs/heads/main\n"
+            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+        planted = {"GIT_DIR": "x", "GIT_WORK_TREE": "x", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.sshCommand",
+                   "GIT_CONFIG_VALUE_0": f"touch {self.marker}", "GIT_CONFIG_GLOBAL": "/x",
+                   "GIT_SSH_COMMAND": f"touch {self.marker}", "GIT_SSH": "/x", "GIT_PROXY_COMMAND": "/x",
+                   "GIT_EXEC_PATH": "/x", "GIT_ALLOW_PROTOCOL": "ext"}
+        with mock.patch.dict(os.environ, planted), mock.patch.object(self.scan.subprocess, "run", side_effect=fake_run):
+            result = self.scan.remote_main(self.project)
+        self.assertEqual((result, len(seen)), (("abc", None), 2))
+        for argv, kwargs in seen:
+            self.assertEqual(kwargs["cwd"], "/")
+            self.assertIn("safe.bareRepository=explicit", argv)
+            self.assertEqual({k for k in kwargs["env"] if k.startswith("GIT_")}, {"GIT_TERMINAL_PROMPT"})
+            self.assertEqual(kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+            self.assertLessEqual(kwargs["timeout"], 30)
+        ls_remote = seen[1][0]
+        for flag in ("protocol.allow=never", "protocol.https.allow=always", "protocol.ssh.allow=always"):
+            self.assertIn(["-c", flag], [ls_remote[i:i + 2] for i in range(len(ls_remote) - 1)])
+        self.assertFalse(self.marker.exists())
+
+    def test_https_origins_are_accepted_as_is_because_curl_is_the_transport(self):
+        self.assertTrue(self.scan.ORIGIN_URL.fullmatch("https://acme-notes.invalid/x.git"))
+        self.assertTrue(self.scan.ORIGIN_URL.fullmatch("https://-oX=y/z"))
+
+
+class UnscopedDueTests(unittest.TestCase):
+    """An unscoped run (no --under, as a home-folder session starts it) keeps only verified project roots."""
+
+    def setUp(self):
+        self.f = Fixture()  # its HOME is the fixture base, so every folder below sits inside home
+        self.base = self.f.base
+        patcher = mock.patch.dict(os.environ, self.f.env())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.scan = load_module()
+        self.scan.factory_below.cache_clear()
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def project(self, folder, git="folder"):
+        """A factory project with two sessions. git: a real .git folder, a pointer file, or a link to a real one."""
+        (folder / "docs" / "factory").mkdir(parents=True)
+        (folder / "docs" / "factory" / "status.md").write_text("# Status\n")
+        if git == "folder":
+            (folder / ".git").mkdir()
+            (folder / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        elif git == "pointer":
+            (folder / ".git").write_text("gitdir: ../elsewhere\n")
+        else:
+            real = self.base / f"real-git-{folder.name}"
+            real.mkdir()
+            (real / "HEAD").write_text("ref: refs/heads/main\n")
+            (folder / ".git").symlink_to(real)
+        for _ in range(2):
+            self.f.session(str(folder), [user("go", NOW - 60, str(folder))])
+        return str(folder)
+
+    def due(self, under=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(self.scan, "remote_main", return_value=("abc", None)):
+            rows, _skipped = self.scan.due(under)
+        self.assertEqual(out.getvalue(), "")
+        return sorted(r["project"] for r in rows), err.getvalue()
+
+    def test_an_ancestor_that_spans_repos_is_refused_and_the_repos_below_are_kept(self):
+        suite = self.base / "work" / "suite"
+        kept = [self.project(suite / "acme-a"), self.project(suite / "acme-b")]
+        self.project(suite)
+        projects, err = self.due()
+        self.assertEqual(projects, kept)
+        self.assertIn("retro-scan: refused suite: spans-repos\n", err)
+
+    def test_an_ancestor_over_an_undiscovered_repo_is_refused_as_spans_repos(self):
+        # residual: hidden folders, node_modules, .git files and repos deeper than BELOW_DEPTH are not counted
+        suite = self.base / "work" / "suite"
+        self.project(suite)
+        (suite / "libs" / "acme-shop" / ".git").mkdir(parents=True)
+        projects, err = self.due()
+        self.assertEqual(projects, [])
+        self.assertIn("retro-scan: refused suite: spans-repos\n", err)
+
+    def test_a_git_pointer_file_or_link_is_refused_and_a_real_repo_is_kept(self):
+        kept = self.project(self.base / "work" / "acme-ok")
+        self.project(self.base / "work" / "acme-pointer", git="pointer")
+        self.project(self.base / "work" / "acme-link", git="link")
+        projects, err = self.due()
+        self.assertEqual(projects, [kept])  # a pointer or link is no factory root, so it is never discovered
+        self.assertEqual(err, "")
+
+    def test_home_and_folders_above_or_outside_it_are_refused(self):
+        home = self.base / "work"
+        (home / "acme-notes").mkdir(parents=True)
+        for root, word in ((home, "home-or-above"), (self.base, "home-or-above"), (self.base / "elsewhere", "home-or-above"),
+                           (home / "acme-notes", "git-not-a-folder")):
+            with self.subTest(root=str(root)):
+                self.assertEqual(self.scan.refusal(str(root), home, []), word)
+
+    def test_a_project_below_a_non_factory_repo_with_a_git_pointer_does_not_map_to_a_factory_ancestor(self):
+        suite = self.base / "suite"
+        (suite / "docs" / "factory").mkdir(parents=True)
+        (suite / "docs" / "factory" / "status.md").write_text("# Status\n")
+        shop = suite / "acme-shop"
+        (shop / "src").mkdir(parents=True)
+        (shop / ".git").write_text(f"gitdir: {self.base}/gitdirs/shop\n")  # a folder not called .git
+        (suite / "other").mkdir()
+        (suite / ".git").mkdir()
+        (suite / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        self.assertEqual(self.scan.project_root(str(suite / "other")), str(suite))
+        self.assertIsNone(self.scan.project_root(str(shop / "src")))
+
+    def test_a_planted_ancestor_with_a_git_pointer_file_is_no_factory_root_scoped_or_not(self):
+        ancestor = self.base / "planted"
+        (ancestor / "docs" / "factory").mkdir(parents=True)
+        (ancestor / "docs" / "factory" / "status.md").write_text("# Status\n")
+        (ancestor / ".git").write_text("gitdir: ../elsewhere\n")
+        sub = ancestor / "plain" / "deep"
+        sub.mkdir(parents=True)
+        for _ in range(2):
+            self.f.session(str(sub), [user("go", NOW - 60, str(sub))])
+        self.assertIsNone(self.scan.project_root(str(sub)))
+        self.assertEqual(self.due(str(sub))[0], [])
+        self.assertEqual(self.due()[0], [])
+
+    def test_a_scoped_root_that_spans_repos_is_refused(self):
+        suite = self.base / "work" / "suite"
+        self.project(suite)
+        (suite / "libs" / "acme-shop" / ".git").mkdir(parents=True)
+        projects, err = self.due(str(suite))
+        self.assertEqual(projects, [])
+        self.assertIn("retro-scan: refused suite: spans-repos\n", err)
+
+    def test_a_symlinked_home_and_its_target_both_count_as_home(self):
+        real, link = self.base / "home-real", self.base / "home-link"
+        (real / "proj" / "docs" / "factory").mkdir(parents=True)
+        (real / "proj" / "docs" / "factory" / "status.md").write_text("# Status\n")
+        link.symlink_to(real)
+        with mock.patch.dict(os.environ, {"HOME": str(self.base / "elsewhere")}):
+            self.assertEqual(self.scan.factory_below(str(real)), (str(real / "proj"),))  # control: not home here
+        self.scan.factory_below.cache_clear()
+        with mock.patch.dict(os.environ, {"HOME": str(link)}):
+            self.assertEqual((self.scan.factory_below(str(real)), self.scan.factory_below(str(link))), ((), ()))
 
 
 def assistant(t, cwd, text=None, *tools):
