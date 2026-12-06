@@ -88,6 +88,14 @@ class DigestError(Exception):
     pass
 
 
+class SentThenFlagged(DigestError):
+    """The connector sent the mail, then the working-folder check failed (word: cwd-planted-after or cwd-not-empty).
+    The day stays claimed so the next run does not send it again."""
+
+
+FLAGGED_EXIT = 3  # `send` exit code for SentThenFlagged; retro-daily shows the run as failed on it
+
+
 def log(state, message):
     overlay.append_text_safe(state / "retro.log", f"retro-digest: {message}\n")
 
@@ -425,32 +433,42 @@ def deliver(subject, recipients, plain, page):
     # The prompt goes in on stdin: --disallowedTools takes every word after it, and a large body would hit the argv limit.
     # Locked down like the meeting calls (#467, S-1): the settings switch is the one retro-daily uses, no prompts, the env
     # of retro-daily, and a fresh private folder as cwd, checked for planted settings, memory and MCP files before and
-    # after the call. The MCP flags stay open: the send is a connector.
-    argv = ["claude", "-p", "--model", SEND_MODEL, "--output-format", "json", "--plugin-dir", str(plugin_root),
+    # after the call. The MCP flags stay open: the send is a connector. Spike on Claude Code 2.1.316 (folder holding a
+    # .mcp.json, and its parent too): with the default settings sources both load; with `--setting-sources ""` neither
+    # does, while the Gmail connector, its send tool and this plugin (so the guard hook) stay. `--strict-mcp-config`
+    # without `--mcp-config` drops the connector, so the call cannot send: do not add it.
+    argv =["claude", "-p", "--model", SEND_MODEL, "--output-format", "json", "--plugin-dir", str(plugin_root),
             "--permission-mode", "dontAsk", "--setting-sources", daily.SETTING_SOURCES,
             "--allowedTools", gmail_send_guard.SEND_TOOL, "--disallowedTools", *SEND_DENIED_TOOLS]
     prompt = SEND_PROMPT + json.dumps({"to": recipients, **fields}, ensure_ascii=False)
+    run = folder_word = None
     try:
         try:
             with overlay.headless_folder() as folder:
                 if overlay.planted(folder, Path.home()):
                     raise DigestError("cwd-planted")
                 env = {**daily.agent_env(folder), gmail_send_guard.MARKER_ENV: run_id}
-                run = subprocess.run(argv, input=prompt, capture_output=True, text=True, timeout=SEND_TIMEOUT,
-                                     env=env, cwd=str(folder))
+                try:
+                    run = subprocess.run(argv, input=prompt, capture_output=True, text=True, timeout=SEND_TIMEOUT,
+                                         env=env, cwd=str(folder))
+                except subprocess.TimeoutExpired:
+                    raise DigestError("timeout") from None
+                except OSError:
+                    raise DigestError("no-claude") from None
                 if overlay.planted(folder, Path.home()):
-                    raise DigestError("cwd-planted-after")
-        except subprocess.TimeoutExpired:
-            raise DigestError("timeout") from None
+                    folder_word = "cwd-planted-after"
         except overlay.HeadlessFolderError:
-            raise DigestError("cwd-not-empty") from None
-        except OSError:
-            raise DigestError("no-claude") from None
+            folder_word = folder_word or "cwd-not-empty"
+        # The folder checks run after the connector may have sent, so read the verdict before raising them.
+        if run is None:
+            raise DigestError(folder_word or "cwd-not-empty")
         lines = read_verdict(verdict)
         if lines[:1] != ["allowed"]:
-            raise DigestError(lines[0] if lines else "no-answer-from-the-guard")
+            raise DigestError(folder_word or (lines[0] if lines else "no-answer-from-the-guard"))
         if run.returncode != 0 or "sent" not in lines:
-            raise DigestError("not-sent")
+            raise DigestError(folder_word or "not-sent")
+        if folder_word:
+            raise SentThenFlagged(folder_word)
         try:
             return json.loads(run.stdout).get("usage", {})
         except ValueError:
@@ -534,6 +552,9 @@ def cmd_send(state, now):
         return 0
     try:
         usage = deliver(f"Retro digest {snap['day']}", recipients, plain, page)
+    except SentThenFlagged as err:  # the mail went out: keep the marker so the next run does not send it again
+        log(state, f"sent, then {err}")
+        return FLAGGED_EXIT
     except Exception as err:  # any fault: the marker goes so a later run can try again, and the digest is kept
         (folder / "sent.json").unlink(missing_ok=True)
         reason = str(err) if isinstance(err, DigestError) else type(err).__name__

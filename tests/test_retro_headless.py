@@ -213,7 +213,7 @@ class MainEndToEndTests(HeadlessBase):
         for patch in (mock.patch.object(sys, "argv", ["retro-daily"]),
                       mock.patch.object(self.daily, "scan_due", return_value=([{"project": str(self.project)}], None)),
                       mock.patch.object(self.daily, "scan_project", side_effect=self.write_scan),
-                      mock.patch.object(self.daily, "store_kpis"), mock.patch.object(self.daily, "run_digest"),
+                      mock.patch.object(self.daily, "store_kpis"), mock.patch.object(self.daily, "run_digest", return_value=None),
                       mock.patch.object(self.daily.subprocess, "run", side_effect=self.fake_run)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -499,6 +499,27 @@ class DigestMailCallTests(unittest.TestCase):
         self.assertEqual(self.word(), "cwd-not-empty")
         (left,) = self.parent.iterdir()
         self.assertEqual([p.name for p in left.iterdir()], ["left.txt"])
+
+    def test_a_folder_that_cannot_be_made_is_not_reported_as_a_missing_claude(self):
+        link = self.base / "link"
+        link.symlink_to(self.parent)
+        with mock.patch.object(self.digest.overlay, "HEADLESS_PARENT", str(link)):
+            with self.assertRaises(OSError) as caught:
+                self.deliver()
+        self.assertNotIsInstance(caught.exception, self.digest.DigestError)
+        self.assertEqual(self.calls, [])
+
+    def test_a_file_planted_during_a_call_that_sent_is_flagged_not_failed(self):
+        self.during = lambda cwd: plant(self.parent, ".mcp.json")
+        with self.assertRaises(self.digest.SentThenFlagged) as caught:
+            self.deliver()
+        self.assertEqual(str(caught.exception), "cwd-planted-after")
+
+    def test_a_file_left_in_the_folder_after_a_call_that_sent_is_flagged_as_cwd_not_empty(self):
+        self.during = lambda cwd: (cwd / "left.txt").write_text("x")
+        with self.assertRaises(self.digest.SentThenFlagged) as caught:
+            self.deliver()
+        self.assertEqual(str(caught.exception), "cwd-not-empty")
 
     def test_the_settings_switch_is_the_one_the_meeting_calls_use_and_mcp_stays_open(self):
         self.deliver()

@@ -391,16 +391,20 @@ def run_project(root, state, run_dir, project, slug, log):
 
 def run_digest(root, log):
     """Build and send the day's digest after the last project. A failure puts one line in the log and nothing else:
-    the retro run's own result never depends on the mail (RT-010)."""
+    the retro run's own result never depends on the mail (RT-010). One exception: a mail sent while a settings, memory or
+    MCP file was planted in its working folder (send exit 3) returns the word digest-cwd-planted, so the run shows as failed."""
     try:
         for sub in ("build", "send"):
             with open_log(log) as out:
                 run = subprocess.run([sys.executable, str(root / "scripts" / "retro-digest"), sub],
                                      stdout=out, stderr=subprocess.STDOUT, timeout=SCAN_TIMEOUT)
+            if sub == "send" and run.returncode == 3:  # retro-digest FLAGGED_EXIT
+                return "digest-cwd-planted"
             if run.returncode:
                 raise RuntimeError(f"exit {run.returncode}")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as err:
         log_line(log, f"digest {sub} failed: {type(err).__name__}")
+    return None
 
 
 def load_script(root, name):
@@ -729,9 +733,9 @@ def main():
     folders = {d["project"]: project_folder(day_dir, d, slugs[d["project"]]) for d in due}
     results = [(d, run_project(root, state, folders[d["project"]], d, slugs[d["project"]], log)) for d in due]
     meeting_word = run_meeting(root, state, today, log)
-    run_digest(root, log)
+    digest_word = run_digest(root, log)
     failures = [f"{word} {slugs[d['project']]}" for d, word in results if word]
-    failures += [meeting_word] if meeting_word else []
+    failures += [w for w in (meeting_word, digest_word) if w]
     if failures:
         return fail(state, failures)
     (state / "retro-failed").unlink(missing_ok=True)
