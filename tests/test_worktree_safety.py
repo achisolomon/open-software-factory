@@ -196,7 +196,8 @@ class UnreadableGitStateTests(WorktreeFixture):
         shutil.rmtree(self.repo / ".git" / "worktrees")
         reason = worktree_safety.worktree_dirty(wt)
         self.assertTrue(reason.startswith("git rev-parse failed"), reason)
-        self.assertIn("not a git repository", reason)
+        # git's own text differs by version ("not a git repository" or "gitfile does not point to a valid repository").
+        self.assertIn("git rev-parse failed: fatal:", reason)
         self.assertNotIn("\n", reason)
 
     def test_failing_status_with_empty_output_is_not_read_as_clean(self):
