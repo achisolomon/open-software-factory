@@ -1111,6 +1111,7 @@ class RetroScheduleTests(unittest.TestCase):
 
 
 MEETING_DAY = "2026-12-05"
+TODAY = datetime.date.today().isoformat()
 GOOD_REPLY = json.dumps({"view": "Questions fell.", "issue": "Briefs miss the facts file.", "kept": [],
                          "improvement": {"text": "Name the facts file in every brief.", "kpi": "questions", "expected": "down"}})
 MINUTES = "## What was discussed\nThe developer saw fewer questions.\n## What issues were found\n1. Briefs miss the facts file.\n"
@@ -1481,6 +1482,156 @@ class MeetingLauncherTests(unittest.TestCase):
     def test_the_output_cap_is_set_for_a_meeting_call_only(self):
         self.assertEqual(self.daily.agent_env("/w/run", 1000)["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1000")
         self.assertNotIn("CLAUDE_CODE_MAX_OUTPUT_TOKENS", self.daily.agent_env("/w/run"))
+
+    # ---- RF-12: retro-daily --meeting ----
+
+    def put_now(self, name, project):
+        self.put_scan(f"{name}.now", project, day=TODAY)
+
+    def on_demand(self, *flags, env=None):
+        """Run main() as `retro-daily --meeting`. Returns (exit code, stderr). Stdout must stay empty."""
+        self.others = []
+
+        def run(argv, **kw):
+            if argv[0] != "claude":
+                self.others.append(argv)
+            return self.fake_run(argv, **kw)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(self.daily.subprocess, "run", side_effect=run), \
+                mock.patch.object(self.daily, "plugin_root", return_value=ROOT), \
+                mock.patch.object(self.daily.sys, "argv", ["retro-daily", "--meeting", *flags]), \
+                mock.patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            if not env:
+                os.environ.pop("RETRO_HEADLESS", None)
+            code = self.daily.main()
+        self.assertEqual(out.getvalue(), "")
+        return code, err.getvalue()
+
+    def test_day_scans_skips_now_folders_unless_asked_and_always_skips_meeting_folders(self):  # RF-12, F-1
+        self.put_scan("alpha", self.factory, day=TODAY)
+        self.put_now("acme-notes", self.factory)
+        self.put_scan("_meeting", self.factory, day=TODAY)
+        day_dir = self.state / "retros" / TODAY
+        names = lambda scans: [p.parent.name for p in scans]
+        self.assertEqual(names(self.daily.day_scans(day_dir)), ["alpha"])
+        self.assertEqual(names(self.daily.day_scans(day_dir, include_now=True)), ["acme-notes.now", "alpha"])
+
+    def digest_steps(self):
+        return [a[-1] for a in self.others if a[1].endswith("retro-digest")]
+
+    def assert_call_is_locked_down(self, argv, kw, parent):
+        self.assertIn("Bash", argv[argv.index("--disallowedTools") + 1:])
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "")  # no user, project or local settings load
+        cwd = Path(kw["cwd"])
+        self.assertTrue(cwd.name.startswith("sf-retro-"))
+        self.assertEqual(Path(os.path.realpath(cwd.parent)), Path(os.path.realpath(parent)))
+        self.assertNotIn(self.state, cwd.parents)
+        self.assertEqual(kw["env"]["RETRO_HEADLESS"], "1")
+
+    def test_a_meeting_on_demand_covers_both_now_scans_with_replies_from_stdout_and_builds_the_digest_only(self):  # RF-12
+        self.put_now("acme-notes", self.factory)
+        self.put_now("acme-shop", self.factory)
+        parent = self.base / "parent"
+        parent.mkdir()
+        with mock.patch.object(self.daily.safe_overlay(), "HEADLESS_PARENT", str(parent)):
+            self.assertEqual(self.on_demand(), (0, ""))
+        self.assertEqual(self.status(day=TODAY)["state"], "done")
+        discussed = json.loads((self.meeting(day=TODAY) / "discussed.json").read_text())
+        self.assertEqual(sorted(discussed), [[TODAY, "acme-notes.now"], [TODAY, "acme-shop.now"]])
+        roles = [(c, kw) for c, kw in zip(self.calls, self.call_kwargs) if "--tools" in c]
+        self.assertIn("software-factory:product-manager", [c[c.index("--agent") + 1] for c, _ in roles])
+        self.assertIn("software-factory:project-manager", [c[c.index("--agent") + 1] for c, _ in roles])
+        for argv, kw in roles:
+            self.assertEqual(argv[argv.index("--tools") + 1], "")
+            self.assertNotIn("--allowedTools", argv)
+            self.assertTrue({"Glob", "Grep"} <= set(argv[argv.index("--disallowedTools") + 1:]))
+            self.assert_call_is_locked_down(argv, kw, parent)
+        (lead, lead_kw), = [(c, kw) for c, kw in zip(self.calls, self.call_kwargs) if "--tools" not in c]
+        self.assert_call_is_locked_down(lead, lead_kw, parent)
+        lead_denied = lead[lead.index("--disallowedTools") + 1:lead.index("--allowedTools")]  # same as the daily meeting lead
+        self.assertFalse({"Glob", "Grep"} & set(lead_denied))
+        self.assertEqual(self.digest_steps(), ["build"])
+        self.assertTrue((self.meeting(day=TODAY) / "minutes.md").is_file())
+
+    def test_a_report_only_now_scan_gets_the_locked_down_report_only_lead_call_when_every_role_reply_is_refused(self):  # RF-12
+        self.put_now("acme-notes", self.factory)
+        self.put_now("acme-shop", self.plain)
+        self.role_result = (1, "")
+        self.assertEqual(self.on_demand()[0], 0)
+        lead = [(c, kw) for c, kw in zip(self.calls, self.call_kwargs) if "--tools" not in c]
+        self.assertEqual(len(lead), 2)  # the factory lead and the report-only lead
+        for argv, kw in lead:
+            self.assert_call_is_locked_down(argv, kw, Path(os.path.realpath(tempfile.gettempdir())))
+            self.assertFalse([r for r in argv[argv.index("--allowedTools") + 1:] if r.startswith("Bash")])
+        self.assertTrue(any("Report only: yes" in c[2] for c, _ in lead))
+
+    def assert_hostile_reply_rejected(self, reply, kind):
+        self.role_result = (0, reply)
+        self.put_now("acme-notes", self.factory)
+        self.assertEqual(self.on_demand()[0], 0)
+        self.assertIn(f"reply rejected: {kind}", (self.meeting(day=TODAY) / "minutes.md").read_text())
+        self.assertNotIn("ghp_", self.log.read_text())
+
+    def test_a_reply_that_is_not_json_is_rejected_through_the_meeting_on_demand(self):  # RF-12, F-13
+        self.assert_hostile_reply_rejected("not JSON", "not-json")
+
+    def test_a_reply_over_the_size_cap_is_rejected_through_the_meeting_on_demand(self):  # RF-12, F-13
+        self.assert_hostile_reply_rejected(GOOD_REPLY.replace("Questions fell.", "x" * 5000), "too-long")
+
+    def test_a_reply_with_a_secret_like_string_is_rejected_through_the_meeting_on_demand(self):  # RF-12, F-13
+        self.assert_hostile_reply_rejected(GOOD_REPLY.replace("Questions fell.", "ghp_" + "a" * 36), "scrub-hit")
+
+    def test_meeting_with_under_exits_2_and_writes_no_log(self):  # RF-12, F-13
+        self.put_now("acme-notes", self.factory)
+        code, err = self.on_demand("--under", "/w/acme-notes")
+        self.assertEqual((code, self.calls, self.log.exists()), (2, [], False))
+        self.assertIn("not allowed with argument", err)
+
+    def test_meeting_with_check_exits_2_and_writes_no_log(self):  # RF-12
+        self.assertEqual(self.on_demand("--check")[0], 2)
+        self.assertFalse(self.log.exists())
+
+    def test_a_headless_run_refuses_meeting_with_exit_2_no_claim_and_no_model_call(self):  # RF-12, S-5
+        self.put_now("acme-notes", self.factory)
+        self.assertEqual(self.on_demand(env={"RETRO_HEADLESS": "1"})[0], 2)
+        self.assertEqual((self.calls, self.others, (self.state / "retro-started").exists()), ([], [], False))
+
+    def test_with_no_unlisted_scan_the_log_says_so_and_no_claim_or_model_call_follows(self):  # RF-12, S-5
+        self.assertEqual(self.on_demand()[0], 0)
+        self.assertTrue(self.log.read_text().endswith("retro: no scans for a meeting\n"))
+        self.assertEqual((self.calls, self.digest_steps(), (self.state / "retro-started").exists()), ([], [], False))
+
+    def test_a_meeting_already_claimed_today_logs_it_and_exits_0_with_no_call(self):  # RF-12
+        self.put_now("acme-notes", self.factory)
+        self.assertEqual(self.daily.claim_meeting(self.state, TODAY, "meeting"), self.daily.CLAIMED)
+        self.assertEqual(self.on_demand()[0], 0)
+        self.assertIn("retro: meeting already held today\n", self.log.read_text())
+        self.assertEqual(self.calls, [])
+
+    def test_the_daily_path_still_skips_now_folders(self):  # RF-12
+        self.put_now("acme-notes", self.factory)
+        self.assertIsNone(self.run_meeting(TODAY))
+        self.assertEqual(self.calls, [])
+
+    def test_headless_calls_ignore_a_plugin_data_folder_the_caller_chose(self):  # R3-02
+        scratch = self.base / "scratch-data"
+        scratch.mkdir()
+        temp = Path(os.path.realpath(tempfile.gettempdir()))
+        for env in ({}, {"CLAUDE_PLUGIN_DATA": str(scratch)}):
+            with self.subTest(env=env):
+                self.calls.clear()
+                self.call_kwargs.clear()
+                self.put_now(f"acme-{len(env)}", self.factory)
+                for claim in ((self.state / "retro-started").iterdir() if (self.state / "retro-started").exists() else ()):
+                    claim.unlink()
+                self.assertEqual(self.on_demand(env=env)[0], 0)
+                self.assertTrue(self.call_kwargs)
+                for kw in self.call_kwargs:
+                    self.assertEqual(Path(os.path.realpath(Path(kw["cwd"]).parent)), temp)
+                self.assertEqual(list(scratch.iterdir()), [])
 
 
 if __name__ == "__main__":

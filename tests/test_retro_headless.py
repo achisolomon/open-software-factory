@@ -353,6 +353,57 @@ class CleanupTests(HeadlessBase):
             self.assertEqual(self.start("agent"), "agent-not-started")
         self.assertEqual(self.calls, [])
 
+    def test_a_parent_that_is_not_an_absolute_existing_folder_of_this_user_is_refused_with_one_stderr_line(self):  # R3-02
+        regular_file = self.base / "a-file"
+        regular_file.write_text("x")
+        refused = {"relative": "parent", "missing": str(self.base / "missing"), "file": str(regular_file)}
+        for name, parent in refused.items():
+            with self.subTest(parent=name):
+                self.calls.clear()
+                err = io.StringIO()
+                with mock.patch.object(self.overlay, "HEADLESS_PARENT", parent), contextlib.redirect_stderr(err):
+                    self.assertEqual(self.start("agent"), "agent-not-started")
+                self.assertEqual((self.calls, err.getvalue().count("\n")), ([], 1))
+        self.assertFalse((self.base / "missing").exists())  # a refused parent is not made
+
+    def test_a_parent_owned_by_another_user_is_refused(self):  # R3-02
+        with mock.patch.object(self.overlay.os, "getuid", return_value=os.getuid() + 1):
+            self.assertEqual(self.start("agent"), "agent-not-started")
+        self.assertEqual(self.calls, [])
+
+    def test_a_tmpdir_inside_the_state_folder_is_refused_when_no_parent_is_set(self):  # M-1
+        inside = self.state / "tmp"
+        inside.mkdir()
+        with mock.patch.object(self.overlay, "HEADLESS_PARENT", None), mock.patch.dict(os.environ, {"TMPDIR": str(inside)}), \
+                mock.patch.object(self.overlay.tempfile, "tempdir", None):
+            self.assertEqual(self.start("agent"), "agent-not-started")
+        self.assertEqual((self.calls, list(inside.iterdir())), ([], []))
+
+    def test_a_tmpdir_link_into_the_state_folder_is_refused_when_no_parent_is_set(self):  # M-1
+        inside = self.state / "tmp"
+        inside.mkdir()
+        link = self.base / "tmp-link"
+        link.symlink_to(inside)
+        with mock.patch.object(self.overlay, "HEADLESS_PARENT", None), mock.patch.dict(os.environ, {"TMPDIR": str(link)}), \
+                mock.patch.object(self.overlay.tempfile, "tempdir", None):
+            self.assertEqual(self.start("agent"), "agent-not-started")
+        self.assertEqual((self.calls, list(inside.iterdir())), ([], []))
+
+    def test_a_tmpdir_link_or_other_owner_outside_the_state_folder_is_used(self):  # macOS /tmp is a link, Linux /tmp is root's
+        link = self.base / "tmp-link"
+        link.symlink_to(self.parent)
+        with mock.patch.object(self.overlay, "HEADLESS_PARENT", None), mock.patch.dict(os.environ, {"TMPDIR": str(link)}), \
+                mock.patch.object(self.overlay.tempfile, "tempdir", None), \
+                mock.patch.object(self.overlay.os, "getuid", return_value=os.getuid() + 1):
+            self.start("agent")
+        self.assertEqual([c["cwd"].parent for c in self.calls], [self.parent.resolve()])
+
+    def test_a_clean_tmpdir_is_used_when_no_parent_is_set(self):  # M-1
+        with mock.patch.object(self.overlay, "HEADLESS_PARENT", None), mock.patch.dict(os.environ, {"TMPDIR": str(self.parent)}), \
+                mock.patch.object(self.overlay.tempfile, "tempdir", None):
+            self.start("agent")
+        self.assertEqual([c["cwd"].parent for c in self.calls], [self.parent])
+
 
 class PlantedFolderTests(unittest.TestCase):
     """overlay.planted(): which names count, which two entries are skipped, and that a link is not followed."""

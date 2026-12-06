@@ -19,6 +19,7 @@ holds only fixed status words, an exit code and a project slug, never child outp
 <state>/retro.log). Stdlib only, Python 3.9+.
 """
 
+import argparse
 import datetime
 import hashlib
 import importlib.util
@@ -482,12 +483,13 @@ def run_project(root, state, run_dir, project, slug, log):
         return "run-error"
 
 
-def run_digest(root, log):
-    """Build and send the day's digest after the last project. A failure puts one line in the log and nothing else:
+def run_digest(root, log, steps=("build", "send")):
+    """Build and send the day's digest after the last project (steps=("build",): build only, for a meeting on demand).
+    A failure puts one line in the log and nothing else:
     the retro run's own result never depends on the mail (RT-010). One exception: a mail sent while a settings, memory or
     MCP file was planted in its working folder (send exit 3) returns the word digest-cwd-planted, so the run shows as failed."""
     try:
-        for sub in ("build", "send"):
+        for sub in steps:
             with open_log(log) as out:
                 run = subprocess.run([sys.executable, str(root / "scripts" / "retro-digest"), sub],
                                      stdout=out, stderr=subprocess.STDOUT, timeout=SCAN_TIMEOUT)
@@ -695,11 +697,12 @@ def log_line(log, message):
     safe_overlay().append_text_safe(log, f"retro: {message}\n")
 
 
-def day_scans(day_dir):
+def day_scans(day_dir, include_now=False):
     """The scan files of a day's project folders: <slug>/<slug>.json. Meeting folders start with "_" and a `.now` folder
-    is a run on demand: neither is a project of the daily run."""
+    is a run on demand: neither is a project of the daily run (only a meeting on demand counts `.now` folders)."""
     return [p for p in sorted(day_dir.glob("*/*.json"))
-            if p.stem == p.parent.name and not p.parent.name.startswith("_") and not p.parent.name.endswith(".now")]
+            if p.stem == p.parent.name and not p.parent.name.startswith("_")
+            and (include_now or not p.parent.name.endswith(".now"))]
 
 
 def is_factory_scan(path):
@@ -710,13 +713,14 @@ def is_factory_scan(path):
         return False
 
 
-def run_meeting(root, state, day, log):
+def run_meeting(root, state, day, log, include_now=False):
     """The daily meeting after the project loop (RT-017). Returns a failure word for retro-failed or None. Never raises:
     an unexpected error becomes the state `failed: run-error`. A day with no scan file holds no meeting and leaves no
-    status (the digest reads a missing meeting folder as not held)."""
+    status (the digest reads a missing meeting folder as not held). include_now: the meeting on demand also covers
+    today's `.now` scans."""
     try:
         day_dir = state / "retros" / day
-        if not day_scans(day_dir):
+        if not day_scans(day_dir, include_now):
             return None
         mod = load_script(root, "retro-meeting")
         settings = meeting_settings(load_overlay())
@@ -725,9 +729,9 @@ def run_meeting(root, state, day, log):
             meeting.mkdir(parents=True, exist_ok=True)
             mod.write_status(meeting, "off", "disabled")
             return None
-        scans = mod.unlisted_scans(state)
+        scans = mod.unlisted_scans(state, include_now=include_now)
         factory = [s for s in scans if is_factory_scan(s)]
-        report_only = [s for s in day_scans(day_dir) if s in scans and s not in factory]
+        report_only = [s for s in day_scans(day_dir, include_now) if s in scans and s not in factory]
         word, claims = None, []
         if factory:
             claims.append(claim_meeting(state, day, "meeting"))
@@ -742,6 +746,8 @@ def run_meeting(root, state, day, log):
             claims.append(claim_meeting(state, day, "meeting-report-only"))
             if claims[-1] == CLAIMED:
                 hold_report_only_meeting(root, state, day, report_only, settings, log, mod)
+        if EXISTS in claims:
+            log_line(log, "meeting already held today")
         return word or (CLAIM_REFUSED if REFUSED in claims else None)
     except Exception as err:  # noqa: BLE001 - one failed meeting must not stop the digest
         log_line(log, f"{type(err).__name__} while running the meeting")
@@ -788,14 +794,44 @@ def check_due():
     return 0
 
 
+def folder_argument(value):
+    if not value:  # an empty scope would read as "every project"
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(prog="retro-daily")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check", action="store_true", help="log the due count and the env this launcher sees")
+    modes.add_argument("--under", metavar="FOLDER", type=folder_argument, help="check only the projects this folder covers")
+    modes.add_argument("--meeting", action="store_true", help="hold the meeting now, covering today's runs on demand")
+    return parser.parse_args()
+
+
+def meeting_on_demand(state, root, log):
+    """--meeting: the meeting for the scans no meeting covered yet, `.now` runs included, then the digest build (never a
+    send). No scan waiting: one log line, no claim, no model call."""
+    today = datetime.date.today().isoformat()
+    waiting = set(load_script(root, "retro-meeting").unlisted_scans(state, include_now=True))
+    if not waiting.intersection(day_scans(state / "retros" / today, include_now=True)):
+        log_line(log, "no scans for a meeting")
+        return 0
+    words = [run_meeting(root, state, today, log, include_now=True), run_digest(root, log, steps=("build",))]
+    return fail(state, [w for w in words if w]) if any(words) else 0
+
+
 def main():
-    args = sys.argv[1:]
-    if args == ["--check"]:
+    try:
+        args = parse_args()
+    except SystemExit as stop:  # argparse printed its one usage line to stderr
+        return stop.code
+    if args.check:
         return check_due()
-    under = args[1] if len(args) == 2 and args[0] == "--under" else None
-    if args and not under:
-        print("usage: retro-daily [--check | --under FOLDER]", file=sys.stderr)
+    if args.meeting and os.environ.get("RETRO_HEADLESS") == "1":  # a headless run must not start more headless runs
+        print("retro: --meeting is refused in a headless run", file=sys.stderr)
         return 2
+    under = args.under
     state = state_dir()
     root = plugin_root()
     if not root:
@@ -805,6 +841,8 @@ def main():
         start_log(log)  # every run leaves a line, so a run that found nothing is told apart from one that never ran
     except OSError:  # a linked retro.log: stop, but say so at the next session start (stderr goes nowhere there)
         return fail(state, ["log-link"])
+    if args.meeting:
+        return meeting_on_demand(state, root, log)
     due, problem = scan_due(root, log, under)
     if problem:
         return fail(state, [problem])

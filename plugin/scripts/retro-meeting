@@ -333,14 +333,14 @@ def prepare(day, scan_paths, root, meeting, max_roles=MAX_ROLES, today=None):
     return {"heard": heard, "not_heard": not_heard}
 
 
-def unlisted_scans(state, discussed=None):
-    """Scan files of folders no meeting covered yet, oldest first. Report-only and `.now` folders are the launcher's to
-    filter; a folder that starts with `_` is never a project."""
+def unlisted_scans(state, discussed=None, include_now=False):
+    """Scan files of folders no meeting covered yet, oldest first. Report-only folders are the launcher's to filter;
+    `.now` folders count only with include_now (a meeting on demand); a folder that starts with `_` is never a project."""
     discussed = kpi_store.read_discussed() if discussed is None else discussed
     found = []
     for path in sorted((state / overlay.RUNS_DIR).glob("*/*/*.json")):
         day, slug = scan_key(path)
-        if not path.is_symlink() and path.stem == slug and not slug.startswith("_") and not slug.endswith(".now") and (day, slug) not in discussed:
+        if not path.is_symlink() and path.stem == slug and not slug.startswith("_") and (include_now or not slug.endswith(".now")) and (day, slug) not in discussed:
             found.append(path)
     return found
 
