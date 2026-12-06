@@ -700,23 +700,52 @@ HOOK_MESSAGES = {  # one real message form per row of HOOK_SLUGS, made-up names
 }
 
 
+CATCH_ALL_OK = ("Software Factory: x.",)  # whole-text wrapper around a reason that has its own literal and row
+
+
 def deny_literals():
     """Every string literal in plugin/hooks that opens like a deny message; an f-string placeholder becomes `x`."""
     opening = re.compile(r"(?:Blocked: |Software Factory(?! overlay)[a-z ]*: )")  # the overlay text is context, not a deny
     found = []
     for hook in sorted((ROOT / "hooks").glob("*.py")):
         nodes = list(ast.walk(ast.parse(hook.read_text())))
-        parts = {id(p) for n in nodes if isinstance(n, ast.JoinedStr) for p in n.values}  # pieces of an f-string
+        parts = set()  # pieces of a bigger string expression: only the whole is a message
+        for n in nodes:
+            parts.update(id(c) for c in string_pieces(n))
         for node in nodes:
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in parts:
-                text = node.value
-            elif isinstance(node, ast.JoinedStr):
-                text = "".join(p.value if isinstance(p, ast.Constant) else "x" for p in node.values)
-            else:
+            if id(node) in parts or not (is_str(node) or string_pieces(node)):
                 continue
+            text = flatten(node)
             if opening.match(text):
                 found.append((hook.name, text))
     return found
+
+
+def is_str(node):
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def string_pieces(node):
+    """The parts of an f-string, a `a + b` sum or a `"".join([...])` call; else nothing."""
+    if isinstance(node, ast.JoinedStr):
+        return node.values
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return [node.left, node.right]
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join"
+            and is_str(node.func.value) and len(node.args) == 1 and isinstance(node.args[0], (ast.List, ast.Tuple))):
+        return node.args[0].elts
+    return []
+
+
+def flatten(node):
+    # shortcut: str.format, % formatting and joins over names stay unread (a name becomes `x`), widen when a hook uses them
+    if is_str(node):
+        return node.value
+    pieces = string_pieces(node)
+    if not pieces:
+        return "x"
+    separator = node.func.value.value if isinstance(node, ast.Call) else ""
+    return separator.join(flatten(p) for p in pieces)
 
 
 class HookSlugTests(unittest.TestCase):
@@ -751,7 +780,11 @@ class HookSlugTests(unittest.TestCase):
         self.assertGreaterEqual(len(literals), 15)  # 19 today; zero means the collector broke
         for hook, text in literals:
             with self.subTest(hook=hook, text=text[:60]):
-                self.assertNotEqual(self.scan.hook_reason(text), "unlisted")
+                slug = self.scan.hook_reason(text)
+                self.assertNotEqual(slug, "unlisted")
+                # the catch-all row must not hide a deleted specific row
+                if slug == "hook-denied":
+                    self.assertTrue(text.startswith(CATCH_ALL_OK), text)
 
     def test_the_user_level_cd_chain_text_is_never_other(self):
         key = next(iter(self.hook_blocks_for(HOOK_MESSAGES["user-hook-cd-chain"])))
