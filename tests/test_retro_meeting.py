@@ -94,6 +94,53 @@ class RolesTests(MeetingTestCase):
         self.assertEqual((merged["n"], merged["calls_per"], merged["by_effort"]["medium"]["n"]), (4, 35.0, 4))
 
 
+class ScopedNameTests(MeetingTestCase):
+    def scoped_scans(self, first, second):
+        paths = []
+        for slug, table in (("alpha", first), ("beta", second)):
+            data = scan(f"/work/{slug}", roles=())
+            data["dispatches"] = {key: dispatch_row(n) for key, n in table.items()}
+            path = self.state / "retros" / DAY / slug / f"{slug}.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data))
+            paths.append(str(path))
+        return paths
+
+    def input_of(self, role):
+        return json.loads((self.meeting / "inputs" / f"{role}.json").read_text())
+
+    def test_role_of_strips_only_this_plugins_prefix(self):
+        cases = {"software-factory:software-developer": "software-developer", "software-developer": "software-developer",
+                 "other-plugin:software-developer": None, "a:software-factory:retro": None, "": None, None: None}
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.meet.role_of(name), expected)
+
+    def test_scoped_and_bare_rows_of_two_scans_make_one_invited_role_with_summed_dispatch(self):
+        paths = self.scoped_scans({"software-factory:software-developer": 3}, {"software-developer": 2})
+        out = self.meet.prepare(DAY, paths, self.root, self.meeting, today=TODAY)
+        self.assertEqual(out["heard"], ["team-lead", "software-developer"])
+        self.assertEqual(self.input_of("software-developer")["dispatch"]["n"], 5)
+        self.assertEqual(json.loads((self.meeting / "roles.json").read_text())["heard"], ["team-lead", "software-developer"])
+
+    def test_other_prefixes_and_non_roles_are_neither_invited_nor_counted(self):
+        keys = {"software-factory:software-developer": 3, "other-plugin:software-developer": 7, "Explore": 4, "general-purpose": 4,
+                "software-factory:retro": 4, "software-factory:triage-classifier": 4}
+        out = self.meet.prepare(DAY, self.scoped_scans(keys, {}), self.root, self.meeting, today=TODAY)
+        self.assertEqual(out["heard"], ["team-lead", "software-developer"])
+        self.assertEqual(self.input_of("software-developer")["dispatch"]["n"], 3)
+
+    def test_bare_names_only_give_the_same_roles_as_before(self):  # regression guard, not evidence for the fix
+        out = self.meet.prepare(DAY, [self.scan_file()], self.root, self.meeting, today=TODAY)
+        self.assertEqual(out["heard"], ["team-lead", "software-architect", "software-developer"])
+
+    def test_a_reply_named_for_the_scoped_role_is_refused_and_the_bare_name_is_accepted(self):
+        self.meet.prepare(DAY, self.scoped_scans({"software-factory:software-developer": 3}, {}), self.root, self.meeting, today=TODAY)
+        with self.assertRaises(self.meet.MeetingError):
+            self.meet.validate(self.meeting, "software-factory:software-developer", json.dumps(reply()))
+        self.assertIsNone(self.meet.validate(self.meeting, "software-developer", json.dumps(reply())))
+
+
 class PrepareTests(MeetingTestCase):
     def test_prepare_writes_one_small_input_per_role_with_the_goal_and_no_project_path(self):
         out = self.prepare()
