@@ -677,7 +677,8 @@ class RobustnessTests(unittest.TestCase):
         self.f.session(r, [user("a", NOW - 100, r)])
         self.f.session(r, [user("b", NOW - 50, r)])
         self.assertEqual(self.f.run("--due"), [])
-        self.assertIn(f"skipped {r}", self.f.stderr)
+        self.assertIn(f"skipped {Path(r).name}: remote-error", self.f.stderr)
+        self.assertNotIn(r, self.f.stderr)
 
     def test_github_says_when_the_list_limit_truncates(self):
         bin_dir = self.f.base / "bin"
@@ -1283,8 +1284,8 @@ class UnscopedDueTests(unittest.TestCase):
     def tearDown(self):
         self.f.tmp.cleanup()
 
-    def project(self, folder, git="folder"):
-        """A factory project with two sessions. git: a real .git folder, a pointer file, or a link to a real one."""
+    def project(self, folder, git="folder", sessions=2):
+        """A factory project with sessions (two by default). git: a real .git folder, a pointer file, or a link to a real one."""
         (folder / "docs" / "factory").mkdir(parents=True)
         (folder / "docs" / "factory" / "status.md").write_text("# Status\n")
         if git == "folder":
@@ -1297,7 +1298,7 @@ class UnscopedDueTests(unittest.TestCase):
             real.mkdir()
             (real / "HEAD").write_text("ref: refs/heads/main\n")
             (folder / ".git").symlink_to(real)
-        for _ in range(2):
+        for _ in range(sessions):
             self.f.session(str(folder), [user("go", NOW - 60, str(folder))])
         return str(folder)
 
@@ -1308,6 +1309,38 @@ class UnscopedDueTests(unittest.TestCase):
             rows, _skipped = self.scan.due(under)
         self.assertEqual(out.getvalue(), "")
         return sorted(r["project"] for r in rows), err.getvalue()
+
+    def due_cli(self, remote):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(self.scan, "remote_main", side_effect=remote):
+            code = self.scan.main(["--due"])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_run_that_finds_nothing_due_says_why_for_each_project_and_sums_them_up(self):  # RF-07
+        unchanged = self.project(self.base / "work" / "acme-same")
+        self.project(self.base / "work" / "acme-new", sessions=1)
+        unreadable = self.project(self.base / "work" / "acme-down")
+        self.f.state.mkdir(parents=True, exist_ok=True)
+        (self.f.state / "retro-metrics.jsonl").write_text(json.dumps({"project": unchanged, "sha": "abc"}) + "\n")
+        remote = {unchanged: ("abc", None), unreadable: (None, f"boom at {unreadable}")}
+        code, out, err = self.due_cli(lambda project: remote.get(project, ("abc", None)))
+        self.assertEqual((code, out), (0, "[]\n"))
+        self.assertEqual(sorted(err.splitlines()), sorted([
+            "retro-scan: skipped acme-same: main-unchanged", "retro-scan: skipped acme-new: sessions-below-2",
+            "retro-scan: skipped acme-down: remote-error",
+            "retro-scan: due 0 of 3 (main-unchanged 1, sessions-below-2 1, remote-error 1, refused 0)"]))
+
+    def test_the_skip_report_caps_project_lines_and_never_prints_a_path(self):  # RF-07
+        skipped = [{"project": f"{self.base}/work/acme-{n}", "reason": "main-unchanged"} for n in range(100)]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.scan.print_skip_report([], skipped)
+        lines = err.getvalue().splitlines()
+        self.assertEqual(len(lines), 22)
+        self.assertEqual(lines[20], "retro-scan: and 80 more")
+        self.assertEqual(lines[21], "retro-scan: due 0 of 100 (main-unchanged 100, sessions-below-2 0, remote-error 0, refused 0)")
+        self.assertNotIn(str(self.base), err.getvalue())
 
     def test_an_ancestor_that_spans_repos_is_refused_and_the_repos_below_are_kept(self):
         suite = self.base / "work" / "suite"

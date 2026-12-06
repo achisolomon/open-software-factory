@@ -95,6 +95,68 @@ class RetroDailyTests(unittest.TestCase):
         self.assertEqual((code, calls), (0, []))
         self.assertFalse((self.state / "retro-failed").exists())
 
+    def read_log(self):
+        return (self.state / "retro.log").read_text(encoding="utf-8")
+
+    def test_a_scoped_run_with_nothing_due_logs_the_scope_and_exits_zero(self):  # RF-07
+        out = io.StringIO()
+        with mock.patch.object(self.daily.sys, "argv", ["retro-daily", "--under", "/w/acme-notes"]), \
+                contextlib.redirect_stdout(out):
+            code, calls = self.run_main([], [])
+        log = self.read_log()
+        self.assertEqual((code, calls, out.getvalue()), (0, [], ""))
+        self.assertRegex(log, r"^=== retro run \S+ ===\n")
+        self.assertIn("SECRET child output", log)  # the scan's own stderr, with its summary line
+        self.assertTrue(log.endswith("retro: nothing due (scope acme-notes)\n"))
+
+    def test_an_unscoped_run_with_nothing_due_logs_scope_all(self):  # RF-07
+        self.assertEqual(self.run_main([], [])[0], 0)
+        self.assertTrue(self.read_log().endswith("retro: nothing due (scope all)\n"))
+
+    def test_due_projects_already_claimed_today_log_one_line_and_start_nothing(self):  # RF-07
+        self.state.mkdir()
+        self.assertTrue(self.daily.claim(self.state, self.daily.datetime.date.today().isoformat(), "/w/alpha"))
+        code, calls = self.run_main(["/w/alpha"], [])
+        self.assertEqual((code, calls, self.scans), (0, [], []))
+        self.assertTrue(self.read_log().endswith("retro: due projects already ran today\n"))
+
+    def test_an_unscoped_bad_project_path_is_not_claimed_and_does_not_fail_the_run(self):  # RF-07, S-3
+        code, calls = self.run_main(["/w/al*pha"], [])
+        self.assertEqual((code, calls), (0, []))
+        self.assertEqual(self.read_log().count("retro: skipped al-pha: bad-project\n"), 1)
+        self.assertFalse((self.state / "retro-started").exists())
+        self.assertFalse((self.state / "retro-failed").exists())
+
+    def planted_claims_link(self):
+        """<state>/retro-started as a link to a folder holding one file, as a hostile process could plant it."""
+        target = self.base / "elsewhere"
+        target.mkdir()
+        (target / "keep").write_text("mine", encoding="utf-8")
+        self.state.mkdir()
+        (self.state / "retro-started").symlink_to(target)
+        return target
+
+    def test_a_claim_through_a_planted_link_is_refused_with_one_log_line(self):  # RF-07, CWE-59
+        target = self.planted_claims_link()
+        self.assertFalse(self.daily.claim(self.state, "2026-12-06", "/w/alpha"))
+        self.assertEqual(os.listdir(target), ["keep"])
+        self.assertEqual((target / "keep").read_text(encoding="utf-8"), "mine")
+        self.assertEqual(self.read_log(), "retro: claim refused: OSError\n")
+
+    def test_a_meeting_claim_through_a_planted_link_is_refused_with_one_log_line(self):  # RF-07, CWE-59
+        target = self.planted_claims_link()
+        self.assertFalse(self.daily.claim_meeting(self.state, "2026-12-06", "meeting"))
+        self.assertEqual(os.listdir(target), ["keep"])
+        self.assertEqual(self.read_log(), "retro: claim refused: OSError\n")
+
+    def test_a_planted_link_as_the_stamp_is_refused_and_its_target_stays_untouched(self):  # RF-07, CWE-59
+        self.state.mkdir()
+        (self.state / "retro-started").mkdir()
+        target = self.base / "victim"
+        (self.state / "retro-started" / "2026-12-06-meeting").symlink_to(target)
+        self.assertFalse(self.daily.claim_meeting(self.state, "2026-12-06", "meeting"))
+        self.assertFalse(target.exists())
+
     def test_nothing_due_end_to_end_with_a_bare_environment(self):
         env = dict(os.environ, SOFTWARE_FACTORY_HOME=str(self.state), CLAUDE_PROJECTS_DIR=str(self.base / "projects"),
                    HOME=str(self.base), PATH="/usr/bin:/bin")
@@ -479,7 +541,7 @@ class RetroDailyTests(unittest.TestCase):
         (self.state / "retro-failed").write_text("macos-privacy-blocked\n")
         self.assertEqual(self.run_main([], [])[0], 0)
         self.assertFalse((self.state / "retro-failed").exists())
-        self.assertEqual([l[:3] for l in (self.state / "retro.log").read_text().splitlines()], ["===", "SEC"])
+        self.assertEqual([l[:3] for l in (self.state / "retro.log").read_text().splitlines()], ["===", "SEC", "ret"])
 
     # RT-003: report-only rows
     def run_rows(self, rows, agent_codes):

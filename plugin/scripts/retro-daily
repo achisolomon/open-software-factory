@@ -191,16 +191,35 @@ def path_hash(project):
     return hashlib.sha256(project.encode()).hexdigest()
 
 
-def claim(state, day, project):
-    """True for the first run of the day for this project. Two sessions starting at once must not run it twice."""
-    claims = state / CLAIMS
-    claims.mkdir(parents=True, exist_ok=True)
+def claim_file(state, name):
+    """True for the first run to make <state>/retro-started/<name>. The state folder is sandbox-writable and this launcher
+    is not: a link planted as the claims folder or the stamp is refused (one log line, nothing created through it)."""
     try:
-        os.close(os.open(claims / f"{day}-project-{path_hash(project)[:16]}", os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                         0o600))
+        fd = os.open(safe_overlay().make_dir(state / CLAIMS), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as err:
+        return claim_refused(state, err)
+    try:
+        os.close(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd))
     except FileExistsError:
         return False
+    except OSError as err:
+        return claim_refused(state, err)
+    finally:
+        os.close(fd)
     return True
+
+
+def claim_refused(state, err):
+    try:
+        log_line(state / "retro.log", f"claim refused: {type(err).__name__}")
+    except OSError:
+        pass  # the log is as unreachable as the claims folder: the refusal still starts nothing
+    return False
+
+
+def claim(state, day, project):
+    """True for the first run of the day for this project. Two sessions starting at once must not run it twice."""
+    return claim_file(state, f"{day}-project-{path_hash(project)[:16]}")
 
 
 def fail(state, words):
@@ -688,13 +707,7 @@ def stop_running_meetings(state, day):
 
 def claim_meeting(state, day, name):
     """True for the first run of the day to hold this meeting (a second launcher run holds none)."""
-    claims = state / CLAIMS
-    claims.mkdir(parents=True, exist_ok=True)
-    try:
-        os.close(os.open(claims / f"{day}-{name}", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    except FileExistsError:
-        return False
-    return True
+    return claim_file(state, f"{day}-{name}")
 
 
 def start_log(log):
@@ -740,6 +753,7 @@ def main():
     if problem:
         return fail(state, [problem])
     if not due:
+        log_line(log, f"nothing due (scope {slug_map([under])[under] if under else 'all'})")
         # shortcut: retro-failed holds the last run's result, so a clean run for one project clears another's failure
         # (already shown at a session start); keep a line per project if that hides failures
         (state / "retro-failed").unlink(missing_ok=True)
@@ -747,8 +761,16 @@ def main():
     today = datetime.date.today().isoformat()
     # factory first (stable), so the cap never drops one for a report-only row; report-only rows by most sessions
     due = sorted(due, key=lambda d: (is_report_only(d), -d.get("sessions", 0) if is_report_only(d) else 0))
-    due = [d for d in due[:MAX_PROJECTS_PER_DAY] if claim(state, today, d["project"])]
+    due = due[:MAX_PROJECTS_PER_DAY]
+    if not under:  # a bad path is dropped before the claim, so it does not fail every day (S-3)
+        for d in [d for d in due if not safe_project(d["project"])]:
+            log_line(log, f"skipped {slug_map([d['project']])[d['project']]}: bad-project")
+        due = [d for d in due if safe_project(d["project"])]
+        if not due:
+            return 0
+    due = [d for d in due if claim(state, today, d["project"])]
     if not due:  # another run today has these projects; its result stays in retro-failed
+        log_line(log, "due projects already ran today")
         return 0
     day_dir = state / "retros" / today
     slugs = {p: free_slug(day_dir, p, s) for p, s in slug_map([d["project"] for d in due]).items()}
