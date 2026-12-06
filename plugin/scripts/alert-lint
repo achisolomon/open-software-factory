@@ -142,6 +142,9 @@ SIGNALS = ("event", "state")
 HEADINGS = ("Customer impact", "What happens if not handled", "Priority", "Do now", "Investigate")
 MAX_SUBJECT = 120
 MAX_LINK_NAME = 63
+MAX_BUDGET_NAME = 60
+INTERPOLATION = re.compile(r"\$\{[^}]*\}")
+INTERPOLATION_LENGTH = 10  # what one `${...}` counts as in a name
 MIN_BUDGET_THRESHOLD = 0.8
 
 
@@ -457,6 +460,7 @@ MAPPERS = {"google_monitoring_alert_policy": gcp_alert, "google_billing_budget":
 CHECK_FUNCS = {}  # id -> (record kinds, raw resource type or None, function(record, context) -> message or None)
 
 ALERT_POLICY = "google_monitoring_alert_policy"
+BUDGET = "google_billing_budget"
 
 
 def check(check_id, kind="alert", resource=None):
@@ -949,6 +953,23 @@ def _prompts_opened(record, ctx):
         return "notification_prompts may not include %s" % ", ".join(extra)
 
 
+def _under(path, prefixes):
+    """True when the repo-relative path is one of the prefixes or inside one, by whole path segments."""
+    return any(path == prefix.rstrip("/") or path.startswith(prefix.rstrip("/") + os.sep) for prefix in prefixes)
+
+
+@check("AS-8a")
+def _dev_channels_stay_in_dev(record, ctx):
+    if not ctx.config["dev_paths"]:
+        return None  # off until the project names its dev paths
+    is_dev = _under(record.file, ctx.config["dev_paths"])
+    uses_dev = _matches_any(ctx.config["channels"]["dev"], record.channels)
+    if is_dev and not uses_dev:
+        return "a policy under lint.dev_paths must use a dev channel"
+    if uses_dev and not is_dev:
+        return "a prod policy must not use a dev channel"
+
+
 @check("AS-11a", "budget")
 def _budget_threshold_floor(record, ctx):
     low = [percent for percent, _ in record.thresholds if percent < MIN_BUDGET_THRESHOLD]
@@ -989,6 +1010,25 @@ def _one_promql_condition(record, ctx):
     promql = [c for c in record.conditions if c.kind == "condition_prometheus_query_language"]
     if len(promql) > 1:
         return "a policy may hold one PromQL condition, found %d" % len(promql)
+
+
+@check("GCP-5", "budget", resource=BUDGET)
+def _budget_keeps_an_email_option(record, ctx):
+    if record.block.first("threshold_rules") is None:
+        return None
+    for rule in record.block.kids("all_updates_rule"):
+        channels = rule.attrs.get("monitoring_notification_channels")
+        has_channel = channels is not None and channels[0].replace(" ", "") != "[]"
+        if rule.attrs.get("disable_default_iam_recipients", ("",))[0].strip() == "true" and not has_channel:
+            return "a budget with threshold rules that disables the default recipients needs monitoring_notification_channels"
+
+
+@check("GCP-6", "budget", resource=BUDGET)
+def _budget_name_length(record, ctx):
+    # An interpolation is filled in only at apply, so it counts as a fixed length instead of its source text.
+    length = len(INTERPOLATION.sub("x" * INTERPOLATION_LENGTH, record.subject or ""))
+    if length > MAX_BUDGET_NAME:
+        return "budget display_name has %d characters, the limit is %d" % (length, MAX_BUDGET_NAME)
 
 
 @check("GCP-7", resource=ALERT_POLICY)

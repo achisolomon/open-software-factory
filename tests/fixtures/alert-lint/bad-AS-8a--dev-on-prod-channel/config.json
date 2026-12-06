@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "lint": {
+    "dev_paths": ["dev"],
+    "channels": {
+      "p2": ["\\blocal\\.p2_channels\\b", "\\blocal\\.dev_channels\\b"],
+      "dev": ["\\blocal\\.dev_channels\\b"]
+    }
+  }
+}
