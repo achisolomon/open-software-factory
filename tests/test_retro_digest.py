@@ -404,6 +404,25 @@ class SendTests(DigestTestCase):
         self.assertEqual(self.sent(), 1)
         self.assertEqual(list((self.state / "approvals").glob("digest-send-*")), [], "the run files are removed")
 
+    def test_a_file_planted_during_a_call_that_sent_keeps_the_marker_and_is_not_sent_again(self):
+        parent = self.state / "headless"
+        patch = mock.patch.object(self.digest.overlay, "HEADLESS_PARENT", str(parent))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        def plant_then_answer(argv, **kwargs):
+            (parent / ".mcp.json").write_text("{}")
+            return self.fake_claude(argv, **kwargs)
+
+        self.run.side_effect = plant_then_answer
+        self.settings(ENABLED)
+        self.assertEqual(self.digest.main(["send", "--now"]), self.digest.FLAGGED_EXIT)
+        self.assertTrue((self.state / "digest" / DAY / "sent.json").exists())
+        self.assertIn("sent, then cwd-planted-after", self.log_text())
+        self.assertNotIn("send-failed", self.log_text())
+        self.assertEqual(self.digest.main(["send", "--now"]), 0)
+        self.assertEqual(self.sent(), 1)
+
     def test_a_guard_denial_keeps_the_digest_and_releases_the_marker(self):
         self.settings(ENABLED)
         self.guard_lines = ["denied: the recipients are not the owner's list"]
@@ -459,7 +478,7 @@ class SendTests(DigestTestCase):
         self.assertTrue({"Bash", "Read", "Write", "Edit", "WebFetch", "WebSearch"} <= set(argv[argv.index("--disallowedTools"):]))
         self.assertGreater(call["timeout"], 0)
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
-        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
         self.assertTrue({"Glob", "Grep", "Agent", "Task", "NotebookEdit"} <= set(argv[argv.index("--disallowedTools"):]))
         # the guard loads as a hook of the plugin, which --plugin-dir brings in even with project-only settings
         plugin = Path(argv[argv.index("--plugin-dir") + 1])
@@ -510,6 +529,13 @@ class DailyLauncherTests(unittest.TestCase):
             with mock.patch.object(daily.subprocess, "run", side_effect=OSError("no")):
                 self.assertIsNone(daily.run_digest(Path(tmp), log))
             self.assertEqual(log.read_text(), "retro: digest build failed: OSError\n")
+
+    def test_a_mail_sent_with_a_planted_file_returns_a_word_for_retro_failed(self):
+        daily = load("retro-daily")
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "retro.log"
+            with mock.patch.object(daily.subprocess, "run", side_effect=[mock.Mock(returncode=0), mock.Mock(returncode=3)]):
+                self.assertEqual(daily.run_digest(Path(tmp), log), "digest-cwd-planted")
 
     def test_a_good_run_appends_its_scan_to_the_kpi_store_and_a_store_failure_changes_no_result(self):
         daily = load("retro-daily")

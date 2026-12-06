@@ -213,7 +213,7 @@ class MainEndToEndTests(HeadlessBase):
         for patch in (mock.patch.object(sys, "argv", ["retro-daily"]),
                       mock.patch.object(self.daily, "scan_due", return_value=([{"project": str(self.project)}], None)),
                       mock.patch.object(self.daily, "scan_project", side_effect=self.write_scan),
-                      mock.patch.object(self.daily, "store_kpis"), mock.patch.object(self.daily, "run_digest"),
+                      mock.patch.object(self.daily, "store_kpis"), mock.patch.object(self.daily, "run_digest", return_value=None),
                       mock.patch.object(self.daily.subprocess, "run", side_effect=self.fake_run)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -423,6 +423,111 @@ class PlantedFolderTests(unittest.TestCase):
         (user_dir / "sub").mkdir(parents=True)
         plant(user_dir, "CLAUDE.md")
         self.assertEqual(self.found(user_dir / "sub"), ["CLAUDE.md"])
+
+
+class DigestMailCallTests(unittest.TestCase):
+    """RF-14b: the digest's mail call starts in the same private folder, with the same checks and the same switches."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="retro-digest-headless-")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(os.path.realpath(tmp.name))
+        self.state, self.home, self.parent = self.base / "state", self.base / "home", self.base / "parent"
+        for folder in (self.home, self.parent):
+            folder.mkdir()
+        self.state.mkdir(mode=0o700)
+        (self.state / "approvals").mkdir(mode=0o700)
+        self.digest = load("retro-digest")
+        self.calls, self.during, self.raises, self.stdout = [], None, None, io.StringIO()
+        for patch in (mock.patch.dict(os.environ, {"HOME": str(self.home), "SOFTWARE_FACTORY_HOME": str(self.state)}),
+                      mock.patch.object(self.digest.overlay, "HEADLESS_PARENT", str(self.parent)),
+                      mock.patch.object(self.digest.subprocess, "run", side_effect=self.fake_run),
+                      mock.patch("shutil.rmtree", side_effect=AssertionError("rmtree must never run")),
+                      mock.patch("sys.stdout", self.stdout)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(lambda: self.assertEqual(self.stdout.getvalue(), ""))
+
+    def fake_run(self, argv, **kw):
+        cwd = Path(kw["cwd"])
+        self.calls.append({"cwd": cwd, "mode": os.stat(cwd).st_mode & 0o777, "argv": argv})
+        if self.during:
+            self.during(cwd)
+        if self.raises:
+            raise self.raises
+        run_id = kw["env"]["RETRO_DIGEST_SEND"]
+        (self.state / "approvals" / f"digest-send-{run_id}.verdict").write_text("allowed\nsent\n")
+        return mock.Mock(returncode=0, stdout="{}")
+
+    def deliver(self):
+        return self.digest.deliver("Retro digest", ["one@acme-notes.invalid"], "plain", "<p>page</p>")
+
+    def word(self):
+        with self.assertRaises(self.digest.DigestError) as caught:
+            self.deliver()
+        return str(caught.exception)
+
+    def test_the_call_starts_in_a_private_sf_retro_folder_under_the_parent_that_is_gone_after(self):
+        self.deliver()
+        (call,) = self.calls
+        self.assertTrue(call["cwd"].name.startswith("sf-retro-"))
+        self.assertEqual(call["cwd"].parent, self.parent)
+        self.assertEqual(call["mode"], 0o700)
+        self.assertNotIn(self.state, call["cwd"].parents)
+        self.assertFalse(call["cwd"].exists())
+
+    def test_a_planted_file_in_the_parent_stops_the_send_before_the_call(self):
+        for name, kind in PLANTS[:4]:
+            with self.subTest(name=name):
+                plant(self.parent, name, kind)
+                self.assertEqual(self.word(), "cwd-planted")
+                remove(self.parent / name)
+        self.assertEqual(self.calls, [])
+
+    def test_a_file_planted_in_the_parent_during_the_call_fails_the_send(self):
+        self.during = lambda cwd: plant(self.parent, ".mcp.json")
+        self.assertEqual(self.word(), "cwd-planted-after")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_timeout_keeps_its_word_and_removes_the_folder(self):
+        self.raises = subprocess.TimeoutExpired("claude", 1)
+        self.assertEqual(self.word(), "timeout")
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_a_file_left_in_the_folder_keeps_the_folder_and_fails_as_cwd_not_empty(self):
+        self.during = lambda cwd: (cwd / "left.txt").write_text("x")
+        self.assertEqual(self.word(), "cwd-not-empty")
+        (left,) = self.parent.iterdir()
+        self.assertEqual([p.name for p in left.iterdir()], ["left.txt"])
+
+    def test_a_folder_that_cannot_be_made_is_not_reported_as_a_missing_claude(self):
+        link = self.base / "link"
+        link.symlink_to(self.parent)
+        with mock.patch.object(self.digest.overlay, "HEADLESS_PARENT", str(link)):
+            with self.assertRaises(OSError) as caught:
+                self.deliver()
+        self.assertNotIsInstance(caught.exception, self.digest.DigestError)
+        self.assertEqual(self.calls, [])
+
+    def test_a_file_planted_during_a_call_that_sent_is_flagged_not_failed(self):
+        self.during = lambda cwd: plant(self.parent, ".mcp.json")
+        with self.assertRaises(self.digest.SentThenFlagged) as caught:
+            self.deliver()
+        self.assertEqual(str(caught.exception), "cwd-planted-after")
+
+    def test_a_file_left_in_the_folder_after_a_call_that_sent_is_flagged_as_cwd_not_empty(self):
+        self.during = lambda cwd: (cwd / "left.txt").write_text("x")
+        with self.assertRaises(self.digest.SentThenFlagged) as caught:
+            self.deliver()
+        self.assertEqual(str(caught.exception), "cwd-not-empty")
+
+    def test_the_settings_switch_is_the_one_the_meeting_calls_use_and_mcp_stays_open(self):
+        self.deliver()
+        argv = self.calls[0]["argv"]
+        daily = load("retro-daily")
+        meeting = daily.meeting_agent_command(PLUGIN, Path("/m"), "lead", "p", dict(daily.MEETING_DEFAULTS))
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], meeting[meeting.index("--setting-sources") + 1])
+        self.assertNotIn("--strict-mcp-config", argv)
 
 
 if __name__ == "__main__":
