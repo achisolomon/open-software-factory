@@ -1164,6 +1164,10 @@ class MeetingLauncherTests(unittest.TestCase):
             (Path(found.group(1)) / "work" / "meeting.md").write_text(MINUTES)
         return done(self.lead_code)
 
+    def roster(self):
+        meeting = load("retro-meeting")
+        return sorted(p.stem for p in (ROOT / "agents").glob("*.md") if p.stem not in meeting.NOT_ROLES + (meeting.LEAD_ROLE,))
+
     def run_meeting(self, day=MEETING_DAY):
         with mock.patch.object(self.daily.subprocess, "run", side_effect=self.fake_run):
             return self.daily.run_meeting(ROOT, self.state, day, self.log)
@@ -1178,11 +1182,10 @@ class MeetingLauncherTests(unittest.TestCase):
         self.put_scan("alpha", self.factory, roles=("software-developer", "software-architect", "ghost-role"))
         self.assertIsNone(self.run_meeting())
         roles = [c[c.index("--agent") + 1] for c in self.calls if "--tools" in c]
-        self.assertEqual(sorted(roles), ["software-factory:software-architect", "software-factory:software-developer",
-                                         "software-factory:team-lead"])
+        self.assertEqual(sorted(roles), sorted(f"software-factory:{r}" for r in self.roster() + ["team-lead"]))
         lead = next(c for c in self.calls if "--tools" not in c)
         self.assertEqual(lead[lead.index("--agent") + 1], "software-factory:retro")
-        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(len(self.calls), len(roles) + 1)
         self.assertEqual(self.status(), {"state": "done", "reason": None})
         text = (self.meeting() / "minutes.md").read_text()
         for heading in ("What was discussed", "What issues were found", "How the agents will improve for the next iteration"):
@@ -1207,7 +1210,7 @@ class MeetingLauncherTests(unittest.TestCase):
         self.put_scan("alpha", self.factory)
         self.put_scan("plain", self.plain)
         self.run_meeting()
-        self.assertEqual(len(self.calls), 4)  # team lead and developer, the factory lead, the report-only lead
+        self.assertEqual(len(self.calls), len(self.roster()) + 3)  # every role and the team lead, the factory lead, the report-only lead
         for argv in self.calls:
             self.assertIn("Bash", argv[argv.index("--disallowedTools") + 1:])
             self.assertFalse([r for r in argv[argv.index("--allowedTools") + 1:] if r.startswith("Bash")]
@@ -1436,8 +1439,35 @@ class MeetingLauncherTests(unittest.TestCase):
         overlay = mock.Mock()
         overlay.settings.return_value = {"meeting": {"role_model": "bad model!", "max_roles": 99, "lead_model": "opus"}}
         got = self.daily.meeting_settings(overlay)
-        self.assertEqual(got, {"role_model": "haiku", "lead_model": "opus", "max_roles": 8, "enabled": True})
+        self.assertEqual(got, {"role_model": "haiku", "lead_model": "opus", "max_roles": 12, "enabled": True})
         self.assertTrue(self.daily.meeting_settings(None)["enabled"])
+
+    def test_no_max_roles_setting_passes_twelve_to_prepare(self):
+        overlay = mock.Mock()
+        overlay.settings.return_value = {"meeting": {}}
+        self.assertEqual(self.daily.meeting_settings(overlay)["max_roles"], 12)
+
+    def test_the_role_calls_leave_the_lead_call_its_full_timeout(self):
+        self.put_scan("alpha", self.factory)
+        with mock.patch.object(self.daily, "MEETING_TIMEOUT", self.daily.LEAD_TIMEOUT + 100):
+            self.run_meeting()
+        timeouts = {("--tools" in c): kw["timeout"] for c, kw in zip(self.calls, self.call_kwargs)}
+        self.assertLessEqual(timeouts[True], 100)
+        self.assertGreater(timeouts[False], self.daily.LEAD_TIMEOUT - 5)
+
+    def test_the_meeting_deadline_is_forty_minutes(self):
+        self.assertEqual(self.daily.MEETING_TIMEOUT, 2400)
+
+    def test_the_envelope_is_at_most_max_roles_plus_one_role_calls_and_one_lead_call_each_capped_at_1000_tokens(self):
+        self.put_scan("alpha", self.factory)
+        self.run_meeting()
+        role_calls = [(c, kw) for c, kw in zip(self.calls, self.call_kwargs) if "--tools" in c]
+        lead_calls = [c for c in self.calls if "--tools" not in c]
+        self.assertLessEqual(len(role_calls), self.daily.MEETING_DEFAULTS["max_roles"] + 1)
+        self.assertEqual(len(lead_calls), 1)
+        self.assertTrue(role_calls)
+        for _argv, kw in role_calls:
+            self.assertEqual(kw["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1000")
 
     def test_a_crash_leaves_no_meeting_running_so_the_digest_is_not_blocked_for_good(self):
         self.put_scan("alpha", self.factory)

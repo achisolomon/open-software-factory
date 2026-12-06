@@ -34,9 +34,9 @@ import time
 
 SCAN_TIMEOUT = 1800
 AGENT_TIMEOUT = 3600
-MEETING_TIMEOUT, ROLE_TIMEOUT, LEAD_TIMEOUT = 1500, 240, 600  # seconds: the whole meeting, one role call, the lead call
+MEETING_TIMEOUT, ROLE_TIMEOUT, LEAD_TIMEOUT = 2400, 240, 600  # seconds: the whole meeting, one role call, the lead call
 ROLE_OUTPUT_TOKENS, LEAD_OUTPUT_TOKENS, REPORT_ONLY_OUTPUT_TOKENS = 1000, 4000, 2000
-MEETING_DEFAULTS = {"role_model": "haiku", "lead_model": "sonnet", "max_roles": 8}
+MEETING_DEFAULTS = {"role_model": "haiku", "lead_model": "sonnet", "max_roles": 12}
 MODEL_NAME = re.compile(r"[a-z][a-z0-9.-]{0,39}")  # a letter first: a value that starts with "-" could pass as a flag
 LEAD_FILES = ("meeting.md", "candidates.jsonl")  # the lead's two outputs; the launcher reads nothing else from work/
 MEETING_FOLDERS = ("_meeting", "_meeting-report-only")  # under <state>/retros/<day>/; keep in step with retro-meeting
@@ -640,17 +640,17 @@ def hold_meeting(root, state, day, scans, settings, log, mod):
     meeting.mkdir(parents=True, exist_ok=True)
     mod.write_status(meeting, "running")
     deadline = time.monotonic() + MEETING_TIMEOUT
-    left = lambda cap: min(cap, deadline - time.monotonic())  # noqa: E731
+    left = lambda cap, reserve=0: min(cap, deadline - reserve - time.monotonic())  # noqa: E731
     roles = mod.prepare(day, [str(s) for s in scans], root, meeting, settings["max_roles"])
     if not roles["heard"]:
         mod.write_status(meeting, "not-held", "no-roles")
         return "not-held", "no-roles"
     for role in roles["heard"]:
-        if left(ROLE_TIMEOUT) <= 0:
+        if left(ROLE_TIMEOUT, LEAD_TIMEOUT) <= 0:  # the lead call keeps its share of the deadline
             mod.reject(meeting, role, "timeout")
             continue
         code, out = call_model(meeting_agent_command(root, meeting, "role", role_prompt(meeting, role), settings, role=role),
-                               left(ROLE_TIMEOUT), ROLE_OUTPUT_TOKENS, log)
+                               left(ROLE_TIMEOUT, LEAD_TIMEOUT), ROLE_OUTPUT_TOKENS, log)
         if code is None:  # out is the fixed word "timeout" or "error"
             mod.reject(meeting, role, out)
         elif code:
