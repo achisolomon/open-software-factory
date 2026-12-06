@@ -231,7 +231,7 @@ class RetroDailyTests(unittest.TestCase):
         self.assertFalse((day / "due.json").exists())
         for (cmd, kw), mine, other in zip(calls, ("alpha", "beta"), ("beta", "alpha")):
             rules = " ".join(cmd[cmd.index("--allowedTools") + 1:])
-            self.assertEqual(kw["cwd"], str(day / mine))
+            self.assertTrue(Path(kw["cwd"]).name.startswith("sf-retro-"))  # RF-14: not the run folder
             self.assertIn(f"{day}/{mine}/", rules)
             self.assertNotIn(f"{day}/{other}", rules)
             self.assertNotIn(f"{day}/**", rules)
@@ -243,11 +243,11 @@ class RetroDailyTests(unittest.TestCase):
         prompt = cmd[2]
         self.assertEqual(code, 0)
         self.assertEqual(cmd, ["claude", "-p", prompt, "--plugin-dir", "/opt/plugin", "--agent", "software-factory:retro",
-                               "--permission-mode", "dontAsk", "--setting-sources", "project", "--strict-mcp-config",
+                               "--permission-mode", "dontAsk", "--setting-sources", "", "--strict-mcp-config",
                                "--disallowedTools", *self.daily.disallowed_tools(Path.home(), "/w/alpha"),
                                "--allowedTools", *self.daily.allowed_tools(Path("/opt/plugin"), self.state, run_dir, "/w/alpha", "alpha")])
         self.assertTrue(all("," not in rule for rule in cmd[cmd.index("--disallowedTools") + 1:]))
-        self.assertEqual(kw["cwd"], str(run_dir))
+        self.assertNotEqual(kw["cwd"], str(run_dir))  # RF-14: a fresh private folder, see test_retro_headless
         self.assertIn(f"Scan file (already made, read it): {run_dir}/alpha.json", prompt)
         self.assertEqual(json.loads((run_dir / "due.json").read_text()), ["/w/alpha"])
         self.assertTrue((run_dir / "work").is_dir())
@@ -374,7 +374,7 @@ class RetroDailyTests(unittest.TestCase):
 
     def test_the_headless_child_is_not_marked_as_nested_in_the_session_that_started_it(self):
         with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}):
-            self.assertNotIn("CLAUDECODE", self.daily.agent_env())
+            self.assertNotIn("CLAUDECODE", self.daily.agent_env("/w/run"))
 
     def test_a_run_with_nothing_due_still_logs_and_clears_an_old_failure(self):
         self.state.mkdir(parents=True)
@@ -571,8 +571,9 @@ class RetroDailyTests(unittest.TestCase):
 
         with mock.patch.object(self.daily.subprocess, "run", side_effect=fake_run):
             self.assertEqual(self.daily.main(), 0)
-        day = next((self.state / "retros").iterdir())
-        self.assertEqual(cwds, [str(day / "acme")])
+        self.assertEqual(len(cwds), 1)
+        self.assertTrue(Path(cwds[0]).name.startswith("sf-retro-"))
+        self.assertNotIn(str(plain), cwds[0])
 
     def test_the_cap_covers_both_kinds_and_orders_factory_rows_before_report_only_rows(self):  # RT-003 req 4
         rows = [*(self.row(f"/w/r{n}", report_only=True) for n in range(4)), *(self.row(f"/w/f{n}") for n in range(3))]
@@ -1095,8 +1096,8 @@ class MeetingLauncherTests(unittest.TestCase):
         self.assertEqual(self.status(), {"state": "failed", "reason": "run-error"})
 
     def test_the_output_cap_is_set_for_a_meeting_call_only(self):
-        self.assertEqual(self.daily.agent_env(1000)["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1000")
-        self.assertNotIn("CLAUDE_CODE_MAX_OUTPUT_TOKENS", self.daily.agent_env())
+        self.assertEqual(self.daily.agent_env("/w/run", 1000)["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1000")
+        self.assertNotIn("CLAUDE_CODE_MAX_OUTPUT_TOKENS", self.daily.agent_env("/w/run"))
 
 
 if __name__ == "__main__":

@@ -429,10 +429,10 @@ def deliver(subject, recipients, plain, page):
             "--permission-mode", "dontAsk", "--setting-sources", "project",
             "--allowedTools", gmail_send_guard.SEND_TOOL, "--disallowedTools", *SEND_DENIED_TOOLS]
     prompt = SEND_PROMPT + json.dumps({"to": recipients, **fields}, ensure_ascii=False)
-    env = {**load_script("retro-daily").agent_env(), gmail_send_guard.MARKER_ENV: run_id}
     try:
         try:
             with tempfile.TemporaryDirectory() as empty_cwd:
+                env = {**load_script("retro-daily").agent_env(empty_cwd), gmail_send_guard.MARKER_ENV: run_id}
                 run = subprocess.run(argv, input=prompt, capture_output=True, text=True, timeout=SEND_TIMEOUT,
                                      env=env, cwd=empty_cwd)
         except subprocess.TimeoutExpired:

@@ -82,6 +82,73 @@ def is_home_or_above(folder, home):
         return folder == home or folder in home.parents
 
 
+# what a session loads from its folder or parents, and the entries that make git treat a folder as a repository
+PLANTED_NAMES = (".claude", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json", ".git", "HEAD")
+# Where headless working folders are made. None is the system temp folder. A folder under <CLAUDE_PLUGIN_DATA> was not
+# chosen: the spike did not show that a sandboxed write there is refused (RF-14, question 3 not run).
+HEADLESS_PARENT = None
+
+
+class HeadlessFolderError(Exception):
+    """The private working folder was not empty when the call ended, so it was left in place (word: cwd-not-empty)."""
+
+
+def _same_folder(a, b):
+    try:
+        return os.path.samestat(os.stat(a), os.stat(b))
+    except OSError:
+        return False
+
+
+def _skipped(name, folder, home):
+    """True for the two entries every session loads anyway: home's own .claude, and the user's memory file in
+    <home>/.claude when the headless parent sits inside it. By file identity, so a link or case variant cannot hide one."""
+    if name == ".claude" and _same_folder(folder, home):
+        return True
+    user_dir = Path(os.path.realpath(home / ".claude"))
+    parent = None if HEADLESS_PARENT is None else Path(os.path.realpath(HEADLESS_PARENT))
+    inside = parent is not None and user_dir in (parent, *parent.parents)
+    return name == "CLAUDE.md" and inside and _same_folder(folder, user_dir)
+
+
+def planted(folder, home):
+    """The PLANTED_NAMES found in folder or any folder above it (lstat only, any entry type, no link followed). A sandboxed session can write most folders, so a file here would load into a headless call."""
+    real = Path(os.path.realpath(folder))
+    found = []
+    for level in (real, *real.parents):
+        for name in PLANTED_NAMES:
+            try:
+                os.lstat(level / name)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:  # cannot look: fail closed
+                pass
+            if not _skipped(name, level, Path(home)) and name not in found:
+                found.append(name)
+    return found
+
+
+@contextmanager
+def headless_folder():
+    """A fresh private (0700) working folder for one headless call, removed afterwards with rmdir only: rmtree is not
+    safe against a link swapped in during the call. HeadlessFolderError if something is left in it."""
+    parent = HEADLESS_PARENT
+    if parent is not None:
+        Path(parent).mkdir(mode=0o700, parents=True, exist_ok=True)
+        if Path(parent).is_symlink():
+            raise OSError(errno.ELOOP, "the headless parent is a link", str(parent))
+    folder = tempfile.mkdtemp(prefix="sf-retro-", dir=parent)
+    try:
+        yield Path(folder)
+    finally:
+        try:
+            os.rmdir(folder)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise HeadlessFolderError("cwd-not-empty") from None
+
+
 def state_dir():
     default = Path.home() / ".software-factory"
     chosen = os.environ.get("SOFTWARE_FACTORY_HOME")
