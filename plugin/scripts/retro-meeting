@@ -40,6 +40,7 @@ MAX_ROLES = 8
 NOT_ROLES = ("retro", "triage-classifier")
 LEAD_ROLE = "team-lead"
 ROLE_NAME = re.compile(r"[a-z0-9-]{1,40}")
+PLUGIN_PREFIX = "software-factory:"  # how the scan keys a dispatch of this plugin's agent; any other prefix is another plugin's
 REASON_KEY = ROLE_NAME  # a hook-block key in a role input: a short kebab word, else counted under OTHER_KEY
 EFFORTS = ("default", "unknown", "low", "medium", "high", "xhigh", "max")  # the effort words retro-scan can show
 OTHER_KEY = "other"
@@ -55,6 +56,14 @@ REASONS = ("scrub", "lead-failed", "lead-timeout", "run-error", "no-minutes", "n
 UNHEARD = ("timeout", "error", "no-reply", "over-cap")  # fixed words for a role that did not speak
 DISCUSSED, ISSUES, IMPROVE = ("What was discussed", "What issues were found",
                               "How the agents will improve for the next iteration")  # the owner's three questions
+
+
+def role_of(name):
+    """The bare role of a scan key: this plugin's prefix is stripped, a bare name stays, another plugin's key is None."""
+    if not isinstance(name, str):
+        return None
+    bare = name[len(PLUGIN_PREFIX):] if name.startswith(PLUGIN_PREFIX) else name
+    return bare if ROLE_NAME.fullmatch(bare) else None
 
 
 class MeetingError(Exception):
@@ -112,9 +121,11 @@ def pick_roles(tables, root, max_roles=MAX_ROLES):
     agentType is transcript data, so a name counts only when plugins/agents/<name>.md exists. [(role, reason)]."""
     counts = collections.Counter()
     for table in tables:
-        for role, row in table.items():
-            counts[role] += row.get("n", 0) if isinstance(row, dict) else 0
-    real = sorted((r for r in counts if counts[r] > 0 and r not in NOT_ROLES and r != LEAD_ROLE and ROLE_NAME.fullmatch(r)
+        for key, row in table.items():
+            role = role_of(key)
+            if role is not None:
+                counts[role] += row.get("n", 0) if isinstance(row, dict) else 0
+    real = sorted((r for r in counts if counts[r] > 0 and r not in NOT_ROLES and r != LEAD_ROLE
                    and (root / "agents" / f"{r}.md").is_file()), key=lambda r: (-counts[r], r))
     lead = [LEAD_ROLE] if (root / "agents" / f"{LEAD_ROLE}.md").is_file() else []
     return lead + real[:max_roles], [(r, "over-cap") for r in real[max_roles:]]
@@ -132,7 +143,7 @@ def fold_keys(counts, known):
 
 def merge_dispatch(tables, role):
     """One role's rows of all scans summed. shortcut: medians and p90 are n-weighted means, not recomputed from runs."""
-    rows = [t[role] for t in tables if isinstance(t.get(role), dict)]
+    rows = [row for t in tables for key, row in t.items() if role_of(key) == role and isinstance(row, dict)]
     n = sum(r.get("n", 0) for r in rows)
     if not n:
         return None
