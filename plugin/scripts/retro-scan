@@ -83,7 +83,36 @@ CORRECTION = re.compile(r"\b(no|don't|dont|do not|stop|why did|why are|wrong|ins
                         r"never|shouldn't|should not|too slow|too long|waste)\b", re.I)
 PREFERENCE = re.compile(r"\b(i prefer|i want|i'd rather|from now on|always|please use|let's use)\b", re.I)
 PRAISE = re.compile(r"\b(great|perfect|thanks|thank you|nice|good job|well done|love it|works now)\b", re.I)
-HOOK_REASON = re.compile(r"(Blocked: [^.(\n]{0,80}|Software Factory[^:\n]*: [^.\n]{0,80})")
+# Ordered (pattern, slug) rows: the first match names a hook block, so a specific row sits before a general one.
+# The meeting folds a key outside [a-z0-9-]{1,40} into "other", so every slug is a fixed kebab word.
+HOOK_SLUGS = tuple((re.compile(pattern), slug) for pattern, slug in (
+    (r"Software Factory approvals: not yet approved", "approvals-not-approved"),
+    (r"Software Factory approvals: [^\n]{0,60} asks for", "approvals-ask"),
+    (r"Software Factory approvals: ", "approvals"),
+    (r"Software Factory reply check", "reply-check"),
+    (r"Blocked: the question", "ask-no-owner-tag"),
+    (r"Software Factory: this command blocks your turn", "no-wait"),
+    (r"Software Factory gate: this agent may run only", "gate-gh-only"),
+    (r"Software Factory gate: [^\n]*writes a file from the shell", "gate-file-write"),
+    (r"Software Factory gate: ", "gate"),
+    (r"Software Factory: only send_message", "gmail-send-only"),
+    (r"Software Factory: the digest send guard failed", "gmail-guard-failed"),
+    (r"Software Factory: `[^`]*` is outside the project folder", "project-bounds"),
+    (r"Software Factory: project bounds hook cannot load", "project-bounds-load"),
+    (r"Software Factory: retro-check approve", "retro-approve"),
+    (r"Software Factory: shell form", "shell-form"),
+    (r"Blocked: [^\n]*? on `fable`", "model-fable"),
+    (r"Blocked: [^\n]*? is a read-only lookup", "model-haiku-lookup"),
+    (r"Blocked: [^\n]*? on effort", "model-effort"),
+    (r"Blocked: dispatch of [^\n]*? has no explicit `model`", "model-missing"),
+    (r"Blocked: no `cd X && cmd` chains", "user-hook-cd-chain"),
+    (r"Blocked: no `sleep N; cmd` polling", "user-hook-sleep"),
+    (r"Blocked: a shell variable used as the path", "user-hook-variable-path"),
+    (r"Blocked: a `for` loop around", "user-hook-loop"),
+    (r"classifier[^\n]{0,60}no verdict", "classifier-no-verdict"),
+    (r"Software Factory: ", "hook-denied"),
+))
+UNLISTED_HOOK = "unlisted"
 HUMAN_ORIGINS = (None, "human")  # turnOrigin of a message the owner typed; scheduled, task_notification and peer are not
 CRON_PREFIX = 60  # older transcripts carry no flags on a cron prompt: match its first characters against CronCreate
 CRON_MIN = 20  # a shorter prompt is too generic to match anything
@@ -456,8 +485,7 @@ def ask_match(cmd, globs):
 
 
 def hook_reason(text):
-    m = HOOK_REASON.search(text)
-    return re.sub(r"\s+", " ", m.group(1) if m else text[:80]).strip()
+    return next((slug for pattern, slug in HOOK_SLUGS if pattern.search(text)), UNLISTED_HOOK)
 
 
 def owner_record(d):

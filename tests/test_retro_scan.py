@@ -281,7 +281,7 @@ class MeasureTests(unittest.TestCase):
             bash("b", "rtk gh pr create --title x", t + 3, r, off=True),
             result("b", "https://github.com/o/r/pull/1", t + 4, r, error=False),
             bash("c", "cd web && npm test", t + 5, r),
-            result("c", "PreToolUse:Bash hook error: Blocked: cd X && cmd chains do not match allow rules", t + 6, r),
+            result("c", "PreToolUse:Bash hook error: Blocked: no `cd X && cmd` chains (they run outside the sandbox)", t + 6, r),
             bash("d", "python3 /private/tmp/claude-501/x/scratchpad/run_tests.py", t + 7, r, off=True),
             result("d", "ok", t + 8, r, error=False),
             user("perfect, thanks", t + 9, r),
@@ -296,7 +296,7 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(m["sandbox_off"].get("python3 <script>"), 1)
         self.assertEqual(m["errors_by_class"].get("sandbox"), 1)
         self.assertEqual(m["errors_by_class"].get("hook-block"), 1)
-        self.assertTrue(any("cd X" in k for k in m["hook_blocks"]), m["hook_blocks"])
+        self.assertEqual(m["hook_blocks"], {"user-hook-cd-chain": 1})
         self.assertEqual(m["gh_writes"], {"sandboxed": 1, "sandbox-off": 1})
         self.assertEqual(m["user_message_counts"], {"correction": 1, "praise": 1})
         self.assertEqual(len(m["user_messages"]["correction"]), 1)
@@ -660,6 +660,147 @@ class RobustnessTests(unittest.TestCase):
         self.f.session(self.repo, [user("go", NOW - 100, self.repo)])
         m = self.f.run("--project", self.repo, "--since", iso(NOW - 3600), PATH=f"{bin_dir}:{os.environ['PATH']}")
         self.assertEqual((m["github"]["prs_truncated"], m["github"]["ci_runs_truncated"]), (True, False))
+
+
+HOOK_MESSAGES = {  # one real message form per row of HOOK_SLUGS, made-up names
+    "approvals-not-approved": "PreToolUse:Bash hook error: Software Factory approvals: not yet approved by the owner. "
+                              "Return Status: blocked to the Team Lead with Needs: run `terraform apply`.",
+    "approvals-ask": "PreToolUse:Bash hook error: Software Factory approvals: software-developer asks for Bash: "
+                     "npm publish. Reply yes to approve.",
+    "approvals": "PreToolUse:Bash hook error: Software Factory approvals: the ledger is unreadable.",
+    "reply-check": "Stop hook error: Software Factory reply check:\n- Status line missing.\nFix your reply.",
+    "ask-no-owner-tag": "PreToolUse:AskUserQuestion hook error: Blocked: the question 'Pick a db' has a recommended "
+                        "option and no owner tag.",
+    "no-wait": "PreToolUse:Bash hook error: Software Factory: this command blocks your turn (sleep 90). "
+               "Do not wait in the foreground.",
+    "gate-gh-only": "PreToolUse:Bash hook error: Software Factory gate: this agent may run only `gh` from the shell.",
+    "gate-file-write": "PreToolUse:Bash hook error: Software Factory gate: `cat >` writes a file from the shell. "
+                       "Use the Edit or Write tool.",
+    "gate": "PreToolUse:Bash hook error: Software Factory gate: `git push` is external. Approve only if asked.",
+    "gmail-send-only": "PreToolUse:mcp hook error: Software Factory: only send_message may run during the digest send.",
+    "gmail-guard-failed": "PreToolUse:mcp hook error: Software Factory: the digest send guard failed.",
+    "project-bounds": "PreToolUse:Write hook error: Software Factory: `/work/other/a.txt` is outside the project "
+                      "folder /work/acme-notes.",
+    "project-bounds-load": "hook error: Software Factory: project bounds hook cannot load overlay.py (boom).",
+    "retro-approve": "PreToolUse:Bash hook error: Software Factory: retro-check approve, drop, retire change the overlay.",
+    "shell-form": "PreToolUse:Bash hook error: Software Factory: shell form (contract 9.15). Run instead: git status",
+    "model-fable": "PreToolUse:Agent hook error: Blocked: acme-planner on `fable`. Fable is used only when asked.",
+    "model-haiku-lookup": "PreToolUse:Agent hook error: Blocked: Explore is a read-only lookup and runs on `haiku`.",
+    "model-effort": "PreToolUse:Agent hook error: Blocked: software-developer on effort `low`. Code work never runs low.",
+    "model-missing": "PreToolUse:Agent hook error: Blocked: dispatch of software-developer has no explicit `model`.",
+    "user-hook-cd-chain": "PreToolUse:Bash hook error: Blocked: no `cd X && cmd` chains (they run outside the sandbox "
+                          "and prompt). Use absolute paths.",
+    "user-hook-sleep": "PreToolUse:Bash hook error: Blocked: no `sleep N; cmd` polling. Use Monitor with an until-loop.",
+    "user-hook-variable-path": "PreToolUse:Bash hook error: Blocked: a shell variable used as the path of `git -C` "
+                               "cannot be matched by a rule.",
+    "user-hook-loop": "PreToolUse:Bash hook error: Blocked: a `for` loop around git, terraform, gcloud or gh "
+                      "cannot be matched by a rule and prompts.",
+    "classifier-no-verdict": "PreToolUse hook: the auto mode classifier returned no verdict for this command.",
+    "hook-denied": "PreToolUse:mcp hook error: Software Factory: one mail per run.",
+}
+
+
+CATCH_ALL_OK = ("Software Factory: x.",)  # whole-text wrapper around a reason that has its own literal and row
+
+
+def deny_literals():
+    """Every string literal in plugin/hooks that opens like a deny message; an f-string placeholder becomes `x`."""
+    opening = re.compile(r"(?:Blocked: |Software Factory(?! overlay)[a-z ]*: )")  # the overlay text is context, not a deny
+    found = []
+    for hook in sorted((ROOT / "hooks").glob("*.py")):
+        nodes = list(ast.walk(ast.parse(hook.read_text())))
+        parts = set()  # pieces of a bigger string expression: only the whole is a message
+        for n in nodes:
+            parts.update(id(c) for c in string_pieces(n))
+        for node in nodes:
+            if id(node) in parts or not (is_str(node) or string_pieces(node)):
+                continue
+            text = flatten(node)
+            if opening.match(text):
+                found.append((hook.name, text))
+    return found
+
+
+def is_str(node):
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def string_pieces(node):
+    """The parts of an f-string, a `a + b` sum or a `"".join([...])` call; else nothing."""
+    if isinstance(node, ast.JoinedStr):
+        return node.values
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return [node.left, node.right]
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join"
+            and is_str(node.func.value) and len(node.args) == 1 and isinstance(node.args[0], (ast.List, ast.Tuple))):
+        return node.args[0].elts
+    return []
+
+
+def flatten(node):
+    # shortcut: str.format, % formatting and joins over names stay unread (a name becomes `x`), widen when a hook uses them
+    if is_str(node):
+        return node.value
+    pieces = string_pieces(node)
+    if not pieces:
+        return "x"
+    separator = node.func.value.value if isinstance(node, ast.Call) else ""
+    return separator.join(flatten(p) for p in pieces)
+
+
+class HookSlugTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture()
+        self.scan = load_module()
+        self.repo = str(self.f.repo)
+
+    def tearDown(self):
+        self.f.tmp.cleanup()
+
+    def hook_blocks_for(self, message):
+        t = NOW - 600
+        rows = [bash("a", "echo hi", t, self.repo), result("a", message, t + 1, self.repo)]
+        path = self.f.session(self.repo, rows)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            found = self.scan.scan_file(path, NOW - 3600, NOW + 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(found["errors"]["hook-block"], 1, message)
+        return dict(found["hook_blocks"])
+
+    def test_every_table_row_has_a_real_message_that_scans_to_exactly_that_slug(self):
+        slugs = [slug for _, slug in self.scan.HOOK_SLUGS]
+        self.assertEqual(sorted(HOOK_MESSAGES), sorted(slugs))
+        for slug, message in HOOK_MESSAGES.items():
+            with self.subTest(slug=slug):
+                self.assertEqual(self.hook_blocks_for(message), {slug: 1})
+
+    def test_every_deny_message_in_the_hooks_matches_a_row(self):
+        literals = deny_literals()
+        self.assertGreaterEqual(len(literals), 15)  # 19 today; zero means the collector broke
+        for hook, text in literals:
+            with self.subTest(hook=hook, text=text[:60]):
+                slug = self.scan.hook_reason(text)
+                self.assertNotEqual(slug, "unlisted")
+                # the catch-all row must not hide a deleted specific row
+                if slug == "hook-denied":
+                    self.assertTrue(text.startswith(CATCH_ALL_OK), text)
+
+    def test_the_user_level_cd_chain_text_is_never_other(self):
+        key = next(iter(self.hook_blocks_for(HOOK_MESSAGES["user-hook-cd-chain"])))
+        self.assertEqual(key, "user-hook-cd-chain")
+
+    def test_an_unknown_hook_text_is_unlisted(self):
+        self.assertEqual(self.hook_blocks_for("PreToolUse:Bash hook error: a brand new acme-shop rule"),
+                         {"unlisted": 1})
+
+    def test_every_slug_fits_the_meeting_key_pattern(self):
+        loader = importlib.machinery.SourceFileLoader("retro_meeting_under_test", str(ROOT / "scripts" / "retro-meeting"))
+        meeting = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(meeting)
+        slugs = [slug for _, slug in self.scan.HOOK_SLUGS] + ["unlisted"]
+        self.assertGreater(len(slugs), 20)
+        self.assertEqual([s for s in slugs if not meeting.REASON_KEY.fullmatch(s)], [])
 
 
 class DueTests(unittest.TestCase):
