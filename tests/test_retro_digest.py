@@ -407,6 +407,7 @@ class SendTests(DigestTestCase):
 
     def test_a_file_planted_during_a_call_that_sent_keeps_the_marker_and_is_not_sent_again(self):
         parent = self.state / "headless"
+        parent.mkdir()  # R3-02: the parent must exist already
         patch = mock.patch.object(self.digest.overlay, "HEADLESS_PARENT", str(parent))
         patch.start()
         self.addCleanup(patch.stop)

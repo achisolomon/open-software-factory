@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import unicodedata
@@ -136,15 +137,25 @@ def planted(folder, home):
     return found
 
 
+def check_headless_parent(parent):
+    """Refuse (one stderr line, OSError) a parent that is not an absolute, existing, non-link folder owned by this user.
+    The value can come from the environment of whoever started the launcher (R3-02), so it is checked at every use."""
+    try:
+        info = os.lstat(parent) if Path(parent).is_absolute() else None
+    except OSError:
+        info = None
+    if info is None or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        print("retro: the headless parent is not an absolute, existing folder of this user (no link); refusing", file=sys.stderr)
+        raise OSError(errno.EINVAL, "the headless parent is refused", str(parent))
+
+
 @contextmanager
 def headless_folder():
     """A fresh private (0700) working folder for one headless call, removed afterwards with rmdir only: rmtree is not
     safe against a link swapped in during the call. HeadlessFolderError if something is left in it."""
     parent = HEADLESS_PARENT
     if parent is not None:
-        Path(parent).mkdir(mode=0o700, parents=True, exist_ok=True)
-        if Path(parent).is_symlink():
-            raise OSError(errno.ELOOP, "the headless parent is a link", str(parent))
+        check_headless_parent(parent)
     folder = tempfile.mkdtemp(prefix="sf-retro-", dir=parent)
     try:
         yield Path(folder)

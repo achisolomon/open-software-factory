@@ -353,6 +353,24 @@ class CleanupTests(HeadlessBase):
             self.assertEqual(self.start("agent"), "agent-not-started")
         self.assertEqual(self.calls, [])
 
+    def test_a_parent_that_is_not_an_absolute_existing_folder_of_this_user_is_refused_with_one_stderr_line(self):  # R3-02
+        regular_file = self.base / "a-file"
+        regular_file.write_text("x")
+        refused = {"relative": "parent", "missing": str(self.base / "missing"), "file": str(regular_file)}
+        for name, parent in refused.items():
+            with self.subTest(parent=name):
+                self.calls.clear()
+                err = io.StringIO()
+                with mock.patch.object(self.overlay, "HEADLESS_PARENT", parent), contextlib.redirect_stderr(err):
+                    self.assertEqual(self.start("agent"), "agent-not-started")
+                self.assertEqual((self.calls, err.getvalue().count("\n")), ([], 1))
+        self.assertFalse((self.base / "missing").exists())  # a refused parent is not made
+
+    def test_a_parent_owned_by_another_user_is_refused(self):  # R3-02
+        with mock.patch.object(self.overlay.os, "getuid", return_value=os.getuid() + 1):
+            self.assertEqual(self.start("agent"), "agent-not-started")
+        self.assertEqual(self.calls, [])
+
 
 class PlantedFolderTests(unittest.TestCase):
     """overlay.planted(): which names count, which two entries are skipped, and that a link is not followed."""
