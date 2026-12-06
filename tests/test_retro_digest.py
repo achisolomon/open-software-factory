@@ -543,6 +543,8 @@ class DailyLauncherTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log, run_dir = Path(tmp) / "retro.log", Path(tmp) / "run"
             failed = mock.Mock(returncode=1)
+            run_dir.mkdir()
+            (run_dir / "alpha.json").write_text("{}")  # RF-09: the row is stored whenever the scan file exists
             with mock.patch.object(daily, "run_agent", return_value=None), \
                     mock.patch.object(daily.subprocess, "run", return_value=failed) as run:
                 self.assertIsNone(daily.run_project(Path(tmp), Path(tmp), run_dir, {}, "alpha", log))

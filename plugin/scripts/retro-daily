@@ -393,15 +393,37 @@ def run_check(root, sub, project, scan_file, slug, log):
     return json.dumps({"error": f"{sub}-failed"})
 
 
-def run_checks(root, run_dir, project, slug, log):
+def run_checks(root, run_dir, project, slug, log, trend_scan=None):
     """Run the read-only retro-check commands for one factory project and write each result in <run>/, where the agent
-    reads it. A failed check is an error object, never a failed run."""
+    reads it. A failed check is an error object, never a failed run. The trend check reads trend_scan (this run's 7-day
+    scan) when there is one, else the daily scan: the trend compares weeks (F-2)."""
     for sub, path in check_files(run_dir, slug).items():
-        text = run_check(root, sub, project["project"], run_dir / f"{slug}.json", slug, log)
+        scan_file = trend_scan if sub == "trend" and trend_scan else run_dir / f"{slug}.json"
+        text = run_check(root, sub, project["project"], scan_file, slug, log)
         safe_overlay().write_text_safe(path, text + "\n")
 
 
-def run_agent(root, state, run_dir, project, slug, log):
+def week_row(root, run_dir, project, slug, log, now):
+    """The 7-day scan file this run wrote and stored as a week row, or None: a project with a week row under 7 days old
+    gets none, and a failure is one log line, never a failed retro (R9). now is an aware datetime."""
+    week = run_dir / f"{slug}-week.json"
+    try:
+        store = load_script(root, "kpi_store.py")
+        if store.has_recent_week(store.project_key(project["project"]), now):
+            return None
+        since = (now - datetime.timedelta(days=7)).isoformat(timespec="seconds")
+        run = subprocess.run([sys.executable, str(root / "scripts" / "retro-scan"), "--project", project["project"],
+                              "--since", since, "--out", str(week)], capture_output=True, text=True, timeout=SCAN_TIMEOUT)
+        if run.returncode:
+            raise RuntimeError(f"scan exit {run.returncode}")
+        store_kpis(root, week, slug, log, "week")
+        return week
+    except Exception as err:  # noqa: BLE001 - see docstring
+        log_line(log, f"week row failed for {slug}: {type(err).__name__}")
+        return None
+
+
+def run_agent(root, state, run_dir, project, slug, log, now=None):
     """Failure word, or None when the headless run succeeded."""
     if too_broad(project["project"]) or not safe_project(project["project"]):
         return "bad-project"  # a read rule on the whole home folder or disk would defeat the scoping (#197)
@@ -413,7 +435,8 @@ def run_agent(root, state, run_dir, project, slug, log):
     if problem:
         return problem
     if not is_report_only(project):
-        run_checks(root, run_dir, project, slug, log)
+        trend_scan = week_row(root, run_dir, project, slug, log, now or datetime.datetime.now(datetime.timezone.utc))
+        run_checks(root, run_dir, project, slug, log, trend_scan)
     (run_dir / WORK_DIR).mkdir(exist_ok=True)
     prompt = prompt_for(root, state, run_dir, project, slug)
     try:
@@ -432,10 +455,10 @@ def run_agent(root, state, run_dir, project, slug, log):
     return scrub_report(root, run_dir, slug, log) if is_report_only(project) else None
 
 
-def store_kpis(root, run_dir, slug, log):
-    """Append the run's scorecard to the KPI store (RT-015). A failure is one log line, never a failed retro."""
-    cmd = [sys.executable, str(root / "scripts" / "kpi_store.py"), "append", "--scan", str(run_dir / f"{slug}.json"),
-           "--kind", "daily"]
+def store_kpis(root, scan, slug, log, kind):
+    """Append a scan's scorecard to the KPI store as a daily or week row (RT-015). A failure is one log line, never a
+    failed retro."""
+    cmd = [sys.executable, str(root / "scripts" / "kpi_store.py"), "append", "--scan", str(scan), "--kind", kind]
     with open_log(log) as out:
         run = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, timeout=SCAN_TIMEOUT)
         if run.returncode:
@@ -446,8 +469,9 @@ def run_project(root, state, run_dir, project, slug, log):
     """run_agent(), but an unexpected error ends only this project: its type goes to the log, the others still run."""
     try:
         word = run_agent(root, state, run_dir, project, slug, log)
-        if not word:
-            store_kpis(root, run_dir, slug, log)
+        scan = run_dir / f"{slug}.json"
+        if scan.is_file():  # the scan is the project's numbers, whatever the agent did after it
+            store_kpis(root, scan, slug, log, "daily")
         return word
     except Exception as err:  # noqa: BLE001 - see docstring
         log_line(log, f"{type(err).__name__} while running {slug}")

@@ -1,6 +1,7 @@
 """Tests for scripts/retro-daily and scripts/retro-schedule. Nothing here installs a schedule or starts a model."""
 
 import contextlib
+import datetime
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import io
@@ -462,6 +463,120 @@ class RetroDailyTests(unittest.TestCase):
         self.assertEqual(json.loads((run_dir / "acme-notes-verdicts.json").read_text())[0]["verdict"], "reverted")
         retired = [json.loads(line)["status"] for line in (self.state / "overlay" / "entries.jsonl").read_text().splitlines()]
         self.assertEqual(retired, ["retired"])
+
+    NOW = datetime.datetime(2026, 12, 6, 12, 0, tzinfo=datetime.timezone.utc)
+
+    def seed_week_row(self, age_days):
+        """A 7-day week row of /w/alpha that ended age_days before NOW, in the real store file."""
+        key = load("kpi_store.py").project_key("/w/alpha")
+        row = {"schema": 1, "kind": "week", "project_key": key, "window_days": 7, "groups": {},
+               "until": (self.NOW - datetime.timedelta(days=age_days)).isoformat()}
+        (self.state / "kpi").mkdir(parents=True, exist_ok=True)
+        with open(self.state / "kpi" / "history.jsonl", "a", encoding="utf-8") as store:
+            store.write(json.dumps(row) + "\n")
+
+    def run_traced(self, step, agent_code=0, week_code=0, scan_code=0):
+        """step(run_dir, log) runs one launcher function while retro-scan, retro-check, kpi_store and the agent are fakes.
+        Returns (result, every argv, run folder, log text). The fake scan writes its --out file unless its code is not 0."""
+        run_dir = Path(tempfile.mkdtemp(dir=self.base))
+        log, calls = self.state / "run.log", []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[0] == "claude":
+                return done(agent_code)
+            if cmd[1].endswith("retro-scan"):
+                out = Path(cmd[cmd.index("--out") + 1])
+                code = week_code if out.name.endswith("-week.json") else scan_code
+                if not code:
+                    out.write_text("{}")
+                return done(code)
+            return done(0, "{}")
+
+        stdout = io.StringIO()
+        with mock.patch.object(self.daily.subprocess, "run", side_effect=fake_run), contextlib.redirect_stdout(stdout):
+            result = step(run_dir, log)
+        self.assertEqual(stdout.getvalue(), "")  # F-14
+        return result, calls, run_dir, log.read_text() if log.exists() else ""
+
+    @staticmethod
+    def stored(calls, kind):
+        return [c for c in calls if c[1].endswith("kpi_store.py") and c[c.index("--kind") + 1] == kind]
+
+    def run_project_step(self, run_dir, log):
+        row = {"project": "/w/alpha", "report_only": False}
+        return self.daily.run_project(ROOT, self.state, run_dir, row, "alpha", log)
+
+    def test_the_daily_row_is_stored_when_the_agent_exits_1_after_a_good_scan(self):  # RF-09
+        word, calls, run_dir, _ = self.run_traced(self.run_project_step, agent_code=1)
+        self.assertEqual(word, "agent-failed 1")
+        daily = self.stored(calls, "daily")
+        self.assertEqual(len(daily), 1)
+        self.assertEqual(daily[0][daily[0].index("--scan") + 1], str(run_dir / "alpha.json"))
+
+    def test_no_daily_row_is_stored_when_the_scan_failed(self):  # RF-09
+        word, calls, _, _ = self.run_traced(self.run_project_step, scan_code=2)
+        self.assertEqual(word, "scan-failed 2")
+        self.assertEqual(self.stored(calls, "daily"), [])
+
+    def week_step(self, now=None):
+        return lambda run_dir, log: self.daily.week_row(
+            ROOT, run_dir, {"project": "/w/alpha"}, "alpha", log, now or self.NOW)
+
+    def test_with_no_week_row_one_extra_scan_runs_for_the_last_7_days_and_one_week_row_is_stored(self):  # RF-09
+        week, calls, run_dir, log = self.run_traced(self.week_step())
+        scans = [c for c in calls if c[1].endswith("retro-scan")]
+        self.assertEqual(len(scans), 1)
+        since = datetime.datetime.fromisoformat(scans[0][scans[0].index("--since") + 1])
+        self.assertLess(abs(since - (self.NOW - datetime.timedelta(days=7))), datetime.timedelta(minutes=1))
+        self.assertEqual(scans[0][scans[0].index("--out") + 1], str(run_dir / "alpha-week.json"))
+        stored = self.stored(calls, "week")
+        self.assertEqual([c[c.index("--scan") + 1] for c in stored], [str(run_dir / "alpha-week.json")])
+        self.assertEqual((week, log), (run_dir / "alpha-week.json", ""))
+
+    def test_a_week_row_3_days_old_means_no_extra_scan_and_no_new_row(self):  # RF-09
+        self.seed_week_row(age_days=3)
+        week, calls, _, log = self.run_traced(self.week_step())
+        self.assertEqual((week, calls, log), (None, [], ""))
+
+    def test_a_week_row_8_days_old_does_not_stop_the_extra_scan(self):  # RF-09
+        self.seed_week_row(age_days=8)
+        week, calls, _, _ = self.run_traced(self.week_step())
+        self.assertEqual(len(self.stored(calls, "week")), 1)
+
+    def trend_scan_of(self, calls):
+        trend = [c for c in calls if c[1].endswith("retro-check") and c[2] == "trend"]
+        self.assertEqual(len(trend), 1)
+        return trend[0][trend[0].index("--metrics") + 1]
+
+    def run_agent_step(self, run_dir, log):
+        return self.daily.run_agent(ROOT, self.state, run_dir, {"project": "/w/alpha", "report_only": False}, "alpha",
+                                    log, now=self.NOW)
+
+    def test_the_trend_check_reads_the_week_scan_when_this_run_wrote_one(self):  # RF-09, F-2
+        _, calls, run_dir, _ = self.run_traced(self.run_agent_step)
+        self.assertEqual(self.trend_scan_of(calls), str(run_dir / "alpha-week.json"))
+        self.assertEqual(len(self.stored(calls, "week")), 1)
+
+    def test_the_trend_check_reads_the_daily_scan_when_no_week_scan_was_written(self):  # RF-09, F-2
+        self.seed_week_row(age_days=3)
+        _, calls, run_dir, _ = self.run_traced(self.run_agent_step)
+        self.assertEqual(self.trend_scan_of(calls), str(run_dir / "alpha.json"))
+        self.assertEqual(self.stored(calls, "week"), [])
+
+    def test_a_failed_week_scan_is_one_log_line_and_changes_neither_result_nor_daily_row_nor_trend_input(self):  # RF-09
+        word, calls, run_dir, log = self.run_traced(self.run_project_step, week_code=3)
+        self.assertIsNone(word)
+        self.assertEqual(log, "retro: week row failed for alpha: RuntimeError\n")
+        self.assertEqual(self.stored(calls, "week"), [])
+        self.assertEqual(len(self.stored(calls, "daily")), 1)
+        self.assertEqual(self.trend_scan_of(calls), str(run_dir / "alpha.json"))
+
+    def test_a_report_only_row_gets_no_week_scan(self):  # RF-09
+        row = {"project": "/w/acme", "report_only": True}
+        _, calls, _, _ = self.run_traced(
+            lambda run_dir, log: self.daily.run_agent(ROOT, self.state, run_dir, row, "acme", log, now=self.NOW))
+        self.assertEqual([c for c in calls if c[1].endswith("retro-scan") and "--out" in c and "-week" in c[-1]], [])
 
     def test_a_failed_project_scan_skips_that_agent_run_only(self):
         self.scan_code = 2

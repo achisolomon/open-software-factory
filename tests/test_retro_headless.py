@@ -82,6 +82,7 @@ class HeadlessBase(unittest.TestCase):
         for patch in (mock.patch.dict(os.environ, {"HOME": str(self.home), "SOFTWARE_FACTORY_HOME": str(self.state)}),
                       mock.patch.object(self.overlay, "HEADLESS_PARENT", str(self.parent)),
                       mock.patch.object(self.daily, "scan_project", return_value=None),
+                      mock.patch.object(self.daily, "week_row", return_value=None),  # RF-09: no scan is made here
                       mock.patch("shutil.rmtree", side_effect=AssertionError("rmtree must never run"))):
             patch.start()
             self.addCleanup(patch.stop)
