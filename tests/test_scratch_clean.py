@@ -94,7 +94,6 @@ class ScratchCleanTests(unittest.TestCase):
         git("-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i")
         wt = self.scratch / "mut-T-1"
         git("-C", str(repo), "worktree", "add", "-q", str(wt), "HEAD")
-        (wt / "dirty.txt").write_text("changed")
         result = run(wt, factory_tmp=self.scratch)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(wt.exists())

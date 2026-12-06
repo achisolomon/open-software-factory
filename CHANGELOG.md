@@ -2,6 +2,16 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.11.3 (2026-12-06)
+
+A safety release for the scratch and worktree cleanup. Update soon.
+
+- **Cleanup never follows a link.** The session scratch cleanup opens every folder without following links and checks that it is the folder it planned to clean. A scratch folder that was replaced by a link, or swapped while it is being cleaned, is kept and named, and nothing outside it is removed. (#649, #651)
+- **Uncommitted work is always kept.** Worktree removal, `scratch-clean`, and the session start and end cleanup all keep any git folder with uncommitted changes, and any folder they cannot fully check, and print one line that names it. This covers a dirty worktree, a dirty clone, another repository's worktree, a session folder that is itself a git folder, and a broken `.git` pointer. If `git` cannot list the worktrees, nothing is removed. (#82, #650, #651)
+- **Removal runs no repository code.** Removing a worktree no longer runs filter drivers or other repository-configured commands. (#650)
+- **Cleanup stays inside the hook time limit.** The start sweep and the end cleanup each have a deadline. When time runs out, the rest is kept, not removed, and the context line still prints. Names in the printed lines are escaped. (#651)
+- **Open-source setup.** CI, a security policy, issue and pull request templates, and a contributor guide. (#44)
+
 ## 0.11.2 (2026-12-05)
 
 - **The retro covers all your projects, with lessons and action items.** It looks at the sessions of the last week in every project, not just factory ones. A project that does not use the factory gets a report only, and nothing is changed in it. Lessons and action items are listed and applied. The headless retro runs exact, quoted command lines, so its allow list holds.
