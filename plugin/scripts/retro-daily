@@ -40,6 +40,9 @@ MODEL_NAME = re.compile(r"[a-z][a-z0-9.-]{0,39}")  # a letter first: a value tha
 LEAD_FILES = ("meeting.md", "candidates.jsonl")  # the lead's two outputs; the launcher reads nothing else from work/
 MEETING_FOLDERS = ("_meeting", "_meeting-report-only")  # under <state>/retros/<day>/; keep in step with retro-meeting
 WORK_DIR = "work"  # the agent's only run subfolder; keep in step with retro-check
+# Empty on purpose: no project, user or local settings file loads into a headless call, only the --plugin-dir hooks
+# (spike on Claude Code 2.1.316: the plugin hook ran, a hook planted in the working folder did not).
+SETTING_SOURCES = ""
 DISALLOWED = ("WebFetch", "WebSearch", "Agent", "mcp__*")
 SECRET_FOLDERS = (".ssh", ".aws", ".config/gcloud")  # never readable, even if a scoped rule would cover them
 SECRET_PROJECT_GLOBS = ("**/.env*", "**/*.pem", "**/*.key", "**/*.tfstate*", "**/credentials*.json", "**/.npmrc",
@@ -275,7 +278,7 @@ def agent_command(root, state, run_dir, row, slug, prompt):
     allowed = (report_only_tools(root, run_dir) if report_only else allowed_tools(root, state, run_dir, project, slug))
     denied = [*disallowed_tools(Path.home(), project), *(["Bash"] if report_only else [])]
     return ["claude", "-p", prompt, "--plugin-dir", str(root), "--agent", "software-factory:retro",
-            "--permission-mode", "dontAsk", "--setting-sources", "project", "--strict-mcp-config",
+            "--permission-mode", "dontAsk", "--setting-sources", SETTING_SOURCES, "--strict-mcp-config",
             "--disallowedTools", *denied,
             "--allowedTools", *allowed]
 
@@ -346,13 +349,15 @@ def run_agent(root, state, run_dir, project, slug, log):
     prompt = prompt_for(root, state, run_dir, project, slug)
     try:
         with open_log(log) as out:
-            run = subprocess.run(agent_command(root, state, run_dir, project, slug, prompt),
-                                 stdout=out, stderr=subprocess.STDOUT, cwd=str(run_dir), timeout=AGENT_TIMEOUT,
-                                 env=agent_env())
+            word, run = private_call(log, lambda cwd: subprocess.run(
+                agent_command(root, state, run_dir, project, slug, prompt), stdout=out, stderr=subprocess.STDOUT,
+                cwd=str(cwd), timeout=AGENT_TIMEOUT, env=agent_env()))
     except subprocess.TimeoutExpired:
         return "agent-timeout"
     except OSError:
         return "agent-not-started"
+    if word:
+        return word
     if run.returncode:
         return f"agent-failed {run.returncode}"
     return scrub_report(root, run_dir, slug, log) if is_report_only(project) else None
@@ -426,7 +431,7 @@ def meeting_agent_command(root, meeting, kind, prompt, settings, role=None, scan
     if not all(safe_rule_path(p) for p in (root, meeting, *scans)):  # not an assert: python -O would drop it
         raise ValueError("paths must be rule-safe before they go into a rule")
     common = ["claude", "-p", prompt, "--plugin-dir", str(root), "--permission-mode", "dontAsk",
-              "--setting-sources", "project", "--strict-mcp-config"]
+              "--setting-sources", SETTING_SOURCES, "--strict-mcp-config"]
     denied = ["--disallowedTools", *DISALLOWED, "Bash", *(read_rule(Path.home() / f) for f in SECRET_FOLDERS)]
     if kind == "role":  # --tools "" does not hide Glob and Grep (spike): deny them too, so two layers hold
         return [*common, "--agent", f"software-factory:{role}", "--model", settings["role_model"], "--tools", "", *denied,
@@ -436,17 +441,39 @@ def meeting_agent_command(root, meeting, kind, prompt, settings, role=None, scan
     return [*common, "--agent", "software-factory:retro", "--model", settings["lead_model"], *denied, "--allowedTools", *allowed]
 
 
-def call_model(argv, timeout, output_cap, cwd):
-    """(exit code, stdout) of one meeting call, or (None, word) for "timeout" or "error". The model's text is returned
-    to the caller and never logged (it is untrusted and may hold a secret)."""
+def private_call(log, start):
+    """(word, result) of start(folder) run in a fresh private working folder (S-1). word is None when the call ran clean,
+    else a fixed failure word and result is None: cwd-planted (nothing started), cwd-planted-after (a settings, memory
+    or MCP file appeared during the call, so its output is not used) or cwd-not-empty. A timeout or OSError from start
+    goes to the caller; the folder is removed first."""
+    overlay, home = safe_overlay(), Path.home()
     try:
-        run = subprocess.run(argv, capture_output=True, text=True, cwd=str(cwd), timeout=max(1, timeout),
-                             env=agent_env(output_cap), stdin=subprocess.DEVNULL)  # an open pipe costs a 3 s wait per call
+        with overlay.headless_folder() as folder:
+            if overlay.planted(folder, home):
+                log_line(log, "headless start refused: cwd-planted")
+                return "cwd-planted", None
+            result = start(folder)
+            if overlay.planted(folder, home):
+                log_line(log, "headless run failed: cwd-planted-after")
+                return "cwd-planted-after", None
+            return None, result
+    except overlay.HeadlessFolderError:
+        log_line(log, "headless run failed: cwd-not-empty")
+        return "cwd-not-empty", None
+
+
+def call_model(argv, timeout, output_cap, log):
+    """(exit code, stdout) of one meeting call, or (None, word) for "timeout" or "error" (also for a refused folder: the
+    reason is in the log). The model's text is returned to the caller and never logged (it is untrusted)."""
+    try:
+        word, run = private_call(log, lambda cwd: subprocess.run(
+            argv, capture_output=True, text=True, cwd=str(cwd), timeout=max(1, timeout), env=agent_env(output_cap),
+            stdin=subprocess.DEVNULL))  # an open pipe costs a 3 s wait per call
     except subprocess.TimeoutExpired:
         return None, "timeout"
     except OSError:
         return None, "error"
-    return run.returncode, run.stdout
+    return (None, "error") if word else (run.returncode, run.stdout)
 
 
 def role_prompt(meeting, role):
@@ -522,7 +549,7 @@ def hold_meeting(root, state, day, scans, settings, log, mod):
             mod.reject(meeting, role, "timeout")
             continue
         code, out = call_model(meeting_agent_command(root, meeting, "role", role_prompt(meeting, role), settings, role=role),
-                               left(ROLE_TIMEOUT), ROLE_OUTPUT_TOKENS, meeting)
+                               left(ROLE_TIMEOUT), ROLE_OUTPUT_TOKENS, log)
         if code is None:  # out is the fixed word "timeout" or "error"
             mod.reject(meeting, role, out)
         elif code:
@@ -533,7 +560,7 @@ def hold_meeting(root, state, day, scans, settings, log, mod):
                 log_line(log, f"meeting role {role} reply rejected: {kind}")
     clear_lead_work(meeting)
     code, word = call_model(meeting_agent_command(root, meeting, "lead", lead_prompt(root, meeting), settings),
-                            left(LEAD_TIMEOUT), LEAD_OUTPUT_TOKENS, meeting)
+                            left(LEAD_TIMEOUT), LEAD_OUTPUT_TOKENS, log)
     if code is None or code:
         reason = "lead-timeout" if word == "timeout" else "lead-failed"
         mod.write_status(meeting, "failed", reason)
@@ -548,7 +575,7 @@ def hold_report_only_meeting(root, state, day, scans, settings, log, mod):
     clear_lead_work(meeting)
     mod.write_status(meeting, "running")
     code, word = call_model(meeting_agent_command(root, meeting, "report-only", report_only_prompt(root, meeting, scans), settings,
-                                                  scans=scans), LEAD_TIMEOUT, REPORT_ONLY_OUTPUT_TOKENS, meeting)
+                                                  scans=scans), LEAD_TIMEOUT, REPORT_ONLY_OUTPUT_TOKENS, log)
     minutes = meeting / WORK_DIR / "meeting.md"
     if code is None or code or not minutes.is_file():
         reason = "lead-timeout" if word == "timeout" else "lead-failed"
