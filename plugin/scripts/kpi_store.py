@@ -78,7 +78,7 @@ def make_record(scan, kind):
     card = scan.get("scorecard") or {}
     supporting = {}
     for key in retro_kpi.SUPPORTING:
-        value = retro_kpi.scalar(key, card.get(key))[0]
+        value = retro_kpi.scalar(key, card.get(retro_kpi.SUPPORTING_SOURCE.get(key, key)))[0]
         supporting[key] = value if is_number(value) else None
     return {"schema": SCHEMA, "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "project_slug": slug_of(scan["project"]), "project_key": project_key(scan["project"]),

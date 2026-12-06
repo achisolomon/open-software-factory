@@ -641,7 +641,8 @@ def run(a):
     if a.cmd == "writable":
         return cmd_writable()
     if a.cmd == "kpis":
-        return {"groups": retro_kpi.groups_table(), "supporting": list(retro_kpi.SUPPORTING)}, 0
+        return {"groups": retro_kpi.groups_table(), "supporting": list(retro_kpi.SUPPORTING),
+                "supporting_labels": retro_kpi.SUPPORTING_LABELS}, 0
     if a.cmd == "trend":
         return cmd_trend(str(Path(a.project).resolve()), a.metrics)
     return cmd_publish(a.report, str(Path(a.project).resolve()), a.sha, a.metrics, a.changes, a.verdicts)

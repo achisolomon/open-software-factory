@@ -684,6 +684,29 @@ class ScorecardRowsTests(DigestTestCase):
         self.assertEqual([(s["day"], s["projects"]) for s in earlier], [("2026-12-05", 1)])
         self.assertEqual(snap["as_of"], ["2026-12-05"])
 
+    def test_tokens_against_a_row_made_before_the_cache_read_change_say_n_m_not_an_arrow(self):
+        window = {"since": "2026-12-05T00:00:00+00:00", "until": "2026-12-05T10:00:00+00:00"}
+        old = self.digest.kpi_store.make_record(dict(scan("/p/a", 4.0), window=window), "daily")
+        del old["supporting"]["tokens_per_pr_with_cache_reads"]
+        self.digest.kpi_store.append(old)
+        self.put_scan("a", scan("/p/a", 5.0), "2026-12-06")
+        earlier, snap = self.digest.load_periods(self.state, "2026-12-06")
+        cost = dict((label, rest) for title, rows in self.digest.kpi_rows(snap, earlier[-1]) if title == "Cost"
+                    for label, *rest in rows)["Tokens per PR (no cache reads)"]
+        self.assertEqual(cost[:3], ["15", "n/m", "n/m"])
+        self.assertIn("Cost 15 tokens (last period n/m)", self.digest.headline(snap, earlier[-1]))
+
+    def test_tokens_from_a_pre_change_row_reached_by_the_newest_row_fallback_say_n_m(self):
+        window = {"since": "2026-12-05T00:00:00+00:00", "until": "2026-12-05T10:00:00+00:00"}
+        old = self.digest.kpi_store.make_record(dict(scan("/p/a", 4.0), window=window), "daily")
+        del old["supporting"]["tokens_per_pr_with_cache_reads"]
+        self.digest.kpi_store.append(old)
+        _earlier, snap = self.digest.load_periods(self.state, "2026-12-06")
+        cost = dict((label, rest) for title, rows in self.digest.kpi_rows(snap, None) if title == "Cost"
+                    for label, *rest in rows)["Tokens per PR (no cache reads)"]
+        self.assertEqual(snap["as_of"], ["2026-12-05"])
+        self.assertEqual(cost[0], "n/m")
+
     def test_build_prints_only_the_digest_path_and_render_prints_nothing(self):
         with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
             self.digest.render(self.state, DAY)

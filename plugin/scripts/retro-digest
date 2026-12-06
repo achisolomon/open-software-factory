@@ -115,7 +115,7 @@ def snapshot(day, rows):
 
 
 def pairs(records):
-    return [(r["groups"], r.get("whys") or {}) for r in records]
+    return [retro_kpi.row_pair(r) for r in records]
 
 
 def week_snapshots(records, day):
