@@ -147,10 +147,11 @@ ROWS = [
 
 # no-ask rows that cos_approve.py still leaves to settings: a command substitution, terraform (never auto-approved),
 # and every git push (owner 2026-12-11: git push runs outside the sandbox, so cos_approve.py never answers it; the
-# PreToolUse hooks still treat these rows as no-ask)
+# PreToolUse hooks still treat these rows as no-ask), and `gh pr close --delete-branch|-d`, which starts git outside
+# the sandbox to delete the local branch (same owner rule)
 COS_NEVER_AUTO = {"issue-body-from-file", "terraform-apply-dev", "push-feature", "push-delete-feature",
                   "push-colon-delete-feature", "push-tag", "push-tags-all", "push-refs-tag", "P5-push-tag-source",
-                  "P6-push-tags-source", "P7-push-refs-tags-source"}
+                  "P6-push-tags-source", "P7-push-refs-tags-source", "R1-pr-close-delete-branch", "pr-close-d-feature"}
 # PermissionRequest only: the PreToolUse hooks may stay silent on these, cos_approve.py must not answer allow
 COS_SILENT = ("python3 x.py", "curl https://example.com", "rm f", "gh workflow run deploy.yml", "gh secret set X",
               "terraform -chdir=infra/dev apply", "git add . && git commit -m x",

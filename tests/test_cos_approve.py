@@ -296,8 +296,13 @@ class UnsandboxedGitTests(CosApproveBase):
     def test_final_f2_gh_that_starts_git_itself_gets_silence(self):
         self.assert_silent(("gh pr checkout 12", "gh issue develop 5 -c", "gh issue develop 5 --checkout",
                             "gh issue develop 5 -n x -c", "gh pr merge 3 -d", "gh pr merge 3 --squash --delete-branch",
-                            "gh pr merge 3 -sd", "gh -R acme/app pr checkout 12"), "git-unsandboxed")
-        self.assert_allowed(("gh issue develop 5 -n x", "gh pr view 12"))
+                            "gh pr merge 3 -sd", "gh -R acme/app pr checkout 12", "gh pr co 5",
+                            "gh pr -R acme/app checkout 5", "gh pr --repo acme/app checkout 5",
+                            "gh pr --repo=acme/app co 5", "gh pr -Racme/app checkout 5",
+                            "gh issue -R acme/app develop -c 1", "gh pr close 3 -d", "gh pr close 3 --delete-branch",
+                            "gh pr close 3 -cd", "gh pr --web checkout 5"), "git-unsandboxed")
+        self.assert_allowed(("gh issue develop 5 -n x", "gh pr view 12", "gh pr -R acme/app view 12",
+                             "gh pr close 3 -c done"))
 
     def test_sandboxed_git_and_gh_with_the_sandbox_off_are_still_answered(self):
         self.assert_allowed(("git status", "git stash push -m x"))

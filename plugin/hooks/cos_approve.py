@@ -381,10 +381,28 @@ def gh_runs_git(rest):
     """True when gh would start git itself, outside the sandbox (owner, 2026-12-11: never answered here):
     `pr checkout`, `issue develop --checkout|-c` and `pr merge --delete-branch|-d`. A short-flag cluster holding the
     letter counts too, even when the letter sits in an attached value (silence is the safe side)."""
+    rest = without_repo_option(rest)
+    if rest[:1] in (["pr"], ["issue"]) and (len(rest) < 2 or rest[1].startswith("-")):
+        return True  # an option before the subcommand hides which subcommand runs
+
     def flagged(long_name, letter):
         return any(w.startswith(long_name) or re.fullmatch(rf"-[A-Za-z]*{letter}.*", w, re.S) for w in rest[2:])
-    return (rest[:2] == ["pr", "checkout"] or (rest[:2] == ["issue", "develop"] and flagged("--checkout", "c"))
-            or (rest[:2] == ["pr", "merge"] and flagged("--delete-branch", "d")))
+    return (rest[:2] in (["pr", "checkout"], ["pr", "co"])
+            or (rest[:2] == ["issue", "develop"] and flagged("--checkout", "c"))
+            or (rest[:2] in (["pr", "merge"], ["pr", "close"]) and flagged("--delete-branch", "d")))
+
+
+def without_repo_option(args):
+    """args with every -R/--repo option and its value removed (-R x, -Rx, --repo x, --repo=x), wherever it sits."""
+    kept, skip = [], False
+    for word in args:
+        if skip:
+            skip = False
+        elif word in GH_REPO_FLAGS:
+            skip = True
+        elif not (word.startswith("--repo=") or (word.startswith("-R") and not word.startswith("--"))):
+            kept.append(word)
+    return kept
 
 
 def gh_names_foreign_host(words):
@@ -510,7 +528,7 @@ def gh_reason(words, env, cwd, root):
     """(why a gh command gets no answer or None, the words to run)."""
     if any(env.get(name) for name in GH_HOST_ENV) or any(long_prefix_of(w, ("--hostname",)) for w in words):
         return "gh-host", words
-    if gh_runs_git(gh_args(words)):
+    if gh_runs_git(words[1:]):
         return "git-unsandboxed", words
     if gh_names_foreign_host(words):
         return "foreign-host", words
