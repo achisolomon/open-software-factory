@@ -2,6 +2,24 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.12.2 (2026-12-11)
+
+Far fewer approval prompts: only production changes ask. Update soon.
+
+**What to do:** if your own `settings.json` has ask rules for `gh pr close`, `git push * --delete`, `git worktree remove --force` or non-prod `terraform apply`, remove them; `scripts/approval-matrix --settings ~/.claude/settings.json` lists every rule that still prompts on a non-prod action. Keep your force-push and destroy asks.
+
+- **Issue work never asks.** Creating, editing, commenting, labeling, closing and reopening issues, board moves and sub-issue links pass for repos whose owner is yours. Bodies from a file or a variable pass. Issue delete, issue transfer and other owners' repos still ask.
+- **PRs and branches.** PR create (with `--head`), edit, comment, ready, review and close pass. A merge into a non-prod branch passes when it pins the reviewed commit. Deleting a branch that is not main, develop or a prod target passes, including `gh pr close -d`. Worktree removal passes.
+- **Tags and releases.** Creating and pushing tags to your own origin, and `gh release create` and `edit`, pass. Tag deletes, tag force-moves, a tag pushed onto a prod branch, and release or asset deletes still ask.
+- **Approval matrix test.** `tests/test_owner_approval_matrix.py` runs every owner-approval action through all Bash hooks: 47 must not ask, 34 must ask.
+- **Laptop guard.** With `SOFTWARE_FACTORY_REMOTE_ONLY=1` in a laptop's settings env, factory dispatches are refused there and sent to the always-on host. Off by default. (#740)
+
+**Behavior changes:**
+
+- Any `gh` write on a repo you don't own, by `-R`, URL, `GH_REPO` or a flag before the subcommand, asks.
+- A GraphQL mutation passes only for sub-issue and board-item mutations. One with a fragment or comment asks.
+- A tag push passes only to `origin`, alone on the line, when every push URL of origin is a github.com repo you own.
+
 ## 0.12.1 (2026-12-06)
 
 A fix release for the daily retro, its meeting and its KPIs. Update soon.

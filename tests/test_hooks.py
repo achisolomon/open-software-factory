@@ -58,7 +58,7 @@ class GateTests(unittest.TestCase):
         if agent_id:
             payload["agent_id"] = agent_id
         # Blank the variables the gate reads so the developer's own environment cannot change a verdict.
-        blank = dict.fromkeys(("PGHOST", "PGHOSTADDR", "PGSERVICE", "MYSQL_HOST", "DATABASE_URL", "GH_REPO",
+        blank = dict.fromkeys(("PGHOST", "PGHOSTADDR", "PGSERVICE", "MYSQL_HOST", "DATABASE_URL", "GH_REPO", "GH_HOST",
                                "DOCKER_HOST", "DOCKER_CONTEXT"), "")
         hook_env = {"TMPDIR": self.tmpdir, **blank, **(env or {})}
         result = run("gate.py", payload, env=hook_env)
@@ -94,7 +94,6 @@ class GateTests(unittest.TestCase):
             "git push origin", "git push --force origin feature/x", "git push origin +feature/x",
             "git push -f origin feature/x", "git push origin :feature/x", "git push --delete origin feature/x",
             "git push --tags origin feature/x", "git push --all origin", "git push origin $BRANCH",
-            "git push origin refs/tags/v1",
             # git expands these shorthand destinations to full refs
             "git push origin x:heads/main", "git push origin x:tags/v1", "git push origin x:remotes/origin/main",
             "git push origin trunk", "git push origin release-1.0", "git push origin hotfix/urgent",
@@ -121,9 +120,9 @@ class GateTests(unittest.TestCase):
             "git \\\n  push origin main",
             "git push 2>&1 | tee push.log",
             "cat <<EOF | bash\ngit push\nEOF",
-            "gh pr create --fill",
             "gh -R owner/repo pr merge 12 --squash",
-            "gh release create v1.0.0",
+            "gh release delete v1.0.0",
+            "gh release create v1.0.0 -R evilorg/x",
             "gh secret set TOKEN",
             "gh workflow run deploy.yml",
             "gh issue delete 4",
@@ -164,7 +163,7 @@ class GateTests(unittest.TestCase):
             "bash <<'EOF'\ngit push\nEOF",
             "echo 'git push' | sh",
             "watch git push",
-            "x=$(gh pr create)",
+            "x=$(gh pr merge 5)",
             "if true; then git push; fi",
             "for b in a; do git push origin $b; done",
             "kubectl --context=prod delete pod x",
@@ -426,6 +425,275 @@ class GateTests(unittest.TestCase):
         self.assert_decision(
             ["gh issue create -R achisolomon/software-factory -t x -b y"], None, cwd=self.repo_cased)
 
+    def test_issue_work_in_another_repo_of_the_same_owner_does_not_ask(self):
+        self.assert_decision([
+            "gh issue create -R achisolomon/other -t x -b y",
+            "gh -R achisolomon/other issue comment 5 --body hi",
+            "gh issue close 5 -R Achisolomon/Other --comment done",
+            "gh label create bug -R achisolomon/other",
+            "gh pr comment 5 -R achisolomon/other -b hi",
+            "GH_REPO=achisolomon/other gh issue edit 5 --add-label x",
+            "gh api -X POST repos/achisolomon/other/issues/5/comments -f body=x",
+            "gh api -X PATCH repos/achisolomon/other/issues/5 -f state=closed",
+            "gh api -X PATCH repos/{owner}/{repo}/issues/5 -f state=closed",
+        ], None, cwd=self.repo)
+
+    def test_issue_work_for_another_owner_or_without_an_origin_asks(self):
+        self.assert_decision([
+            "gh issue comment 5 -R someone/else -b hi",
+            "gh label create bug -R someone/else",
+            "gh pr comment 5 -R someone/else -b hi",
+            "gh api -X POST repos/someone/else/issues/5/comments -f body=x",
+            "gh api -X PATCH repos/someone/else/issues/5 -f state=closed",
+            "gh api -X PATCH repos/achisolomon/software-factory/pulls/5 -f state=closed",
+            "gh api -X PATCH repos/achisolomon/software-factory",
+            "gh pr edit 5 -R achisolomon/other --title x",  # not issue-family: only the session's own repo
+        ], "ask", cwd=self.repo)
+        self.assert_decision(["gh issue comment 1 -R achisolomon/other -b x"], "ask", cwd=self.no_origin)
+
+    def test_issue_work_in_a_workspace_folder_uses_the_owners_of_its_projects(self):
+        self.assert_decision(["gh issue create -R achisolomon/other -t x -b y"], None, cwd=self.workspace)
+        self.assert_decision(["gh issue create -R someone/else -t x -b y"], "ask", cwd=self.workspace)
+
+    def test_delete_and_transfer_still_ask_for_the_same_owner(self):
+        self.assert_decision([
+            "gh issue delete 4 -R achisolomon/other", "gh issue transfer 4 achisolomon/other",
+            "gh label delete bug -R achisolomon/other", "gh project delete 1", "gh project item-delete 1",
+            "gh project field-delete --id 1", "gh api -X DELETE repos/achisolomon/other/issues/comments/5",
+        ], "ask", cwd=self.repo)
+
+    def test_a_run_time_text_value_in_issue_work_does_not_ask(self):
+        self.assert_decision([
+            "gh -R achisolomon/software-factory issue comment 5 --body \"$(cat /abs/f.md)\"",
+            "gh issue comment 5 --body \"$BODY\"",
+            "gh issue comment 5 --body=\"$BODY\"",
+            "gh issue create --title \"$T\" --body-file \"$F\" --label x",
+            "gh issue close 5 -c \"$(cat /abs/f.md)\"",
+            "gh pr comment 5 -b \"$(cat /abs/f.md)\"",
+        ], None, cwd=self.repo)
+
+    def test_a_run_time_word_anywhere_else_in_gh_still_asks(self):
+        self.assert_decision([
+            "gh -R \"$REPO\" issue comment 5 --body hi",
+            "gh issue \"$VERB\" 5",
+            "gh issue comment \"$N\" --body hi",
+            "gh issue comment 5 --body hi \"$FLAG\"",
+            "gh issue comment 5 -R --body \"$BODY\"",  # --body is -R's value here, so $BODY is a positional
+            "gh pr merge 5 --body \"$BODY\"",
+            "gh issue delete \"$N\"",
+            "gh issue comment 5 --body-file=$F",
+            "gh issue edit 5 --add-label --body \"$B\"",  # --body is the label here: kills the text-flag position check
+        ], "ask", cwd=self.repo)
+
+    def test_graphql_documents_the_reader_does_not_parse_ask(self):  # security F1-F3, verify F1
+        self.assert_decision([
+            "gh api graphql -f 'query=mutation { ...addSubIssue } fragment addSubIssue on Mutation "
+            "{ deleteIssue(input: {issueId: \"I_x\"}) { clientMutationId } }'",
+            "gh api graphql -f 'query=mutation { addSubIssue(input: {issueId: \"I_a\", subIssueId: \"I_b\", "
+            "clientMutationId: \"\"\"p\\\"\"\" q \"\"\"}) { clientMutationId } deleteIssue(input: {issueId: \"I_x\", "
+            "clientMutationId: \"\"\"r\"\"\"}) { clientMutationId } }'",
+            "gh api graphql -f $'query=mutation { addSubIssue(input: {}) { clientMutationId } # note\\r "
+            "deleteIssue(input: {issueId: \"I_x\"}) { clientMutationId } }'",
+            "gh api graphql -f 'query=mutation { addSubIssue(input: {}) { clientMutationId } ... "
+            "{ deleteIssue(input: {issueId: \"A\"}) { clientMutationId } } }'",
+            "gh api graphql -f 'query=mutation { addSubIssue(input: {}) { clientMutationId } } # c'",
+            "gh api graphql -f 'query=mutation { addSubIssue(input: {}) { clientMutationId } } fragment F on X { id }'",
+        ], "ask", cwd=self.repo)
+
+    def test_issue_develop_keeps_the_exact_repo_rule(self):  # security F4
+        self.assert_decision(["gh issue develop 1 -R achisolomon/software-factory --name b"], None, cwd=self.repo)
+        self.assert_decision([
+            "gh issue develop 1 -R achisolomon/other --name b",
+            "gh issue develop 1 -c \"$X\"",
+            "gh issue develop 1 --branch-repo evilorg/x --name b",
+        ], "ask", cwd=self.repo)
+
+    def test_a_flag_before_the_subcommand_asks(self):  # security F5
+        self.assert_decision([
+            "gh --body issue pr merge 5",
+            "gh pr --body comment merge 5",
+            "gh --preview issue api -X PUT repos/achisolomon/x/pulls/1/merge",
+            "gh --body issue secret set TOKEN --body v",
+            "gh -b \"$B\" issue comment 5",
+            "gh --body issue pr merge 5",
+        ], "ask", cwd=self.repo)
+        self.assert_decision([
+            "gh --repo achisolomon/software-factory issue comment 5 --body hi",
+            "gh -R achisolomon/software-factory issue comment 5 --body hi",
+            "gh --version",
+            "gh status",
+        ], None, cwd=self.repo)
+
+    def test_an_issue_or_pr_url_names_the_target_repo(self):  # security F6, verify F2
+        self.assert_decision([
+            "gh issue comment https://github.com/evilorg/x/issues/1 --body b",
+            "gh issue close https://github.com/evilorg/x/issues/1",
+            "gh pr comment https://github.com/evilorg/x/pull/1 --body b",
+            "gh issue edit https://github.com/evilorg/x/issues/1 --title t",
+            "gh issue comment https://ghe.example.com/achisolomon/x/issues/1 --body b",
+        ], "ask", cwd=self.repo)
+        self.assert_decision([
+            "gh issue comment https://github.com/achisolomon/other/issues/1 --body b",
+            "gh pr comment https://github.com/achisolomon/other/pull/1 --body b",
+        ], None, cwd=self.repo)
+
+    def test_gh_variables_exported_earlier_in_the_line_are_targets(self):  # security F7, F10
+        self.assert_decision([
+            "export GH_REPO=evilorg/x && gh issue create --title t --body b",
+            "GH_REPO=evilorg/x && gh issue create --title t --body b",
+            "export GH_HOST=ghe.example.com && gh issue comment 1 --body b",
+        ], "ask", cwd=self.repo)
+        self.assert_decision(["export GH_REPO=achisolomon/other && gh issue create --title t --body b"], None,
+                             cwd=self.repo)
+
+    def test_pr_create_ready_and_close_pass_for_the_sessions_owner_only(self):  # T-ISSUE-2 rows 1-3
+        self.assert_decision([
+            "gh pr create --fill --head feature/x",
+            "gh pr create --title t --body b --base dev --head feature/x",
+            "gh pr create --title \"$T\" --head=feature/x",
+            "gh pr create --draft -H feature/x",
+            "gh pr create -Hfeature/x --fill",
+            "gh pr ready 12",
+            "gh pr close 12",
+            "gh pr close 12 -c done",
+            "gh pr create -R achisolomon/other --fill --head feature/x",
+        ], None, cwd=self.repo)
+        self.assert_decision([
+            "gh pr create -R evilorg/x --fill --head feature/x",
+            "gh pr close https://github.com/evilorg/x/pull/1",
+            "gh pr ready 12 -R evilorg/x",
+            "gh pr merge 12 --squash",  # unprovable here: no facts, so it still asks
+        ], "ask", cwd=self.repo)
+
+    def test_pr_create_without_a_literal_head_asks(self):  # T2-6: gh would push the current branch
+        self.assert_decision([
+            "gh pr create --fill",
+            "gh pr create --title t --body b --base dev",
+            "gh pr create --title -H --body b",  # -H is the title here
+            "gh pr create --head \"$B\" --fill",
+            "gh pr create --head --fill",
+            "gh pr create --head= --fill",
+        ], "ask", cwd=self.repo)
+
+    def test_pr_close_that_deletes_the_head_branch_asks_without_a_proof(self):  # T-ISSUE-3: no facts here
+        self.assert_decision([
+            "gh pr close 5 --delete-branch",
+            "gh pr close 5 -d",
+            "gh pr close production -d",
+            "gh pr close 5 -R achisolomon/other -d",
+            "gh pr close 5 -dc done",
+            "gh pr close 5 --delete-branch=true",
+        ], "ask", cwd=self.repo)
+
+    def test_branch_removal_and_tag_pushes_without_provable_facts_ask(self):  # T-ISSUE-2 rows 6-10
+        self.assert_decision([
+            "git push origin --delete feature/x",
+            "git push origin :feature/x",
+            "git branch -D feature/x",
+            "gh api -X DELETE repos/achisolomon/software-factory/git/refs/heads/feature-x",
+            "gh api -X DELETE repos/evilorg/x/git/refs/heads/feature-x",
+        ], "ask", cwd=self.repo)
+
+    def test_tag_work_and_releases_never_ask_for_the_sessions_repo(self):  # T-ISSUE-3
+        self.assert_decision([
+            "git tag v1.2.3", "git tag -a v1.2.3 -m release", "git tag -d v1.2.3", "git push origin refs/tags/v1.0.0",
+            "git push --tags origin", "git push origin --tags", "gh release create v1.0.0 --notes n",
+            "gh release edit v1.0.0 --notes n",
+        ], None, cwd=self.repo)
+        # S3-1, S3-2: another remote, GIT_DIR, -C and release delete-asset still ask
+        self.assert_decision(["git push upstream --tags", "git push upstream v1.0.0",
+                              "GIT_DIR=/tmp/other/.git git push origin --tags",
+                              "git -C ../other push origin refs/tags/v1.0.0:refs/tags/v2",
+                              "gh release delete-asset v1 a.zip"], "ask", cwd=self.repo)
+
+    def test_a_push_of_a_name_that_is_a_tag_goes_unless_forced_deleted_or_sent_to_prod(self):  # T-ISSUE-3
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@x", "-c",
+                        "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "c"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "tag", "v1.0.0"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "branch", "feature/src"], check=True)
+        self.assert_decision(["git push origin v1.0.0"], None, cwd=self.repo)
+        self.assert_decision(["git push origin feature/x", "git push origin feature/src:feature/y",
+                              "git push origin refs/heads/feature/src:feature/y", "git push origin HEAD:feature/y"],
+                             None, cwd=self.repo)
+        self.assert_decision(["git push origin refs/tags/v1.0.0:refs/tags/x", "git push origin v1.0.0:refs/tags/v9.9.9"], None,
+                             cwd=self.repo)
+        # a tag source into a prod branch, a force or a delete still asks, as does any unknown source; an unqualified
+        # destination may be a remote branch, so with no facts proving it non-prod it asks too
+        self.assert_decision(["git push origin v1.0.0:v9.9.9", "git push origin tags/v1.0.0:x", "git push origin refs/tags/v1.0.0:x","git push origin v1.0.0:production", "git push origin v1.0.0:refs/heads/main",
+                              "git push --force origin v1.0.0", "git push origin +v1.0.0",
+                              "git push origin --delete v1.0.0", "git push origin :refs/tags/v1.0.0",
+                              "git push origin missing:feature/y",
+                              "git push origin abc123:feature/y", "git push origin refs/remotes/origin/x:feature/y"],
+                             "ask", cwd=self.repo)
+
+    def test_round_two_security_probes(self):  # F12 K1-K3, F13 U5-U7, F14 E1 and E5, F15, N2 S3
+        self.assert_decision([
+            "gh label create bug -fRevilorg/x",
+            "gh label create bug -fR evilorg/x",
+            "gh pr review 1 --approve -wRevilorg/x",
+            "gh issue create -eR evilorg/x",
+            "gh issue develop https://github.com/evilorg/x/issues/1 --name b",
+            "gh pr review https://github.com/evilorg/x/pull/1 --approve",
+            "gh pr edit https://github.com/evilorg/x/pull/1 --title t",
+            "set -a && source gh.env && gh issue create --title t --body b",
+            ". ./gh.env && gh issue create --title t --body b",
+            "read GH_REPO <<< evilorg/x; export GH_REPO; gh issue create --title t --body b",
+            "gh project edit 1 --owner achisolomon --visibility PUBLIC",
+        ], "ask", cwd=self.repo)
+        self.assert_decision([
+            "gh project item-add 1 --owner @me --url https://github.com/achisolomon/other/issues/1",
+            "gh label create bug -fR achisolomon/software-factory",
+            "gh repo clone https://github.com/evilorg/x",
+        ], None, cwd=self.repo)
+
+    def test_owner_flags_and_host_are_checked(self):  # security F8, F10, F11
+        self.assert_decision([
+            "gh project item-add 1 --owner evilorg --url https://github.com/achisolomon/other/issues/1",
+            "gh project copy 1 --source-owner achisolomon --target-owner evilorg --title t",
+            "gh pr comment 1 --delete-last --yes",
+            "gh issue comment 1 --delete-last",
+        ], "ask", cwd=self.repo)
+        self.assert_decision([
+            "gh project item-add 1 --owner achisolomon --url https://github.com/achisolomon/other/issues/1",
+            "gh project item-list 1 --owner evilorg",
+        ], None, cwd=self.repo)
+        self.assert_decision(["gh issue comment 1 -R achisolomon/other --body b"], "ask", cwd=self.repo,
+                             env={"GH_HOST": "ghe.example.com"})
+        self.assert_decision(["gh issue comment 1 -R achisolomon/other --body b"], None, cwd=self.repo,
+                             env={"GH_HOST": "github.com"})
+
+    def test_allowed_graphql_mutations_do_not_ask(self):
+        self.assert_decision([
+            "gh api graphql -f query='mutation { addSubIssue(input: {issueId: \"A\", subIssueId: \"B\"}) { issue { id } } }'",
+            "gh api graphql -f query='mutation { a1: addSubIssue(input: {issueId: \"A\", subIssueId: \"B\"}) { issue { id } } "
+            "a2: addSubIssue(input: {issueId: \"A\", subIssueId: \"C\"}) { issue { id } } }'",
+            "gh api graphql -f query='mutation M($p: ID!) { updateProjectV2ItemFieldValue(input: {projectId: $p}) "
+            "{ projectV2Item { id } } }'",
+            "gh api graphql -f query='mutation { addProjectV2ItemById(input: {}) { item { id } } "
+            "removeSubIssue(input: {}) { issue { id } } reprioritizeSubIssue(input: {}) { issue { id } } }'",
+            "gh api graphql -f query='query { viewer { login } }' -f note='the mutation word'",
+        ], None, cwd=self.repo)
+
+    def test_other_graphql_mutations_and_unreadable_queries_ask(self):
+        self.assert_decision([
+            "gh api graphql -f query='mutation { deleteIssue(input: {issueId: \"A\"}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { transferIssue(input: {}) { issue { id } } }'",
+            "gh api graphql -f query='mutation { closeIssue(input: {issueId: \"A\"}) { issue { id } } }'",
+            "gh api graphql -f query='mutation { addSubIssue(input: {}) { issue { id } } "
+            "addComment(input: {}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { a: deleteProjectV2Item(input: {}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { addSubIssue(input: {}) { issue { id } } "
+            "deleteIssue(input: {}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { addSubIssue(input: {}) { issue { id } } } "
+            "mutation { deleteIssue(input: {}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation query { deleteIssue(input: {}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { ...F }'",
+            "gh api graphql -f query='Mutation { addSubIssue(input: {}) { issue { id } } }'",
+            "gh api graphql -F query=@q.graphql",
+            "gh api graphql -f query=\"$Q\"",
+            "gh api graphql --input q.json",
+        ], "ask", cwd=self.repo)
+
     def test_asks_for_round_one_db_and_runner_forms(self):
         self.assert_decision([
             "psql --dbname=postgres://u@db.example.com/x -c \"DELETE FROM t\"",  # #98
@@ -621,6 +889,20 @@ class GateTests(unittest.TestCase):
         import gate
         with unittest.mock.patch.dict(os.environ, {k: "x" for k in gate.HOOK_ENV}):
             self.assertEqual(set(gate.hook_env()), set(gate.HOOK_ENV) - {"DATABASE_URL"})
+
+    def test_origin_regex_anchors_the_github_host(self):
+        sys.path.insert(0, str(HOOKS))
+        self.addCleanup(sys.path.remove, str(HOOKS))
+        import gate
+        for url in ("https://github.com/me/own.git", "https://github.com/me/own", "https://x:tok@GitHub.com/me/own/",
+                    "ssh://git@github.com/me/own.git", "git@github.com:me/own.git"):
+            self.assertEqual(gate.ORIGIN.search(url).groups()[0], "me", url)
+        for url in ("https://evil.example/github.com/me/own.git", "https://evil.example/a/b/github.com/me/own",
+                    "ssh://git@evil.example/github.com/me/own.git", "git@evil.example:/github.com/me/own.git",
+                    "https://github.com:x@evil.example/github.com/me/own", "/tmp/github.com/me/own",
+                    "file:///tmp/github.com/me/own", "https://a#@github.com/me/own", "https://github.com/me/own/x",
+                    "https://github.com.evil.example/me/own", "ssh://git@github.com:me/own"):
+            self.assertIsNone(gate.ORIGIN.search(url), url)
 
     def test_ignores_malformed_input(self):
         for raw in ("not json", "[]", json.dumps({"tool_input": {}}), json.dumps({"tool_input": {"command": 3}})):

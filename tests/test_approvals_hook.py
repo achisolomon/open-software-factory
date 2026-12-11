@@ -274,7 +274,7 @@ class MergeAllowTests(ProjectFixture):
             "--admin": (MERGE + " --admin", {}),
             "--auto with all checks green [236]": (MERGE + " --auto", {}),
             "an unknown flag": (MERGE + " --subject-prefix x", {}),
-            "no --match-head-commit [236]": ("gh pr merge 12 --squash", {}),
+            "no --match-head-commit [236], owner 2026-12-11: keep the pin": ("gh pr merge 12 --squash", {}),
             "a different --match-head-commit [236]": ("gh pr merge 12 --match-head-commit def456", {}),
             "a branch selector": ("gh pr merge feature-x --match-head-commit abc123", {}),
             "a draft PR": (MERGE, {"isDraft": True}),
@@ -292,6 +292,103 @@ class MergeAllowTests(ProjectFixture):
                 self.set_view(pr_view(**changes))
                 self.assertIsNone(self.approvals_says(command))
                 self.assertEqual(self.gate_says(command), "ask")
+
+    def test_d_with_a_head_the_facts_list_as_prod_is_prod(self):  # T2-7: not only the built-in shared names
+        self.write_facts(self.facts_text("branch:main, branch:prod-eu, tag:*", DEFAULT_NONPROD))
+        self.set_view(pr_view(headRefName="prod-eu"))
+        self.assert_non_prod(MERGE)
+        self.assertIn("-d would delete", self.assert_prod(MERGE + " -d"))
+
+    def test_branch_removal_is_allowed_only_for_non_prod_branches(self):  # T-ISSUE-2
+        project = str(self.project)
+        for repo, push in ((None, False), ("o/r", False), ("O/R", False), (None, True)):
+            with self.subTest(repo=repo, push=push):
+                verdict = approvals.classify_branches(["feature/x"], project, self.env, {}, repo, push)
+                self.assertEqual(verdict[0], "non-prod", verdict)
+        for names, extra in ((["main"], {}), (["feature/x"], {"agent_id": "a1"})):
+            with self.subTest(names=names, extra=extra):
+                self.assertEqual(approvals.classify_branches(names, project, self.env, extra)[0], "prod")
+        self.assertEqual(approvals.classify_branches(["feature/x"], project, {**self.env, "GH_REPO": "o/r"}, {})[0],
+                         "prod")
+        self.assertIn("another repo", approvals.classify_branches(["feature/x"], project, self.env, {}, "o/other")[1])
+
+    def test_a_push_url_other_than_the_factory_origin_is_prod(self):  # T2-4: origin must push where the facts live
+        self.git("config", "remote.origin.pushurl", "https://github.com/evilorg/x.git")
+        self.addCleanup(self.git, "config", "--unset", "remote.origin.pushurl")
+        verdict = approvals.classify_branches(["feature/x"], str(self.project), self.env, {}, push=True)
+        self.assertEqual(verdict[0], "prod", verdict)
+        self.assertEqual(self.gate_says("git push origin --delete feature/x"), "ask")
+        self.assertIsNone(self.gate_says("git branch -D feature/x"))  # local only: no push URL involved
+
+    def test_a_removal_that_may_reach_another_repo_or_remote_asks(self):  # T2-3, T2-4, T2-9, Security P/A rows
+        for command in ("git push upstream --delete feature/x",
+                        "GIT_DIR=/tmp/other/.git git push origin --delete feature/x",
+                        "export GIT_DIR=/tmp/other/.git && git push origin --delete feature/x",
+                        "GIT_DIR=/tmp/other/.git; git push origin --delete feature/x",
+                        "HOME=/tmp/x git push origin --delete feature/x",  # another gitconfig, another insteadOf
+                        "cd /tmp/other && git push origin --delete feature/x",
+                        "env -C /tmp/other git push origin --delete feature/x",
+                        "GH_CONFIG_DIR=/tmp/x gh api -X DELETE repos/o/r/git/refs/heads/feature-x",
+                        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.url "
+                        "GIT_CONFIG_VALUE_0=https://github.com/evilorg/x git push origin --delete feature/x",
+                        "git --work-tree=/tmp/x push origin --delete feature/x",
+                        "git --namespace=x push origin --delete feature/x",
+                        "git -c core.hooksPath=x push origin --delete feature/x",
+                        "git -C . push origin --delete feature/x",
+                        "git --git-dir=.git branch -D feature/x", "GIT_DIR=/tmp/o/.git git branch -D feature/x",
+                        "gh api -X DELETE repos/o/other/git/refs/heads/feature-x",
+                        "gh api -X DELETE https://api.github.com/repos/o/other/git/refs/heads/feature-x",
+                        "GH_REPO=o/other gh api -X DELETE repos/{owner}/{repo}/git/refs/heads/feature-x",
+                        "gh api -X DELETE repos/{owner}/{repo}/git/refs/heads/feature-x",
+                        "gh api -X DELETE repos/o/r/git/refs/heads//main",
+                        "gh api -X DELETE repos/o/r/git/refs/heads//feature-x",
+                        "git push origin --delete refs/heads//feature-x"):
+            with self.subTest(command=command):
+                self.assertEqual(self.gate_says(command), "ask")
+
+    def test_a_delete_of_a_name_that_is_a_local_tag_asks(self):  # T2-8
+        self.git("tag", "-f", "v9.9.9")
+        for command in ("git push origin --delete v9.9.9", "git push origin :v9.9.9"):
+            with self.subTest(command=command):
+                self.assertEqual(self.gate_says(command), "ask")
+
+    def test_a_tag_source_goes_to_a_tag_but_not_to_a_prod_branch(self):  # T-ISSUE-3, was T2-2 P5-P7
+        self.git("tag", "-f", "v9.9.9")
+        self.write_facts(self.facts_text("branch:main, branch:prod-eu, tag:*", DEFAULT_NONPROD))
+        for command in ("git push origin v9.9.9:v8.8.8", "git push origin tags/v9.9.9:x",
+                        "git push origin refs/tags/v9.9.9:x", "git push origin refs/tags/v9.9.9:refs/tags/v8"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.gate_says(command))
+        for command in ("git push origin nobranch:feature/y", "git push origin v9.9.9:main",
+                        "git push origin v9.9.9:production", "git push origin v9.9.9:refs/heads/main",
+                        "git push origin v9.9.9:prod-eu", "git push origin +v9.9.9:v8"):
+            with self.subTest(command=command):
+                self.assertEqual(self.gate_says(command), "ask")
+        self.assertIsNone(self.gate_says("git push origin main:feature/y"))
+
+    def test_the_gate_lets_a_non_prod_branch_go_and_asks_for_a_prod_one(self):  # T-ISSUE-2
+        for command in ("git push origin --delete feature/x", "git push origin :feature/x", "git branch -D feature/x",
+                        "gh api -X DELETE repos/o/r/git/refs/heads/feature-x"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.gate_says(command))
+        for command in ("git push origin --delete main", "git push origin :main", "git branch -D main",
+                        "gh api -X DELETE repos/o/r/git/refs/heads/main",
+                        "gh api -X DELETE repos/other/r/git/refs/heads/feature-x",
+                        "gh api -X DELETE repos/o/r/git/refs/tags/v1", "git push origin --delete feature/x main"):
+            with self.subTest(command=command):
+                self.assertEqual(self.gate_says(command), "ask")
+
+    def test_pushing_a_tag_does_not_ask_but_deleting_or_forcing_one_does(self):  # T-ISSUE-3
+        self.git("tag", "-f", "v9.9.9")
+        for command in ("git push origin v9.9.9", "git push origin --tags", "git push -u origin v9.9.9"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.gate_says(command))
+        for command in ("git push --force origin v9.9.9", "git push origin +v9.9.9", "git push -f origin --tags",
+                        "git push origin --tags --delete", "git push origin --delete v9.9.9", "git push --tags",
+                        "git push origin --tags v9.9.9", "git push origin --force-with-lease v9.9.9"):
+            with self.subTest(command=command):
+                self.assertEqual(self.gate_says(command), "ask")
+        self.assertIsNone(self.gate_says("git push origin feature/x"))
 
     def test_d_with_a_feature_head_is_allowed_for_260(self):
         self.assert_non_prod(MERGE + " -d")
@@ -372,9 +469,23 @@ class ProgramResolutionTests(ProjectFixture):
                 self.assert_prod(command)
 
     def test_only_merge_is_classified(self):
-        for command in ("gh pr view 12", "gh pr close 12", "terraform destroy", "terraform plan", "tofu init", "terraform fmt"):
+        for command in ("gh pr view 12", "terraform destroy", "terraform plan", "tofu init", "terraform fmt"):
             with self.subTest(command=command):
                 self.assertIn("only `gh pr merge`", self.assert_prod(command))
+
+    def test_pr_close_with_d_is_non_prod_only_for_a_non_prod_head(self):  # T-ISSUE-3
+        CLOSE = "gh pr close 12 -d"
+        self.assert_non_prod(CLOSE)
+        self.assert_non_prod("gh pr close 12 --delete-branch -c done")
+        self.set_view(pr_view(headRefName="main"))
+        self.assertIn("-d would delete", self.assert_prod(CLOSE))
+        self.set_view(pr_view(isCrossRepository=True))
+        self.assert_prod(CLOSE)
+        self.set_view(pr_view())
+        for command in ("gh pr close 12", "gh pr close production -d", "gh pr close 12 -dc done",
+                        "gh pr close 12 --delete-branch=true", "gh pr close 12 13 -d", "gh pr close 12 -d -R o/other"):
+            with self.subTest(command=command):
+                self.assert_prod(command)
 
 
 class FactsTrustTests(ProjectFixture):
@@ -898,9 +1009,10 @@ class ExpansionAfterTheHookTests(ProjectFixture):
         self.assert_silent(['terraform -chdir=infra/dev plan -var="x=$Y"'])
 
     def test_run_time_text_values_ask_314(self):
-        self.assert_unparsed(['gh issue comment 5 --body "$(cat f)"', 'gh issue comment 12 --body "$(cat notes.md)"',
-                              'gh issue create --title "$T" --body "$B"', 'gh issue create --title="$T" -b x',
-                              'gh api repos/{owner}/{repo}/issues -f body="$B" -f title=x'])
+        self.assert_unparsed(['gh api repos/{owner}/{repo}/issues -f body="$B" -f title=x'])
+        # Issue work never asks (T-ISSUE-1): a quoted run-time value of a text flag passes.
+        self.assert_silent(['gh issue comment 5 --body "$(cat f)"', 'gh issue comment 12 --body "$(cat notes.md)"',
+                            'gh issue create --title "$T" --body "$B"', 'gh issue create --title="$T" -b x'])
 
     HEREDOC_COMMENT = "gh issue comment 5 --body-file - <<'EOF'\nsee $(echo merge) and `date`\nEOF"
 

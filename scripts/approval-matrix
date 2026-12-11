@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""For each no-ask row of the owner approval matrix, print the settings rule that would still prompt or block it.
+
+Usage: approval-matrix --settings <settings.json> [--settings <more.json> ...]
+
+Matching follows Claude Code's Bash rules: `Bash(prefix *)` is a glob on the command, `Bash(cmd)` is exact,
+`Bash(cmd:*)` is the old prefix form, bare `Bash` matches everything. deny beats ask beats allow. With no allow rule,
+a command is auto-allowed only when the sandbox is on and its first word is not in sandbox.excludedCommands.
+Prints rule strings only, never other settings content. Exit 0 when every row is clean, 1 otherwise.
+shortcut: compound commands are split on && || ; | without quote handling, and `$(...)` is not looked into.
+"""
+
+import argparse
+import importlib.util
+import json
+import re
+import sys
+from pathlib import Path
+
+MATRIX = Path(__file__).resolve().parents[1] / "tests" / "test_owner_approval_matrix.py"
+
+
+def load_rows():
+    sys.path.insert(0, str(MATRIX.parent))
+    spec = importlib.util.spec_from_file_location("owner_matrix", MATRIX)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return [(row[0], module.expand(row[1], module.SETTINGS_PATHS)) for row in module.ROWS if row[2] == "no-ask"]
+
+
+def load_settings(paths):
+    merged = {"allow": [], "ask": [], "deny": [], "excluded": [], "sandbox": False, "auto": True}
+    for path in paths:
+        data = json.loads(Path(path).read_text())
+        perms = data.get("permissions", {})
+        for key in ("allow", "ask", "deny"):
+            merged[key] += perms.get(key, [])
+        box = data.get("sandbox", {})
+        merged["excluded"] += box.get("excludedCommands", [])
+        merged["sandbox"] = merged["sandbox"] or bool(box.get("enabled"))
+        merged["auto"] = merged["auto"] and box.get("autoAllowBashIfSandboxed", True)
+    return merged
+
+
+def matches(rule, command):
+    if rule == "Bash":
+        return True
+    found = re.fullmatch(r"Bash\((.*)\)", rule, re.S)
+    if not found:
+        return False
+    pattern = found.group(1)
+    if pattern.endswith(":*"):
+        pattern = pattern[:-2] + " *"
+    tail = ""
+    if pattern.endswith(" *"):  # "git push *" also matches bare "git push"
+        pattern, tail = pattern[:-2], "(?: .*)?"
+    regex = "".join(".*" if ch == "*" else re.escape(ch) for ch in pattern) + tail
+    return re.fullmatch(regex, command, re.S) is not None
+
+
+def first_rule(rules, command):
+    return next((rule for rule in rules if matches(rule, command)), None)
+
+
+def verdict(settings, command):
+    parts = [p.strip() for p in re.split(r"&&|\|\||;|\|", command) if p.strip()] or [command]
+    for level in ("deny", "ask"):
+        for part in parts:
+            rule = first_rule(settings[level], part)
+            if rule:
+                return f"{level} rule {rule}"
+    for part in parts:
+        if first_rule(settings["allow"], part):
+            continue
+        word = part.split()[0] if part.split() else ""
+        excluded = any(word == e.split()[0] or part.startswith(e) for e in settings["excluded"] if e.split())
+        if settings["sandbox"] and settings["auto"] and not excluded:
+            continue
+        return "not allowed"
+    return None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--settings", action="append", required=True)
+    args = parser.parse_args(argv)
+    settings = load_settings(args.settings)
+    bad = 0
+    for row_id, command in load_rows():
+        result = verdict(settings, command)
+        if result:
+            bad += 1
+            print(f"{row_id}: {result}")
+    print(f"{bad} of {len(load_rows())} no-ask rows would still prompt or block")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
