@@ -100,6 +100,11 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/approval_ledger.py\" request",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/cos_approve.py\"",
+            "timeout": 15
           }
         ]
       }

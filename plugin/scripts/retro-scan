@@ -1344,6 +1344,41 @@ def with_git_count(gh_result, project, since, until):
     return {**gh_result, "merged_prs": count, "prs_truncated": False, "merged_prs_source": "git"}
 
 
+PROMPTS_LOG = "attention/prompts.jsonl"
+PROMPT_SHAPES_TOP = 5
+
+
+def prompt_rows(project, since, until):
+    """Rows of the permission-dialog log inside the window that belong to project. Bad lines and a missing file are skipped."""
+    rows = []
+    try:
+        lines = (overlay.state_dir() / PROMPTS_LOG).read_text(errors="ignore").splitlines()
+    except OSError:
+        return rows
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        t = stamp(d.get("ts")) if isinstance(d, dict) else None
+        cwd = d.get("cwd") if t is not None else None
+        if not isinstance(cwd, str) or not since <= t <= until:
+            continue
+        if (project_root(cwd) or (all_projects() and repo_root(cwd))) == project:
+            rows.append(d)
+    return rows
+
+
+def prompt_counts(project, since, until, ask_hits):
+    """The owner-attention counts: from the prompts log when it has rows in the window, else from the ask rules."""
+    rows = prompt_rows(project, since, until)
+    if not rows:
+        return {"approval_prompts": ask_hits, "cos_approved": 0, "owner_shapes": {}, "approval_source": "ask-rules"}
+    owner = collections.Counter(str(d.get("shape") or "unknown") for d in rows if d.get("decision") == "owner")
+    return {"approval_prompts": sum(owner.values()), "cos_approved": sum(d.get("decision") == "cos-allow" for d in rows),
+            "owner_shapes": dict(owner.most_common(PROMPT_SHAPES_TOP)), "approval_source": "prompts-log"}
+
+
 def measure(project, since, until=None, branch=None, with_github=True, run_checks=False):
     until = until or time.time()
     globs = load_ask_globs()
@@ -1392,9 +1427,10 @@ def measure(project, since, until=None, branch=None, with_github=True, run_check
                 "hook_blocks": sum(total["hook_blocks"].values()), "sandbox_off": sum(total["sandbox_off"].values()),
                 "ask_hits": sum(total["ask_hits"].values()), "corrections": counts["correction"],
                 "dispatches": sum(len(v) for v in dispatches.values())}
+    headline.update(prompt_counts(project, since, until, headline["ask_hits"]))
     unmerged = reviews_not_merged(project)
     rejected = sum(main["approvals"]["user-rejected"] for main in mains)
-    owner_counts = {"approval_prompts": metric(headline["ask_hits"]), "corrections": metric(headline["corrections"]),
+    owner_counts = {"approval_prompts": metric(headline["approval_prompts"]), "corrections": metric(headline["corrections"]),
                     "interventions": metric(headline["corrections"] + rejected)}
     return {
         "project": project, "window": {"since": iso(since), "until": iso(until), "branch": branch},

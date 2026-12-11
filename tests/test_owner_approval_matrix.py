@@ -17,11 +17,15 @@ import json
 import shlex
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_approvals_hook as tah  # noqa: E402
+
+import cos_approve  # noqa: E402  (tah put plugin/hooks on sys.path)
 
 ROOT = tah.ROOT
 SHA = "abc123"
@@ -141,7 +145,15 @@ ROWS = [
     ("pr-create-no-head", "gh pr create --title t --body b --base dev", "ask", "gh would push the current branch", {}),
 ]
 
-SETTINGS_PATHS = {"P": "/work/project", "WT": "/work/project/.claude/worktrees/wt-1", "F": "/work/project/body.md"}
+# no-ask rows that cos_approve.py still leaves to settings: a command substitution, and terraform (never auto-approved)
+COS_NEVER_AUTO = {"issue-body-from-file", "terraform-apply-dev"}
+# PermissionRequest only: the PreToolUse hooks may stay silent on these, cos_approve.py must not answer allow
+COS_SILENT = ("python3 x.py", "curl https://example.com", "rm f", "gh workflow run deploy.yml", "gh secret set X",
+              "terraform -chdir=infra/dev apply", "git add . && git commit -m x",
+              "GITHUB_TOKEN=x gh pr create --title t --body b --base dev --head feature/x",
+              'git commit -m "$(cat f)"')
+
+SETTINGS_PATHS ={"P": "/work/project", "WT": "/work/project/.claude/worktrees/wt-1", "F": "/work/project/body.md"}
 
 
 def expand(command, paths):
@@ -196,6 +208,30 @@ class OwnerApprovalMatrix(tah.ProjectFixture):
                     self.assertIn(decision, (None, "allow"), f"{command}: decision {decision} from {culprits}")
                 else:
                     self.assertEqual(decision, "ask", f"{command}: decision {decision}, hooks {seen}")
+
+    def cos_says(self, command, cwd=None):
+        """What cos_approve.py answers to a PermissionRequest for command: "allow" or None for silence."""
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(cos_approve, "state_home",
+                                                                      return_value=Path(home)):
+            out = cos_approve.decide(self.payload(command, cwd, session_id="s1"), self.env)
+        return out["hookSpecificOutput"]["decision"]["behavior"] if out else None
+
+    def test_cos_approve_answers_every_no_ask_row_and_leaves_every_ask_row_to_the_owner(self):
+        worktree = self.worktree()
+        paths = {"P": str(self.project), "WT": str(worktree), "F": str(self.base / "body.md")}
+        for row_id, template, expected, reason, view in ROWS:
+            with self.subTest(row=row_id, expected=expected, reason=reason):
+                self.set_view(tah.pr_view(url="https://github.com/acme/app/pull/12", **view))
+                answer = self.cos_says(expand(template, paths), cwd=worktree if "{WT}" in template else None)
+                if expected == "no-ask" and row_id not in COS_NEVER_AUTO:
+                    self.assertEqual(answer, "allow", template)
+                else:
+                    self.assertIsNone(answer, template)
+
+    def test_cos_approve_is_silent_for_commands_outside_its_class(self):
+        for command in COS_SILENT:
+            with self.subTest(command=command):
+                self.assertIsNone(self.cos_says(command))
 
     def test_tag_push_asks_for_a_push_url_outside_trusted_github(self):
         # Security review T-ISSUE-3 S3-5 (host not anchored) and S3-7 (only the first pushurl was checked)

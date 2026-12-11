@@ -1180,6 +1180,7 @@ class HooksJsonTests(unittest.TestCase):
             ("PostToolUse", "mcp__claude_ai_Gmail__send_message", "gmail_send_guard.py"),
             ("PostToolUseFailure", "mcp__claude_ai_Gmail__send_message", "gmail_send_guard.py"),
             ("PermissionRequest", None, "approval_ledger.py request"),
+            ("PermissionRequest", None, "cos_approve.py"),
             ("PostToolUse", None, "approval_ledger.py ran"),
             ("PostToolUseFailure", None, "approval_ledger.py ran"),
             ("SubagentStop", None, "check_reply.py"),
