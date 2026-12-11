@@ -58,7 +58,7 @@ class GateTests(unittest.TestCase):
         if agent_id:
             payload["agent_id"] = agent_id
         # Blank the variables the gate reads so the developer's own environment cannot change a verdict.
-        blank = dict.fromkeys(("PGHOST", "PGHOSTADDR", "PGSERVICE", "MYSQL_HOST", "DATABASE_URL", "GH_REPO",
+        blank = dict.fromkeys(("PGHOST", "PGHOSTADDR", "PGSERVICE", "MYSQL_HOST", "DATABASE_URL", "GH_REPO", "GH_HOST",
                                "DOCKER_HOST", "DOCKER_CONTEXT"), "")
         hook_env = {"TMPDIR": self.tmpdir, **blank, **(env or {})}
         result = run("gate.py", payload, env=hook_env)
@@ -484,7 +484,83 @@ class GateTests(unittest.TestCase):
             "gh pr create --title \"$T\"",
             "gh issue delete \"$N\"",
             "gh issue comment 5 --body-file=$F",
+            "gh issue edit 5 --add-label --body \"$B\"",  # --body is the label here: kills the text-flag position check
         ], "ask", cwd=self.repo)
+
+    def test_graphql_documents_the_reader_does_not_parse_ask(self):  # security F1-F3, verify F1
+        self.assert_decision([
+            "gh api graphql -f 'query=mutation { ...addSubIssue } fragment addSubIssue on Mutation "
+            "{ deleteIssue(input: {issueId: \"I_x\"}) { clientMutationId } }'",
+            "gh api graphql -f 'query=mutation { addSubIssue(input: {issueId: \"I_a\", subIssueId: \"I_b\", "
+            "clientMutationId: \"\"\"p\\\"\"\" q \"\"\"}) { clientMutationId } deleteIssue(input: {issueId: \"I_x\", "
+            "clientMutationId: \"\"\"r\"\"\"}) { clientMutationId } }'",
+            "gh api graphql -f $'query=mutation { addSubIssue(input: {}) { clientMutationId } # note\\r "
+            "deleteIssue(input: {issueId: \"I_x\"}) { clientMutationId } }'",
+            "gh api graphql -f 'query=mutation { addSubIssue(input: {}) { clientMutationId } ... "
+            "{ deleteIssue(input: {issueId: \"A\"}) { clientMutationId } } }'",
+            "gh api graphql -f 'query=mutation { addSubIssue(input: {}) { clientMutationId } } # c'",
+            "gh api graphql -f 'query=mutation { addSubIssue(input: {}) { clientMutationId } } fragment F on X { id }'",
+        ], "ask", cwd=self.repo)
+
+    def test_issue_develop_keeps_the_exact_repo_rule(self):  # security F4
+        self.assert_decision(["gh issue develop 1 -R achisolomon/software-factory --name b"], None, cwd=self.repo)
+        self.assert_decision([
+            "gh issue develop 1 -R achisolomon/other --name b",
+            "gh issue develop 1 -c \"$X\"",
+            "gh issue develop 1 --branch-repo evilorg/x --name b",
+        ], "ask", cwd=self.repo)
+
+    def test_a_flag_before_the_subcommand_asks(self):  # security F5
+        self.assert_decision([
+            "gh --body issue pr merge 5",
+            "gh pr --body comment merge 5",
+            "gh --preview issue api -X PUT repos/achisolomon/x/pulls/1/merge",
+            "gh --body issue secret set TOKEN --body v",
+        ], "ask", cwd=self.repo)
+        self.assert_decision([
+            "gh --repo achisolomon/software-factory issue comment 5 --body hi",
+            "gh -R achisolomon/software-factory issue comment 5 --body hi",
+            "gh --version",
+            "gh status",
+        ], None, cwd=self.repo)
+
+    def test_an_issue_or_pr_url_names_the_target_repo(self):  # security F6, verify F2
+        self.assert_decision([
+            "gh issue comment https://github.com/evilorg/x/issues/1 --body b",
+            "gh issue close https://github.com/evilorg/x/issues/1",
+            "gh pr comment https://github.com/evilorg/x/pull/1 --body b",
+            "gh issue edit https://github.com/evilorg/x/issues/1 --title t",
+            "gh issue comment https://ghe.example.com/achisolomon/x/issues/1 --body b",
+        ], "ask", cwd=self.repo)
+        self.assert_decision([
+            "gh issue comment https://github.com/achisolomon/other/issues/1 --body b",
+            "gh pr comment https://github.com/achisolomon/other/pull/1 --body b",
+        ], None, cwd=self.repo)
+
+    def test_gh_variables_exported_earlier_in_the_line_are_targets(self):  # security F7, F10
+        self.assert_decision([
+            "export GH_REPO=evilorg/x && gh issue create --title t --body b",
+            "GH_REPO=evilorg/x && gh issue create --title t --body b",
+            "export GH_HOST=ghe.example.com && gh issue comment 1 --body b",
+        ], "ask", cwd=self.repo)
+        self.assert_decision(["export GH_REPO=achisolomon/other && gh issue create --title t --body b"], None,
+                             cwd=self.repo)
+
+    def test_owner_flags_and_host_are_checked(self):  # security F8, F10, F11
+        self.assert_decision([
+            "gh project item-add 1 --owner evilorg --url https://github.com/achisolomon/other/issues/1",
+            "gh project copy 1 --source-owner achisolomon --target-owner evilorg --title t",
+            "gh pr comment 1 --delete-last --yes",
+            "gh issue comment 1 --delete-last",
+        ], "ask", cwd=self.repo)
+        self.assert_decision([
+            "gh project item-add 1 --owner achisolomon --url https://github.com/achisolomon/other/issues/1",
+            "gh project item-list 1 --owner evilorg",
+        ], None, cwd=self.repo)
+        self.assert_decision(["gh issue comment 1 -R achisolomon/other --body b"], "ask", cwd=self.repo,
+                             env={"GH_HOST": "ghe.example.com"})
+        self.assert_decision(["gh issue comment 1 -R achisolomon/other --body b"], None, cwd=self.repo,
+                             env={"GH_HOST": "github.com"})
 
     def test_allowed_graphql_mutations_do_not_ask(self):
         self.assert_decision([

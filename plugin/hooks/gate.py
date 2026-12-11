@@ -54,7 +54,9 @@ PY_WRITE = re.compile(  # open(path, "w"), Path.open("w"), write_text(, write_by
 )
 GRAPHQL_MUTATION = re.compile(r"\bmutation\b", re.I)  # a mutation asks unless every root field is in GRAPHQL_ALLOWED
 GRAPHQL_UNREADABLE = re.compile(r"query=@|^--input")  # the query text comes from a file or stdin: unreadable here
-GRAPHQL_TOKEN = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|#[^\n]*|[_A-Za-z]\w*|[{}()\[\]:@]')
+GRAPHQL_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[_A-Za-z]\w*|[{}()\[\]:@]')
+# Constructs the root-field reader does not parse: a mutation document holding any of them asks (fail closed).
+GRAPHQL_UNPARSED = ("...", "fragment", '"""', "#", "\r")
 GRAPHQL_KEYWORDS = ("mutation", "query", "subscription", "fragment")
 # Mutations that pass. A mutation names its target by node ID, so the same-owner check cannot see the repo: only
 # sub-issue and board moves are here. Comments, closes and labels have gh CLI forms that do get the owner check.
@@ -64,8 +66,9 @@ GRAPHQL_ALLOWED = frozenset({
 # Text flags of the issue-family gh commands: a run-time word that is only their value cannot pick the rule.
 ISSUE_TEXT_FLAGS = {"--body", "-b", "--title", "-t", "--comment", "-c", "--body-file", "-F"}
 ISSUE_TEXT_ASSIGN = tuple(f + "=" for f in ISSUE_TEXT_FLAGS if f.startswith("--"))
-ISSUE_FAMILY_ASK = {"issue": {"delete", "transfer"}, "label": {"delete"},
-                    "project": {"delete", "field-delete", "item-delete"}}
+ISSUE_GROUPS = {"issue", "label", "project"}
+ISSUE_NOT_FAMILY = {"develop"}  # `gh issue develop` creates a branch, so it keeps the exact-repo rule
+OWNER_FLAGS = ("--owner", "--target-owner")  # gh project: the account the command works on
 FALLBACK = re.compile(
     r"\bgit\b[^\n;&|]*\b(push|reset|clean|branch|checkout|restore|stash)\b"
     r"|\bgh\s+(pr|release|repo|secret|variable|workflow|issue|api)\b"
@@ -115,6 +118,8 @@ GH_ASK = {
     "variable": {"set", "delete", "remove"},
     "workflow": {"run", "enable", "disable"},
     "issue": {"delete", "transfer"},
+    "label": {"delete"},
+    "project": {"delete", "field-delete", "item-delete"},
     "alias": {"set", "import", "delete"},  # an alias can turn a harmless-looking `gh mm 12` into a merge
     "extension": {"install", "upgrade", "exec", "remove"},
     "ext": {"install", "upgrade", "exec", "remove"},
@@ -148,8 +153,9 @@ GH_READ_GROUPS = {"search", "browse", "status"}
 ORIGIN = re.compile(r"(?:^|[@/])github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", re.I)
 API_REPO = re.compile(r"/?repos/([^/]+)/([^/?#]+)")
 API_URL = re.compile(r"https?://([^/]+)(/.*)?$", re.I)
-HOOK_ENV = ("PGHOST", "PGHOSTADDR", "PGSERVICE", "DATABASE_URL", "MYSQL_HOST", "GH_REPO", "DOCKER_HOST",
-            "DOCKER_CONTEXT")
+HOOK_ENV = ("PGHOST", "PGHOSTADDR", "PGSERVICE", "DATABASE_URL", "MYSQL_HOST", "GH_REPO", "GH_HOST",
+            "DOCKER_HOST", "DOCKER_CONTEXT")
+ISSUE_URL = re.compile(r"https?://([^/]+)/([^/]+)/([^/]+)(?:/.*)?$", re.I)
 DOCKER_ARGS = {"--context", "-c", "-H", "--host", "--config", "-l", "--log-level", "-f", "--file", "-p",
                "--project-name", "--profile", "--env-file", "--project-directory", "-u", "--user", "-e", "--env",
                "-w", "--workdir"}
@@ -607,14 +613,16 @@ def hook_env():
         "PGHOST": os.environ.get("PGHOST"), "PGHOSTADDR": os.environ.get("PGHOSTADDR"),
         "PGSERVICE": os.environ.get("PGSERVICE"),
         "MYSQL_HOST": os.environ.get("MYSQL_HOST"), "GH_REPO": os.environ.get("GH_REPO"),
+        "GH_HOST": os.environ.get("GH_HOST"),
         "DOCKER_HOST": os.environ.get("DOCKER_HOST"), "DOCKER_CONTEXT": os.environ.get("DOCKER_CONTEXT"),
     }
     return {k: v for k, v in values.items() if v}
 
 
-def effective_env(assigns):
-    """The hook's own variables that matter here, overridden by the NAME=value words in front of the command."""
-    env = hook_env()
+def effective_env(assigns, exported=None):
+    """The hook's own variables that matter here, then those an earlier part of the command line exported, then the
+    NAME=value words in front of the command."""
+    env = {**hook_env(), **(exported or {})}
     for a in assigns:
         key, _, value = a.partition("=")
         env[key.rstrip("+")] = value
@@ -647,17 +655,33 @@ def other_repo(value, cwd, same_owner_ok=False):
     """True unless value names the repo the session works on. An unreadable origin or odd name counts as other.
     same_owner_ok: any repo of an account or org that owns one of those repos counts as the session's own."""
     target = repo_slug(value)
-    slugs = origin_slugs(cwd)
     if same_owner_ok:
-        return not (target and target.partition("/")[0] in {s.partition("/")[0] for s in slugs})
-    return not (target and target in slugs)
+        return not target or other_owner(target.partition("/")[0], cwd)
+    return not (target and target in origin_slugs(cwd))
+
+
+def other_owner(owner, cwd):
+    """True unless owner (an account or org) owns one of the repos the session works on."""
+    return owner.lower() not in {s.partition("/")[0] for s in origin_slugs(cwd)}
 
 
 def issue_family(pos):
-    """True for the gh commands that file or edit issues, labels, project items and PR comments (never delete or
-    transfer): the owner's rule is that this work never asks."""
+    """True for the gh commands that file or edit issues, labels, project items and PR comments (never delete,
+    transfer or branch creation): the user's rule is that this work never asks. GH_ASK lists the verbs that ask."""
     return len(pos) >= 2 and (pos[:2] == ["pr", "comment"] or (
-        pos[0] in ISSUE_FAMILY_ASK and pos[1] not in ISSUE_FAMILY_ASK[pos[0]]))
+        pos[0] in ISSUE_GROUPS and pos[1] not in GH_ASK[pos[0]] and pos[1] not in ISSUE_NOT_FAMILY))
+
+
+def url_targets(words):
+    """owner/name of each issue or PR URL among words. A URL on another host, or one that does not read, is "?",
+    which names no repo the session works on."""
+    found = []
+    for word in words:
+        if word.lower().startswith(("http://", "https://")):
+            match = ISSUE_URL.match(word)
+            found.append(f"{match[2]}/{match[3]}" if match and match[1].lower() in ("github.com", "www.github.com")
+                         else "?")
+    return found
 
 
 def issue_text_values(args):
@@ -676,8 +700,10 @@ def issue_text_values(args):
 
 def mutation_fields(text):
     """Root field names of the mutation operations in a GraphQL document, aliases resolved to the field name.
-    Fragment spreads and anything unexpected at the root come back as names too, so they are not allowed."""
-    tokens = [t for t in GRAPHQL_TOKEN.findall(text) if t[0] not in '"#']
+    Anything unexpected at the root comes back as a name too, so it is not allowed. The caller has already refused
+    fragments, comments and block strings (GRAPHQL_UNPARSED).
+    nest counts open ( and [ plus the braces inside them; depth counts the top-level braces."""
+    tokens = [t for t in GRAPHQL_TOKEN.findall(text) if t[0] != '"']
     fields, kind, depth, nest = [], "query", 0, 0
     for i, tok in enumerate(tokens):
         before = tokens[i - 1] if i else ""
@@ -706,19 +732,48 @@ def mutation_fields(text):
 
 def gh_repo_rule(args, pos, env, cwd):
     """EXTERNAL for a write that targets a repo other than the one the session works on (reads never ask).
-    Issue-family writes may go to any repo of the same owner."""
+    Issue-family writes may go to any repo of the same owner. Targets come from -R, GH_REPO, an issue or PR URL
+    and --branch-repo; --owner and --target-owner name an account. A GH_HOST other than github.com always asks."""
+    family = issue_family(pos)
     targets = option_values(args, ("-R", "--repo")) or ([env["GH_REPO"]] if env.get("GH_REPO") else [])
-    if (targets and pos[1:2] and pos[1] not in GH_READ_VERBS and pos[0] not in GH_READ_GROUPS
-            and any(other_repo(t, cwd, issue_family(pos)) for t in targets)):
+    targets += option_values(args, ("--branch-repo",)) + (url_targets(pos[2:]) if family else [])
+    owners = option_values(args, OWNER_FLAGS)
+    if not pos[1:2] or pos[1] in GH_READ_VERBS or pos[1].endswith("-list") or pos[0] in GH_READ_GROUPS:
+        return None
+    if env.get("GH_HOST", "").lower() not in ("", "github.com"):
+        return EXTERNAL
+    if any(other_repo(t, cwd, family) for t in targets) or any(other_owner(o, cwd) for o in owners):
         return EXTERNAL
     return None
+
+
+def lead_flag(args):
+    """True when a flag word comes before the subcommand. gh reads the word after such a flag as its value, which
+    moves the subcommand, so the gate cannot tell which command runs. -R and --repo are the only flags it reads there."""
+    flag, seen, skip = False, 0, False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in ("-R", "--repo"):
+            skip = True
+        elif a.startswith("--repo=") or re.match(r"-R.", a):
+            continue
+        elif a.startswith("-") and a != "-":
+            flag = True
+        elif flag:
+            return True
+        else:
+            seen += 1
+            if seen == 2 or a == "api" or a in GH_READ_GROUPS:  # later flags belong to the command itself
+                return False
+    return False
 
 
 def gh_api_repo_rule(endpoint, method, env, cwd, hostname):
     """EXTERNAL for a non-GET call on another repo's endpoint. gh api has no -R flag: only the endpoint and GH_REPO."""
     if method == "GET":
         return None
-    if hostname and hostname.lower() != "github.com":
+    if (hostname or env.get("GH_HOST", "")).lower() not in ("", "github.com"):
         return EXTERNAL
     url = API_URL.match(endpoint)
     if url:
@@ -734,12 +789,13 @@ def gh_api_repo_rule(endpoint, method, env, cwd, hostname):
         return None
     # placeholders resolve to GH_REPO, else to the current repo
     target = env.get("GH_REPO") if match.groups() == ("{owner}", "{repo}") else "/".join(match.groups())
-    return EXTERNAL if target and other_repo(target, cwd, issue_api_write(segments, method)) else None
+    return EXTERNAL if target and other_repo(target, cwd, issue_api_write("/".join(segments).lstrip("/"), method)) \
+        else None
 
 
-def issue_api_write(segments, method):
+def issue_api_write(path, method):
     """True for a POST or PATCH to a repo's issues paths (comments, labels, sub-issues): issue work never asks."""
-    return method in ("POST", "PATCH") and bool(API_ISSUES.fullmatch("/".join(segments).lstrip("/")))
+    return method in ("POST", "PATCH") and bool(API_ISSUES.fullmatch(path))
 
 
 def classification(name, args, cwd, state):
@@ -823,6 +879,8 @@ def graphql_mutation_asks(arg):
     set, so it cannot be a query document (a variable value that says "mutation")."""
     if not GRAPHQL_MUTATION.search(arg) or "{" not in arg:
         return False
+    if any(token in arg for token in GRAPHQL_UNPARSED):
+        return True
     fields = mutation_fields(arg)
     return not fields or not GRAPHQL_ALLOWED.issuperset(fields)
 
@@ -851,10 +909,12 @@ def gh_api_rule(rest, env, cwd, state):
         return EXTERNAL if unreadable or any(graphql_mutation_asks(a) for a in rest) else None
     if method == "GET":
         return None
-    return None if method in ("POST", "PATCH") and API_ISSUES.fullmatch(path) else EXTERNAL
+    return None if issue_api_write(path, method) else EXTERNAL
 
 
 def gh_rule(args, env, cwd, state=None):
+    if lead_flag(args) or any(a == "--delete-last" or a.startswith("--delete-last=") for a in args):
+        return UNPARSED  # a flag before the subcommand moves it; --delete-last deletes a comment
     pos = positionals(args, {"-R", "--repo"})
     if pos[:1] == ["api"]:
         return gh_api_rule(args[args.index("api") + 1:], env, cwd, state or {})
@@ -863,7 +923,7 @@ def gh_rule(args, env, cwd, state=None):
     if pos[:2] == ["pr", "merge"]:
         why = ask_unless_non_prod("gh", args, cwd, state or {})
         return why or gh_repo_rule(args, pos, env, cwd)
-    if len(pos) >= 2 and (pos[1] in GH_ASK.get(pos[0], ()) or pos[1] in ISSUE_FAMILY_ASK.get(pos[0], ())):
+    if len(pos) >= 2 and pos[1] in GH_ASK.get(pos[0], ()):
         return EXTERNAL
     if pos[:2] == ["pr", "edit"] and ("--base" in args or "B" in short_flags(args)
                                       or any(a.startswith("--base=") for a in args)):
@@ -1097,7 +1157,7 @@ def rule(name, args, cwd, assigns=(), state=None):
         return git_rule(args)
     state = state or {}
     if name == "gh":
-        return gh_rule(args, effective_env(assigns), cwd, state)
+        return gh_rule(args, effective_env(assigns, state.get("exported")), cwd, state)
     if name == "rm":
         return rm_rule(args, cwd)
     if name in DB_STATEMENT_FLAGS:
@@ -1243,14 +1303,25 @@ def here_strings(seg):
     return [seg[j + 1][0] for j in range(len(seg) - 1) if seg[j] == ("<<<", True) and not seg[j + 1][1]]
 
 
+def remember_gh_env(state, assigns):
+    """Keep the GH_REPO and GH_HOST an earlier part of the command line sets, so a later gh command is judged by them."""
+    for a in assigns:
+        key, _, value = a.partition("=")
+        if key.rstrip("+") in ("GH_REPO", "GH_HOST"):
+            state.setdefault("exported", {})[key.rstrip("+")] = value
+
+
 def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False, strings=()):
     findings = []
     words, assigns = unwrap(words, ctx, depth, findings)
     cwd, subagent, state = ctx
     if not words:
         state["env_loaded"] |= any(a.partition("=")[0].rstrip("+") in DB_ENV for a in assigns)
+        remember_gh_env(state, assigns)
         return findings
     name, args = command_name(words[0]), words[1:]
+    if name in ("export", "declare", "typeset", "readonly"):
+        remember_gh_env(state, [a for a in args if "=" in a])
     env_loaded = state["env_loaded"]  # read before this command's own effect: it only matters for later commands
     if name in ("export", "source", ".") or (name == "set" and "a" in short_flags(args)):
         state["env_loaded"] = True
