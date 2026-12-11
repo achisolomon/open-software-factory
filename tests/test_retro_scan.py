@@ -715,6 +715,7 @@ HOOK_MESSAGES = {  # one real message form per row of HOOK_SLUGS, made-up names
     "project-bounds-load": "hook error: Software Factory: project bounds hook cannot load overlay.py (boom).",
     "retro-approve": "PreToolUse:Bash hook error: Software Factory: retro-check approve, drop, retire change the overlay.",
     "shell-form": "PreToolUse:Bash hook error: Software Factory: shell form (contract 9.15). Run instead: git status",
+    "laptop-guard": "PreToolUse:Skill hook error: Blocked: factory work runs on the factory host. This computer is a client.",
     "model-fable": "PreToolUse:Agent hook error: Blocked: acme-planner on `fable`. Fable is used only when asked.",
     "model-haiku-lookup": "PreToolUse:Agent hook error: Blocked: Explore is a read-only lookup and runs on `haiku`.",
     "model-effort": "PreToolUse:Agent hook error: Blocked: software-developer on effort `low`. Code work never runs low.",

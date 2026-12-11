@@ -103,6 +103,7 @@ HOOK_SLUGS = tuple((re.compile(pattern), slug) for pattern, slug in (
     (r"Software Factory: project bounds hook cannot load", "project-bounds-load"),
     (r"Software Factory: retro-check approve", "retro-approve"),
     (r"Software Factory: shell form", "shell-form"),
+    (r"Blocked: factory work runs on the factory host", "laptop-guard"),
     (r"Blocked: [^\n]*? on `fable`", "model-fable"),
     (r"Blocked: [^\n]*? is a read-only lookup", "model-haiku-lookup"),
     (r"Blocked: [^\n]*? on effort", "model-effort"),
