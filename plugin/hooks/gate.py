@@ -52,8 +52,20 @@ PY_MODE = r"(?:mode\s*=\s*)?['\"](?:[wax][bt+]{0,2}|r\+b?|rb\+)['\"]"
 PY_WRITE = re.compile(  # open(path, "w"), Path.open("w"), write_text(, write_bytes(
     r"write_text\(|write_bytes\(|\bopen\((?:[^()]|\([^()]*\))*?,\s*" + PY_MODE + r"|\.open\(\s*" + PY_MODE, re.S
 )
-GRAPHQL_MUTATION = re.compile(r"\bmutation\b", re.I)  # every mutation asks: no shipped agent or skill sends one
+GRAPHQL_MUTATION = re.compile(r"\bmutation\b", re.I)  # a mutation asks unless every root field is in GRAPHQL_ALLOWED
 GRAPHQL_UNREADABLE = re.compile(r"query=@|^--input")  # the query text comes from a file or stdin: unreadable here
+GRAPHQL_TOKEN = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|#[^\n]*|[_A-Za-z]\w*|[{}()\[\]:@]')
+GRAPHQL_KEYWORDS = ("mutation", "query", "subscription", "fragment")
+# Issue and board mutations the owner never wants a prompt for (issue work never asks). Deletes and transfers are not here.
+GRAPHQL_ALLOWED = frozenset({
+    "addSubIssue", "removeSubIssue", "reprioritizeSubIssue", "addProjectV2ItemById", "updateProjectV2ItemFieldValue",
+    "addComment", "closeIssue", "reopenIssue", "updateIssue", "addLabelsToLabelable", "removeLabelsFromLabelable",
+})
+# Text flags of the issue-family gh commands: a run-time word that is only their value cannot pick the rule.
+ISSUE_TEXT_FLAGS = {"--body", "-b", "--title", "-t", "--comment", "-c", "--body-file", "-F"}
+ISSUE_TEXT_ASSIGN = tuple(f + "=" for f in ISSUE_TEXT_FLAGS if f.startswith("--"))
+ISSUE_FAMILY_ASK = {"issue": {"delete", "transfer"}, "label": {"delete"},
+                    "project": {"delete", "field-delete", "item-delete"}}
 FALLBACK = re.compile(
     r"\bgit\b[^\n;&|]*\b(push|reset|clean|branch|checkout|restore|stash)\b"
     r"|\bgh\s+(pr|release|repo|secret|variable|workflow|issue|api)\b"
@@ -631,17 +643,73 @@ def origin_slugs(cwd):
     return {slug for root in factory_roots(cwd) if (slug := git_origin(str(root)))}
 
 
-def other_repo(value, cwd):
-    """True unless value names the repo the session works on. An unreadable origin or odd name counts as other."""
+def other_repo(value, cwd, same_owner_ok=False):
+    """True unless value names the repo the session works on. An unreadable origin or odd name counts as other.
+    same_owner_ok: any repo of an account or org that owns one of those repos counts as the session's own."""
     target = repo_slug(value)
-    return not (target and target in origin_slugs(cwd))
+    slugs = origin_slugs(cwd)
+    if same_owner_ok:
+        return not (target and target.partition("/")[0] in {s.partition("/")[0] for s in slugs})
+    return not (target and target in slugs)
+
+
+def issue_family(pos):
+    """True for the gh commands that file or edit issues, labels, project items and PR comments (never delete or
+    transfer): the owner's rule is that this work never asks."""
+    return len(pos) >= 2 and (pos[:2] == ["pr", "comment"] or (
+        pos[0] in ISSUE_FAMILY_ASK and pos[1] not in ISSUE_FAMILY_ASK[pos[0]]))
+
+
+def issue_text_values(args):
+    """Indexes of the words in args that are only the value of a text flag (--body X, --body=X) of an issue-family
+    gh command. A text flag right after another flag may be that flag's value, so its next word is not trusted."""
+    if not issue_family(positionals(args, {"-R", "--repo"})):
+        return set()
+    found = set()
+    for i, a in enumerate(args):
+        if a.startswith(ISSUE_TEXT_ASSIGN):
+            found.add(i)
+        elif a in ISSUE_TEXT_FLAGS and 0 < i < len(args) - 1 and not args[i - 1].startswith("-"):
+            found.add(i + 1)
+    return found
+
+
+def mutation_fields(text):
+    """Root field names of the mutation operations in a GraphQL document, aliases resolved to the field name.
+    Fragment spreads and anything unexpected at the root come back as names too, so they are not allowed."""
+    tokens = [t for t in GRAPHQL_TOKEN.findall(text) if t[0] not in '"#']
+    fields, kind, depth, nest = [], "query", 0, 0
+    for i, tok in enumerate(tokens):
+        before = tokens[i - 1] if i else ""
+        after = tokens[i + 1] if i + 1 < len(tokens) else ""
+        if tok in ("(", "["):
+            nest += 1
+        elif tok in (")", "]"):
+            nest -= 1
+        elif tok == "{" and not nest:
+            depth += 1
+        elif tok == "{":
+            nest += 1
+        elif tok == "}" and nest:
+            nest -= 1
+        elif tok == "}":
+            depth -= 1
+            kind = "query" if depth <= 0 else kind
+        elif nest or tok == ":" or tok == "@":
+            continue
+        elif depth == 0 and tok in GRAPHQL_KEYWORDS and before != "mutation":
+            kind = tok
+        elif depth == 1 and kind == "mutation" and before != "@" and after != ":":
+            fields.append(tok)
+    return fields
 
 
 def gh_repo_rule(args, pos, env, cwd):
-    """EXTERNAL for a write that targets a repo other than the one the session works on (reads never ask)."""
+    """EXTERNAL for a write that targets a repo other than the one the session works on (reads never ask).
+    Issue-family writes may go to any repo of the same owner."""
     targets = option_values(args, ("-R", "--repo")) or ([env["GH_REPO"]] if env.get("GH_REPO") else [])
     if (targets and pos[1:2] and pos[1] not in GH_READ_VERBS and pos[0] not in GH_READ_GROUPS
-            and any(other_repo(t, cwd) for t in targets)):
+            and any(other_repo(t, cwd, issue_family(pos)) for t in targets)):
         return EXTERNAL
     return None
 
@@ -666,7 +734,12 @@ def gh_api_repo_rule(endpoint, method, env, cwd, hostname):
         return None
     # placeholders resolve to GH_REPO, else to the current repo
     target = env.get("GH_REPO") if match.groups() == ("{owner}", "{repo}") else "/".join(match.groups())
-    return EXTERNAL if target and other_repo(target, cwd) else None
+    return EXTERNAL if target and other_repo(target, cwd, issue_api_write(segments, method)) else None
+
+
+def issue_api_write(segments, method):
+    """True for a POST or PATCH to a repo's issues paths (comments, labels, sub-issues): issue work never asks."""
+    return method in ("POST", "PATCH") and bool(API_ISSUES.fullmatch("/".join(segments).lstrip("/")))
 
 
 def classification(name, args, cwd, state):
@@ -745,8 +818,18 @@ def plain_endpoint(word):
         and "/" not in word.partition("?")[2]
 
 
+def graphql_mutation_asks(arg):
+    """True when arg may hold a mutation that is not wholly in GRAPHQL_ALLOWED. A word with no "{" has no selection
+    set, so it cannot be a query document (a variable value that says "mutation")."""
+    if not GRAPHQL_MUTATION.search(arg) or "{" not in arg:
+        return False
+    fields = mutation_fields(arg)
+    return not fields or not GRAPHQL_ALLOWED.issuperset(fields)
+
+
 def gh_api_rule(rest, env, cwd, state):
-    """Why a `gh api` call needs approval, or None. Only GET reads, POST to a repo's issues and GraphQL queries pass."""
+    """Why a `gh api` call needs approval, or None. Only GET reads, POST or PATCH to a repo's issues, GraphQL queries
+    and the GRAPHQL_ALLOWED mutations pass."""
     call = gh_api_call(rest)
     if call is None:
         return UNPARSED
@@ -765,10 +848,10 @@ def gh_api_rule(rest, env, cwd, state):
     if path.lower() == "graphql":  # the exact path only: a REST path ending in /graphql takes the REST rule
         dynamic = state.get("dynamic") or set()
         unreadable = any(GRAPHQL_UNREADABLE.search(a) or a in dynamic for a in rest)
-        return EXTERNAL if unreadable or any(GRAPHQL_MUTATION.search(a) for a in rest) else None
+        return EXTERNAL if unreadable or any(graphql_mutation_asks(a) for a in rest) else None
     if method == "GET":
         return None
-    return None if method == "POST" and API_ISSUES.fullmatch(path) else EXTERNAL
+    return None if method in ("POST", "PATCH") and API_ISSUES.fullmatch(path) else EXTERNAL
 
 
 def gh_rule(args, env, cwd, state=None):
@@ -780,7 +863,7 @@ def gh_rule(args, env, cwd, state=None):
     if pos[:2] == ["pr", "merge"]:
         why = ask_unless_non_prod("gh", args, cwd, state or {})
         return why or gh_repo_rule(args, pos, env, cwd)
-    if len(pos) >= 2 and pos[1] in GH_ASK.get(pos[0], ()):
+    if len(pos) >= 2 and (pos[1] in GH_ASK.get(pos[0], ()) or pos[1] in ISSUE_FAMILY_ASK.get(pos[0], ())):
         return EXTERNAL
     if pos[:2] == ["pr", "edit"] and ("--base" in args or "B" in short_flags(args)
                                       or any(a.startswith("--base=") for a in args)):
@@ -1182,8 +1265,12 @@ def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False, strings
     dynamic = state.get("dynamic") or set()
     # A word filled in at run time can pick the rule: in gh any such word asks, because gh's parser can read a value
     # word as a flag or a positional (#314). terraform and tofu flag words (an unquoted one is already marked) pass.
+    # Exception: a quoted word that only fills a text flag of an issue-family command (--body "$(cat f)"). An unquoted
+    # (marked) one still asks above, because the shell could split it into more flags.
+    text_values = issue_text_values(args) if name == "gh" else set()
     if name in ("gh", "terraform", "tofu") and any(
-            a in dynamic and (name == "gh" or not a.startswith("-")) for a in args):
+            a in dynamic and (name == "gh" or not a.startswith("-")) and i not in text_values
+            for i, a in enumerate(args)):
         findings.append(("ask", what[:120], UNPARSED))
     if subagent in GH_ONLY and name != "gh":
         findings.append(("deny", what, GH_ONLY_WHY))

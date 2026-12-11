@@ -426,6 +426,97 @@ class GateTests(unittest.TestCase):
         self.assert_decision(
             ["gh issue create -R achisolomon/software-factory -t x -b y"], None, cwd=self.repo_cased)
 
+    def test_issue_work_in_another_repo_of_the_same_owner_does_not_ask(self):
+        self.assert_decision([
+            "gh issue create -R achisolomon/other -t x -b y",
+            "gh -R achisolomon/other issue comment 5 --body hi",
+            "gh issue close 5 -R Achisolomon/Other --comment done",
+            "gh label create bug -R achisolomon/other",
+            "gh pr comment 5 -R achisolomon/other -b hi",
+            "GH_REPO=achisolomon/other gh issue edit 5 --add-label x",
+            "gh api -X POST repos/achisolomon/other/issues/5/comments -f body=x",
+            "gh api -X PATCH repos/achisolomon/other/issues/5 -f state=closed",
+            "gh api -X PATCH repos/{owner}/{repo}/issues/5 -f state=closed",
+        ], None, cwd=self.repo)
+
+    def test_issue_work_for_another_owner_or_without_an_origin_asks(self):
+        self.assert_decision([
+            "gh issue comment 5 -R someone/else -b hi",
+            "gh label create bug -R someone/else",
+            "gh pr comment 5 -R someone/else -b hi",
+            "gh api -X POST repos/someone/else/issues/5/comments -f body=x",
+            "gh api -X PATCH repos/someone/else/issues/5 -f state=closed",
+            "gh api -X PATCH repos/achisolomon/software-factory/pulls/5 -f state=closed",
+            "gh api -X PATCH repos/achisolomon/software-factory",
+            "gh pr edit 5 -R achisolomon/other --title x",  # not issue-family: only the session's own repo
+        ], "ask", cwd=self.repo)
+        self.assert_decision(["gh issue comment 1 -R achisolomon/other -b x"], "ask", cwd=self.no_origin)
+
+    def test_issue_work_in_a_workspace_folder_uses_the_owners_of_its_projects(self):
+        self.assert_decision(["gh issue create -R achisolomon/other -t x -b y"], None, cwd=self.workspace)
+        self.assert_decision(["gh issue create -R someone/else -t x -b y"], "ask", cwd=self.workspace)
+
+    def test_delete_and_transfer_still_ask_for_the_same_owner(self):
+        self.assert_decision([
+            "gh issue delete 4 -R achisolomon/other", "gh issue transfer 4 achisolomon/other",
+            "gh label delete bug -R achisolomon/other", "gh project delete 1", "gh project item-delete 1",
+            "gh project field-delete --id 1", "gh api -X DELETE repos/achisolomon/other/issues/comments/5",
+        ], "ask", cwd=self.repo)
+
+    def test_a_run_time_text_value_in_issue_work_does_not_ask(self):
+        self.assert_decision([
+            "gh -R achisolomon/software-factory issue comment 5 --body \"$(cat /abs/f.md)\"",
+            "gh issue comment 5 --body \"$BODY\"",
+            "gh issue comment 5 --body=\"$BODY\"",
+            "gh issue create --title \"$T\" --body-file \"$F\" --label x",
+            "gh issue close 5 -c \"$(cat /abs/f.md)\"",
+            "gh pr comment 5 -b \"$(cat /abs/f.md)\"",
+        ], None, cwd=self.repo)
+
+    def test_a_run_time_word_anywhere_else_in_gh_still_asks(self):
+        self.assert_decision([
+            "gh -R \"$REPO\" issue comment 5 --body hi",
+            "gh issue \"$VERB\" 5",
+            "gh issue comment \"$N\" --body hi",
+            "gh issue comment 5 --body hi \"$FLAG\"",
+            "gh issue comment 5 -R --body \"$BODY\"",  # --body is -R's value here, so $BODY is a positional
+            "gh pr merge 5 --body \"$BODY\"",
+            "gh pr create --title \"$T\"",
+            "gh issue delete \"$N\"",
+            "gh issue comment 5 --body-file=$F",
+        ], "ask", cwd=self.repo)
+
+    def test_allowed_graphql_mutations_do_not_ask(self):
+        self.assert_decision([
+            "gh api graphql -f query='mutation { addSubIssue(input: {issueId: \"A\", subIssueId: \"B\"}) { issue { id } } }'",
+            "gh api graphql -f query='mutation { a1: addSubIssue(input: {issueId: \"A\", subIssueId: \"B\"}) { issue { id } } "
+            "a2: addSubIssue(input: {issueId: \"A\", subIssueId: \"C\"}) { issue { id } } }'",
+            "gh api graphql -f query='mutation M($p: ID!) { updateProjectV2ItemFieldValue(input: {projectId: $p}) "
+            "{ projectV2Item { id } } }'",
+            "gh api graphql -f query='mutation { addProjectV2ItemById(input: {}) { item { id } } "
+            "closeIssue(input: {issueId: \"A\"}) { issue { id } } }'",
+            "gh api graphql -f query='mutation { addComment(input: {subjectId: \"A\", body: \"fix the mutation\"}) "
+            "{ clientMutationId } }'",
+            "gh api graphql -f query='query { viewer { login } }' -f note='the mutation word'",
+        ], None, cwd=self.repo)
+
+    def test_other_graphql_mutations_and_unreadable_queries_ask(self):
+        self.assert_decision([
+            "gh api graphql -f query='mutation { deleteIssue(input: {issueId: \"A\"}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { transferIssue(input: {}) { issue { id } } }'",
+            "gh api graphql -f query='mutation { a: deleteProjectV2Item(input: {}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { addSubIssue(input: {}) { issue { id } } "
+            "deleteIssue(input: {}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { addSubIssue(input: {}) { issue { id } } } "
+            "mutation { deleteIssue(input: {}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation query { deleteIssue(input: {}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { ...F }'",
+            "gh api graphql -f query='Mutation { addSubIssue(input: {}) { issue { id } } }'",
+            "gh api graphql -F query=@q.graphql",
+            "gh api graphql -f query=\"$Q\"",
+            "gh api graphql --input q.json",
+        ], "ask", cwd=self.repo)
+
     def test_asks_for_round_one_db_and_runner_forms(self):
         self.assert_decision([
             "psql --dbname=postgres://u@db.example.com/x -c \"DELETE FROM t\"",  # #98
