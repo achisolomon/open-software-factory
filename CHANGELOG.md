@@ -2,6 +2,17 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.12.3 (2026-12-11)
+
+The Chief of Staff answers routine permission dialogs, and the Team Lead stops asking you what it can decide. Update soon.
+
+**What to do:** nothing is required. To switch the new dialog hook off, create `~/.software-factory/cos-approve-off`.
+
+- **Chief of Staff answers permission dialogs.** A new PermissionRequest hook answers yes for plain `gh` and `git` commands in a factory project when every gate rule passes and no ask rule of yours matches. Production changes, other owners' repos, issue and repo deletes, and anything it cannot prove still reach you. Git that runs outside the sandbox, every `git push`, and `gh` commands that start git themselves (`pr checkout`, `issue develop -c`, `pr merge -d`, `pr close -d`) are never answered by the hook.
+- **Body files are read in.** A `gh` command with `--body-file` or `--notes-file` inside the project is approved with the file's text inlined, so the approved command is exactly what runs.
+- **Team Lead decides more itself.** A "decide yourself, never ask" list covers deferring non-security findings, worktree and branch cleanup, messaging other sessions, CI reruns, the recommended option and the next task. A new Stop hook sends back once any reply that ends with a question without an owner tag (`[prod]`, `[requirement]`, `[gate]`, `[cost]`, `[contact]`, `[delete]`).
+- **Real prompts are counted.** Every dialog is logged by command shape only to `~/.software-factory/attention/prompts.jsonl`, and the retro counts the dialogs you actually saw.
+
 ## 0.12.2 (2026-12-11)
 
 Far fewer approval prompts: only production changes ask. Update soon.
