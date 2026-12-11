@@ -352,10 +352,15 @@ class MergeAllowTests(ProjectFixture):
             with self.subTest(command=command):
                 self.assertEqual(self.gate_says(command), "ask")
 
-    def test_a_tag_or_unknown_source_in_a_refspec_asks(self):  # T2-2, Security P5-P7
+    def test_a_tag_source_goes_to_a_tag_but_not_to_a_prod_branch(self):  # T-ISSUE-3, was T2-2 P5-P7
         self.git("tag", "-f", "v9.9.9")
         for command in ("git push origin v9.9.9:v8.8.8", "git push origin tags/v9.9.9:x",
-                        "git push origin refs/tags/v9.9.9:x", "git push origin nobranch:feature/y"):
+                        "git push origin refs/tags/v9.9.9:x", "git push origin refs/tags/v9.9.9:refs/tags/v8"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.gate_says(command))
+        for command in ("git push origin nobranch:feature/y", "git push origin v9.9.9:main",
+                        "git push origin v9.9.9:production", "git push origin v9.9.9:refs/heads/main",
+                        "git push origin v9.9.9:heads/x", "git push origin +v9.9.9:v8"):
             with self.subTest(command=command):
                 self.assertEqual(self.gate_says(command), "ask")
         self.assertIsNone(self.gate_says("git push origin main:feature/y"))
@@ -372,9 +377,16 @@ class MergeAllowTests(ProjectFixture):
             with self.subTest(command=command):
                 self.assertEqual(self.gate_says(command), "ask")
 
-    def test_pushing_a_tag_asks(self):  # T-ISSUE-2
+    def test_pushing_a_tag_does_not_ask_but_deleting_or_forcing_one_does(self):  # T-ISSUE-3
         self.git("tag", "-f", "v9.9.9")
-        self.assertEqual(self.gate_says("git push origin v9.9.9"), "ask")
+        for command in ("git push origin v9.9.9", "git push origin --tags", "git push -u origin v9.9.9"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.gate_says(command))
+        for command in ("git push --force origin v9.9.9", "git push origin +v9.9.9", "git push -f origin --tags",
+                        "git push origin --tags --delete", "git push origin --delete v9.9.9", "git push --tags",
+                        "git push origin --tags v9.9.9", "git push origin --force-with-lease v9.9.9"):
+            with self.subTest(command=command):
+                self.assertEqual(self.gate_says(command), "ask")
         self.assertIsNone(self.gate_says("git push origin feature/x"))
 
     def test_d_with_a_feature_head_is_allowed_for_260(self):
@@ -456,9 +468,23 @@ class ProgramResolutionTests(ProjectFixture):
                 self.assert_prod(command)
 
     def test_only_merge_is_classified(self):
-        for command in ("gh pr view 12", "gh pr close 12", "terraform destroy", "terraform plan", "tofu init", "terraform fmt"):
+        for command in ("gh pr view 12", "terraform destroy", "terraform plan", "tofu init", "terraform fmt"):
             with self.subTest(command=command):
                 self.assertIn("only `gh pr merge`", self.assert_prod(command))
+
+    def test_pr_close_with_d_is_non_prod_only_for_a_non_prod_head(self):  # T-ISSUE-3
+        CLOSE = "gh pr close 12 -d"
+        self.assert_non_prod(CLOSE)
+        self.assert_non_prod("gh pr close 12 --delete-branch -c done")
+        self.set_view(pr_view(headRefName="main"))
+        self.assertIn("-d would delete", self.assert_prod(CLOSE))
+        self.set_view(pr_view(isCrossRepository=True))
+        self.assert_prod(CLOSE)
+        self.set_view(pr_view())
+        for command in ("gh pr close 12", "gh pr close production -d", "gh pr close 12 -dc done",
+                        "gh pr close 12 --delete-branch=true", "gh pr close 12 13 -d", "gh pr close 12 -d -R o/other"):
+            with self.subTest(command=command):
+                self.assert_prod(command)
 
 
 class FactsTrustTests(ProjectFixture):

@@ -119,7 +119,7 @@ STRING_OPTS = {"-S", "--split-string", "-c", "--call"}  # wrapper option values 
 
 GH_ASK = {
     "pr": {"merge"},  # the other PR verbs are PR_FAMILY: they pass for repos of the session's owners
-    "release": {"create", "delete", "edit", "upload"},
+    "release": {"delete", "upload"},  # create and edit pass for the session's repo (owner decision 2026-12-11)
     "repo": {"create", "delete", "edit", "rename", "archive", "set-default"},  # set-default moves where gh pr goes
     "config": {"set"},  # e.g. http_unix_socket or a host's settings: where gh sends its requests
     "secret": {"set", "delete", "remove"},
@@ -553,6 +553,48 @@ def task_branch_push(args, repo=None):
     return True
 
 
+def tag_ref(name, repo):
+    """True when name is a tag source: refs/tags/<x>, tags/<x> (git reads both as that tag), or a plain name that is a
+    local tag and no local branch."""
+    if name.startswith(("refs/tags/", "tags/")):
+        return bool(re.fullmatch(r"[\w.-]+(/[\w.-]+)*", name)) and ".." not in name
+    return bool(repo) and branch_name_ok(name) and has_ref(repo, f"refs/tags/{name}") is True \
+        and has_ref(repo, f"refs/heads/{name}") is False
+
+
+def tag_destination_ok(dst):
+    """True for a destination that makes a tag: refs/tags/<x>, or a plain name no protected branch can match
+    (owner decision 2026-12-11: a tag push never asks, but a tag source pushed to a prod branch does)."""
+    if dst.startswith("refs/tags/"):
+        return tag_ref(dst, None)
+    return branch_name_ok(dst) and not PROTECTED_BRANCH.fullmatch(dst)
+
+
+def tag_push(args, repo=None):
+    """True for a push that only creates tags (owner decision 2026-12-11): `git push <remote> --tags`, or
+    `<remote> <tag>...` where each spec is a tag or tag:destination whose destination is no protected branch. No force
+    (--force, -f, +spec, --force-with-lease), delete (--delete, -d, :spec), --all or --mirror."""
+    positional, tags = [], False
+    for a in args:
+        if a == "--tags":
+            tags = True
+        elif a.startswith("-"):
+            plain_short = a[1:2] != "-" and set(a[1:]) <= {"u", "q", "v"}
+            if a == "--force-with-lease" or (a not in PUSH_SAFE_FLAGS and not plain_short):
+                return False
+        else:
+            positional.append(a)
+    if not positional or not re.fullmatch(r"[\w.-]+", positional[0]) or bool(positional[1:]) == tags:
+        return False  # a remote, then either --tags or tag specs
+    for spec in positional[1:]:
+        src, colon, dst = spec.partition(":")
+        if spec.startswith("+") or not tag_ref(src, repo) or (colon and not tag_destination_ok(dst)):
+            return False
+        if not colon and not tag_destination_ok(src.removeprefix("refs/tags/").removeprefix("tags/")):
+            return False
+    return True
+
+
 def deleted_branches(sub, rest):
     """Names of the branches `git push origin --delete`, `git push origin :name` or `git branch -D` removes, else None
     (another remote, any other flag, a tag or other ref, or a name git would read as something else)."""
@@ -666,7 +708,7 @@ def git_rule(args, cwd=None, state=None):
             return None
         if config:
             return EXTERNAL
-        if task_branch_push(rest, repo):
+        if task_branch_push(rest, repo) or tag_push(rest, repo):
             return None
         return None if removal_allowed("push", rest, cwd, state, plain) else EXTERNAL
     if (sub == "remote" and not remote_read(rest)) or (sub == "config" and not config_read(rest)):
@@ -1068,7 +1110,8 @@ def gh_rule(args, env, cwd, state=None):
     if len(pos) >= 2 and pos[1] in GH_ASK.get(pos[0], ()):
         return EXTERNAL
     if pos[:2] == ["pr", "close"] and ("d" in short_flags(args) or any(a.startswith("--delete-branch") for a in args)):
-        return EXTERNAL  # -d deletes the PR's head branch, which may be a prod one
+        # -d deletes the PR's head branch: it goes only when approvals.py proves that branch non-prod
+        return ask_unless_non_prod("gh", args, cwd, state or {}) or gh_repo_rule(args, pos, env, cwd)
     if pos[:2] == ["pr", "create"] and not pr_create_head(args):
         return EXTERNAL  # without --head gh pushes the current branch, which may be a prod one
     if pos[:2] == ["project", "edit"] and any(a == "--visibility" or a.startswith("--visibility=") for a in args):

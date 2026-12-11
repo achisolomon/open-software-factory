@@ -262,7 +262,7 @@ class ContractExceptionTests(unittest.TestCase):
             "`--admin` and `--auto` merges",
             "base-branch edits",
             "deletes of a Prod or unlisted branch",
-            "tag pushes",
+            "tag deletes",
             "force pushes",
             "deleting data",
             "spending",

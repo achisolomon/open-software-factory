@@ -94,7 +94,6 @@ class GateTests(unittest.TestCase):
             "git push origin", "git push --force origin feature/x", "git push origin +feature/x",
             "git push -f origin feature/x", "git push origin :feature/x", "git push --delete origin feature/x",
             "git push --tags origin feature/x", "git push --all origin", "git push origin $BRANCH",
-            "git push origin refs/tags/v1",
             # git expands these shorthand destinations to full refs
             "git push origin x:heads/main", "git push origin x:tags/v1", "git push origin x:remotes/origin/main",
             "git push origin trunk", "git push origin release-1.0", "git push origin hotfix/urgent",
@@ -122,7 +121,8 @@ class GateTests(unittest.TestCase):
             "git push 2>&1 | tee push.log",
             "cat <<EOF | bash\ngit push\nEOF",
             "gh -R owner/repo pr merge 12 --squash",
-            "gh release create v1.0.0",
+            "gh release delete v1.0.0",
+            "gh release create v1.0.0 -R evilorg/x",
             "gh secret set TOKEN",
             "gh workflow run deploy.yml",
             "gh issue delete 4",
@@ -575,7 +575,7 @@ class GateTests(unittest.TestCase):
             "gh pr create --head= --fill",
         ], "ask", cwd=self.repo)
 
-    def test_pr_close_that_deletes_the_head_branch_asks(self):  # T2-1, Security R1-R4
+    def test_pr_close_that_deletes_the_head_branch_asks_without_a_proof(self):  # T-ISSUE-3: no facts here
         self.assert_decision([
             "gh pr close 5 --delete-branch",
             "gh pr close 5 -d",
@@ -592,22 +592,31 @@ class GateTests(unittest.TestCase):
             "git branch -D feature/x",
             "gh api -X DELETE repos/achisolomon/software-factory/git/refs/heads/feature-x",
             "gh api -X DELETE repos/evilorg/x/git/refs/heads/feature-x",
-            "git push origin refs/tags/v1.0.0",
-            "git push --tags origin",
         ], "ask", cwd=self.repo)
 
-    def test_a_push_of_a_name_that_is_a_tag_asks(self):  # T-ISSUE-2 row 10
+    def test_tag_work_and_releases_never_ask_for_the_sessions_repo(self):  # T-ISSUE-3
+        self.assert_decision([
+            "git tag v1.2.3", "git tag -a v1.2.3 -m release", "git tag -d v1.2.3", "git push origin refs/tags/v1.0.0",
+            "git push --tags origin", "git push origin --tags", "gh release create v1.0.0 --notes n",
+            "gh release edit v1.0.0 --notes n",
+        ], None, cwd=self.repo)
+
+    def test_a_push_of_a_name_that_is_a_tag_goes_unless_forced_deleted_or_sent_to_prod(self):  # T-ISSUE-3
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@x", "-c",
                         "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "c"], check=True)
         subprocess.run(["git", "-C", str(self.repo), "tag", "v1.0.0"], check=True)
         subprocess.run(["git", "-C", str(self.repo), "branch", "feature/src"], check=True)
-        self.assert_decision(["git push origin v1.0.0"], "ask", cwd=self.repo)
+        self.assert_decision(["git push origin v1.0.0"], None, cwd=self.repo)
         self.assert_decision(["git push origin feature/x", "git push origin feature/src:feature/y",
                               "git push origin refs/heads/feature/src:feature/y", "git push origin HEAD:feature/y"],
                              None, cwd=self.repo)
-        # T2-2, Security P5-P7: a tag source makes git create a remote tag; any source but a branch asks
         self.assert_decision(["git push origin v1.0.0:v9.9.9", "git push origin tags/v1.0.0:x",
-                              "git push origin refs/tags/v1.0.0:x", "git push origin missing:feature/y",
+                              "git push origin refs/tags/v1.0.0:x"], None, cwd=self.repo)
+        # a tag source into a prod branch, a force or a delete still asks, as does any unknown source
+        self.assert_decision(["git push origin v1.0.0:production", "git push origin v1.0.0:refs/heads/main",
+                              "git push --force origin v1.0.0", "git push origin +v1.0.0",
+                              "git push origin --delete v1.0.0", "git push origin :refs/tags/v1.0.0",
+                              "git push origin missing:feature/y",
                               "git push origin abc123:feature/y", "git push origin refs/remotes/origin/x:feature/y"],
                              "ask", cwd=self.repo)
 

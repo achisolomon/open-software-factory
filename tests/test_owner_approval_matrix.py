@@ -1,5 +1,9 @@
 """Owner approval matrix (T-ISSUE-2): the single list of actions that used to need the owner's approval.
 
+Tag creation and push, releases and `gh pr close -d` of a non-prod head never ask (owner 2026-12-11); a tag
+delete, a forced tag push and a tag source pushed to a prod branch still do. tag:* in PROD is kept to show it no
+longer decides tag pushes.
+
 Owner requirement 2026-12-11: GitHub issues (create, edit, close), merging PRs, removing branches and every other
 action must run without asking, except when changing production. Each row is a real Bash hook input fed to every
 PreToolUse Bash hook in plugin/hooks/hooks.json (as separate processes, like test_approvals_hook.py). The final
@@ -83,20 +87,36 @@ ROWS = [
     ("push-production", "git push origin production", "ask", "production branch", {}),
     ("push-delete-production", "git push origin --delete production", "ask", "production branch", {}),
     ("push-force-production", "git push --force origin production", "ask", "production branch", {}),
-    ("push-tag", "git push origin v1.0.0", "ask", "a tag is prod (tag:*)", {}),
+    ("push-tag", "git push origin v1.0.0", "no-ask", "owner 2026-12-11: tags never ask, even with tag:* as prod", {}),
+    ("push-tags-all", "git push origin --tags", "no-ask", "tag creation never asks", {}),
+    ("push-refs-tag", "git push origin refs/tags/v1.0.0:refs/tags/v1.0.0", "no-ask", "tag creation never asks", {}),
+    ("git-tag", "git tag v1.2.3", "no-ask", "local tag", {}),
+    ("git-tag-annotated", "git tag -a v1.2.4 -m release", "no-ask", "local tag", {}),
+    ("git-tag-delete-local", "git tag -d v1.2.3", "no-ask", "local tag removal", {}),
+    ("push-delete-tag", "git push origin --delete v1.0.0", "ask", "tag delete", {}),
+    ("push-colon-delete-tag", "git push origin :refs/tags/v1.0.0", "ask", "tag delete", {}),
+    ("push-force-tag", "git push --force origin v1.0.0", "ask", "tag force push", {}),
+    ("push-plus-tag", "git push origin +refs/tags/v1.0.0", "ask", "tag force push", {}),
+    ("push-tag-source-to-production", "git push origin v1.0.0:production", "ask", "a tag source into a prod branch", {}),
+    ("push-tag-source-to-main", "git push origin v1.0.0:refs/heads/main", "ask", "a tag source into main", {}),
     ("terraform-apply-prod", "terraform -chdir={P}/infra/prod apply", "ask", "prod dir", {}),
-    ("release-create", "gh release create v1", "ask", "release is prod", {}),
+    ("release-create", "gh release create v1", "no-ask", "owner 2026-12-11: releases never ask", {}),
+    ("release-edit", "gh release edit v1 --notes n", "no-ask", "owner 2026-12-11: releases never ask", {}),
+    ("release-delete", "gh release delete v1", "ask", "destructive", {}),
+    ("release-create-foreign", "gh release create v1 -R evilorg/x", "ask", "foreign repo", {}),
     ("foreign-repo-comment", "gh -R evilorg/x issue comment 1 --body y", "ask", "foreign owner", {}),
     ("issue-delete", "gh issue delete 5", "ask", "destructive", {}),
     ("issue-transfer", "gh issue transfer 5 evilorg/x", "ask", "moves data out", {}),
     ("repo-delete", "gh repo delete acme/app --yes", "ask", "destructive", {}),
     # Security review T-ISSUE-2 probes (docs/reviews/T-ISSUE-2-security.md); the owner is acme here, as in origin
-    ("R1-pr-close-delete-branch", "gh pr close 5 --delete-branch", "ask", "-d deletes the head branch, maybe prod",
-     {}),
+    ("R1-pr-close-delete-branch", "gh pr close 5 --delete-branch", "no-ask", "owner 2026-12-11: non-prod head", {}),
+    ("pr-close-d-feature", "gh pr close 5 -d", "no-ask", "owner 2026-12-11: non-prod head", {}),
+    ("pr-close-d-main-head", "gh pr close 5 -d", "ask", "head is main", {"headRefName": "main"}),
+    ("pr-close-d-production-head", "gh pr close 5 -d", "ask", "head is production", {"headRefName": "production"}),
     ("R3-pr-close-production-d", "gh pr close production -d", "ask", "deletes the production branch", {}),
-    ("P5-push-tag-source", "git push origin v0.12.1:v9.9.9", "ask", "a tag source creates a remote tag", {}),
-    ("P6-push-tags-source", "git push origin tags/v0.12.1:x", "ask", "a tag source creates a remote tag", {}),
-    ("P7-push-refs-tags-source", "git push origin refs/tags/v0.12.1:x", "ask", "a tag source creates a remote tag",
+    ("P5-push-tag-source", "git push origin v0.12.1:v9.9.9", "no-ask", "a tag source makes a tag", {}),
+    ("P6-push-tags-source", "git push origin tags/v0.12.1:x", "no-ask", "a tag source makes a tag", {}),
+    ("P7-push-refs-tags-source", "git push origin refs/tags/v0.12.1:x", "no-ask", "a tag source makes a tag",
      {}),
     ("A2-api-delete-sibling-repo", "gh api -X DELETE repos/acme/other/git/refs/heads/feat", "ask",
      "another repo's branch, judged by this repo's facts", {}),
