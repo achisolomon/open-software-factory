@@ -119,7 +119,7 @@ STRING_OPTS = {"-S", "--split-string", "-c", "--call"}  # wrapper option values 
 
 GH_ASK = {
     "pr": {"merge"},  # the other PR verbs are PR_FAMILY: they pass for repos of the session's owners
-    "release": {"delete", "upload"},  # create and edit pass for the session's repo (owner decision 2026-12-11)
+    "release": {"delete", "delete-asset", "upload"},  # create and edit pass for the session's repo (owner decision 2026-12-11)
     "repo": {"create", "delete", "edit", "rename", "archive", "set-default"},  # set-default moves where gh pr goes
     "config": {"set"},  # e.g. http_unix_socket or a host's settings: where gh sends its requests
     "secret": {"set", "delete", "remove"},
@@ -578,10 +578,11 @@ def tag_name_ok(name):
     return branch_name_ok(name) and not PROTECTED_BRANCH.fullmatch(name)
 
 
-def tag_push(args, repo=None, cwd=None, state=None):
-    """True for a push that only creates tags (owner decision 2026-12-11): `git push <remote> --tags`, or
-    `<remote> <tag>...` where each spec is a tag or tag:destination whose destination is no protected branch. No force
-    (--force, -f, +spec, --force-with-lease), delete (--delete, -d, :spec), --all or --mirror."""
+def tag_push(args, repo=None, cwd=None, state=None, plain=False):
+    """True for a push that only creates tags (owner decision 2026-12-11): `git push origin --tags`, or
+    `origin <tag>...` where each spec is a tag or tag:destination whose destination is no protected branch. No force
+    (--force, -f, +spec, --force-with-lease), delete (--delete, -d, :spec), --all or --mirror. Like a branch removal
+    it needs git as the sole command (plain) and the proof that origin pushes to the factory project's origin URL."""
     positional, tags = [], False
     for a in args:
         if a == "--tags":
@@ -592,8 +593,10 @@ def tag_push(args, repo=None, cwd=None, state=None):
                 return False
         else:
             positional.append(a)
-    if not positional or not re.fullmatch(r"[\w.-]+", positional[0]) or bool(positional[1:]) == tags:
-        return False  # a remote, then either --tags or tag specs
+    if not plain or positional[:1] != ["origin"] or bool(positional[1:]) == tags:
+        return False  # origin alone in the command, then either --tags or tag specs
+    if not branches_non_prod([], cwd, state, push=True):  # no names: only the origin push-URL proof and the facts
+        return False
     for spec in positional[1:]:
         src, colon, dst = spec.partition(":")
         if spec.startswith("+") or not tag_ref(src, repo) or (colon and not tag_destination_ok(dst, cwd, state)):
@@ -636,7 +639,7 @@ def branches_non_prod(names, cwd, state, repo=None, push=False):
     """True when approvals.py proves every branch is non-prod in both copies of the facts (a main-session check).
     repo and push pass through to approvals.classify_branches."""
     payload = (state or {}).get("payload") or {}
-    return bool(names and cwd) and classify_branches(names, cwd, os.environ, payload, repo, push)[0] == "non-prod"
+    return bool(cwd) and classify_branches(names, cwd, os.environ, payload, repo, push)[0] == "non-prod"
 
 
 def sole_command(name, args, state):
@@ -716,7 +719,7 @@ def git_rule(args, cwd=None, state=None):
             return None
         if config:
             return EXTERNAL
-        if task_branch_push(rest, repo) or tag_push(rest, repo, cwd, state):
+        if task_branch_push(rest, repo) or tag_push(rest, repo, cwd, state, plain):
             return None
         return None if removal_allowed("push", rest, cwd, state, plain) else EXTERNAL
     if (sub == "remote" and not remote_read(rest)) or (sub == "config" and not config_read(rest)):
