@@ -22,7 +22,9 @@ import test_approvals_hook as tah  # noqa: E402
 ROOT = tah.ROOT
 SHA = "abc123"
 PROD = "branch:production, tag:*, dir:infra/prod, workspace:prod"
-NONPROD = "branch:*, dir:infra/dev, workspace:dev"
+# branch:dev is literal because dev is a shared name (PROTECTED_BRANCH): a glob alone never frees it, so a merge into
+# dev needs this entry, as in DEFAULT_NONPROD of test_approvals_hook.py.
+NONPROD = "branch:dev, branch:*, dir:infra/dev, workspace:dev"
 BODY = '--body "$(cat {F})"'
 GRAPHQL = "gh api graphql -f query='mutation { %s }'"
 SUB = 'addSubIssue(input: {issueId: "I_1", subIssueId: "I_2"}) { issue { id } }'
@@ -114,6 +116,7 @@ class OwnerApprovalMatrix(tah.ProjectFixture):
         super().setUp()
         self.git("remote", "set-url", "origin", "https://github.com/acme/app.git")
         self.write_facts(self.facts_text(PROD, NONPROD))
+        self.git("tag", "-f", "v1.0.0")  # the push-tag row pushes a name that is a tag in this repo
 
     def final_decision(self, command, cwd=None):
         """(strictest decision, [(hook name, decision)]) over all Bash PreToolUse hooks."""

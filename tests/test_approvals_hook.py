@@ -274,7 +274,6 @@ class MergeAllowTests(ProjectFixture):
             "--admin": (MERGE + " --admin", {}),
             "--auto with all checks green [236]": (MERGE + " --auto", {}),
             "an unknown flag": (MERGE + " --subject-prefix x", {}),
-            "no --match-head-commit [236]": ("gh pr merge 12 --squash", {}),
             "a different --match-head-commit [236]": ("gh pr merge 12 --match-head-commit def456", {}),
             "a branch selector": ("gh pr merge feature-x --match-head-commit abc123", {}),
             "a draft PR": (MERGE, {"isDraft": True}),
@@ -292,6 +291,37 @@ class MergeAllowTests(ProjectFixture):
                 self.set_view(pr_view(**changes))
                 self.assertIsNone(self.approvals_says(command))
                 self.assertEqual(self.gate_says(command), "ask")
+
+    def test_a_merge_without_a_pin_into_a_non_prod_base_is_allowed_but_prod_still_asks(self):  # T-ISSUE-2
+        self.assert_non_prod("gh pr merge 12 --squash")
+        self.set_view(pr_view(baseRefName="main"))
+        self.assert_prod("gh pr merge 12 --squash")
+
+    def test_branch_removal_is_allowed_only_for_non_prod_branches(self):  # T-ISSUE-2
+        verdict = approvals.classify_branches(["feature/x"], str(self.project), self.env, {})
+        self.assertEqual(verdict[0], "non-prod", verdict)
+        for names, extra in ((["main"], {}), (["feature/x"], {"agent_id": "a1"})):
+            with self.subTest(names=names, extra=extra):
+                self.assertEqual(approvals.classify_branches(names, str(self.project), self.env, extra)[0], "prod")
+        self.assertEqual(approvals.classify_branches(["feature/x"], str(self.project),
+                                                     {**self.env, "GH_REPO": "o/r"}, {})[0], "prod")
+
+    def test_the_gate_lets_a_non_prod_branch_go_and_asks_for_a_prod_one(self):  # T-ISSUE-2
+        for command in ("git push origin --delete feature/x", "git push origin :feature/x", "git branch -D feature/x",
+                        "gh api -X DELETE repos/o/r/git/refs/heads/feature-x"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.gate_says(command))
+        for command in ("git push origin --delete main", "git push origin :main", "git branch -D main",
+                        "gh api -X DELETE repos/o/r/git/refs/heads/main",
+                        "gh api -X DELETE repos/other/r/git/refs/heads/feature-x",
+                        "gh api -X DELETE repos/o/r/git/refs/tags/v1", "git push origin --delete feature/x main"):
+            with self.subTest(command=command):
+                self.assertEqual(self.gate_says(command), "ask")
+
+    def test_pushing_a_tag_asks(self):  # T-ISSUE-2
+        self.git("tag", "v9.9.9")
+        self.assertEqual(self.gate_says("git push origin v9.9.9"), "ask")
+        self.assertIsNone(self.gate_says("git push origin feature/x"))
 
     def test_d_with_a_feature_head_is_allowed_for_260(self):
         self.assert_non_prod(MERGE + " -d")

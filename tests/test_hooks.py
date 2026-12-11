@@ -121,7 +121,6 @@ class GateTests(unittest.TestCase):
             "git \\\n  push origin main",
             "git push 2>&1 | tee push.log",
             "cat <<EOF | bash\ngit push\nEOF",
-            "gh pr create --fill",
             "gh -R owner/repo pr merge 12 --squash",
             "gh release create v1.0.0",
             "gh secret set TOKEN",
@@ -164,7 +163,7 @@ class GateTests(unittest.TestCase):
             "bash <<'EOF'\ngit push\nEOF",
             "echo 'git push' | sh",
             "watch git push",
-            "x=$(gh pr create)",
+            "x=$(gh pr merge 5)",
             "if true; then git push; fi",
             "for b in a; do git push origin $b; done",
             "kubectl --context=prod delete pod x",
@@ -481,7 +480,6 @@ class GateTests(unittest.TestCase):
             "gh issue comment 5 --body hi \"$FLAG\"",
             "gh issue comment 5 -R --body \"$BODY\"",  # --body is -R's value here, so $BODY is a positional
             "gh pr merge 5 --body \"$BODY\"",
-            "gh pr create --title \"$T\"",
             "gh issue delete \"$N\"",
             "gh issue comment 5 --body-file=$F",
             "gh issue edit 5 --add-label --body \"$B\"",  # --body is the label here: kills the text-flag position check
@@ -547,6 +545,40 @@ class GateTests(unittest.TestCase):
         ], "ask", cwd=self.repo)
         self.assert_decision(["export GH_REPO=achisolomon/other && gh issue create --title t --body b"], None,
                              cwd=self.repo)
+
+    def test_pr_create_ready_and_close_pass_for_the_sessions_owner_only(self):  # T-ISSUE-2 rows 1-3
+        self.assert_decision([
+            "gh pr create --fill",
+            "gh pr create --title t --body b --base dev",
+            "gh pr create --title \"$T\"",
+            "gh pr ready 12",
+            "gh pr close 12",
+            "gh pr create -R achisolomon/other --fill",
+        ], None, cwd=self.repo)
+        self.assert_decision([
+            "gh pr create -R evilorg/x --fill",
+            "gh pr close https://github.com/evilorg/x/pull/1",
+            "gh pr ready 12 -R evilorg/x",
+            "gh pr merge 12 --squash",  # unprovable here: no facts, so it still asks
+        ], "ask", cwd=self.repo)
+
+    def test_branch_removal_and_tag_pushes_without_provable_facts_ask(self):  # T-ISSUE-2 rows 6-10
+        self.assert_decision([
+            "git push origin --delete feature/x",
+            "git push origin :feature/x",
+            "git branch -D feature/x",
+            "gh api -X DELETE repos/achisolomon/software-factory/git/refs/heads/feature-x",
+            "gh api -X DELETE repos/evilorg/x/git/refs/heads/feature-x",
+            "git push origin refs/tags/v1.0.0",
+            "git push --tags origin",
+        ], "ask", cwd=self.repo)
+
+    def test_a_push_of_a_name_that_is_a_tag_asks(self):  # T-ISSUE-2 row 10
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@x", "-c",
+                        "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "c"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "tag", "v1.0.0"], check=True)
+        self.assert_decision(["git push origin v1.0.0"], "ask", cwd=self.repo)
+        self.assert_decision(["git push origin feature/x"], None, cwd=self.repo)
 
     def test_round_two_security_probes(self):  # F12 K1-K3, F13 U5-U7, F14 E1 and E5, F15, N2 S3
         self.assert_decision([

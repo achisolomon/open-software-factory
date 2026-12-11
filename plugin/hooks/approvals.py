@@ -347,8 +347,6 @@ def merge_verdict(args, tool, cwd, env, working, root, deadline):
     url = PR_URL.fullmatch(selector or "")
     if not (selector and (selector.isdigit() or url)):
         raise Prod("the selector is not a PR number or URL")
-    if not head:
-        raise Prod("no --match-head-commit")
     origin = origin_slug(root, env, deadline)
     gate = gate_module()
     named = [gate.repo_slug(value) for value in (repo, url and url.group(1)) if value]
@@ -360,7 +358,7 @@ def merge_verdict(args, tool, cwd, env, working, root, deadline):
     view_url = PR_URL.fullmatch(str(view.get("url")))
     if not view_url or gate.repo_slug(view_url.group(1)) != origin or view.get("isCrossRepository") is not False:
         raise Prod("the PR is in another repo or comes from a fork")
-    if view.get("headRefOid") != head:
+    if head and view.get("headRefOid") != head:  # the pin is optional (owner decision 2026-12-11); when given it must hold
         raise Prod("--match-head-commit differs from the PR head")
     if view.get("isDraft") is not False:
         raise Prod("the PR is a draft")
@@ -373,7 +371,7 @@ def merge_verdict(args, tool, cwd, env, working, root, deadline):
         raise Prod(f"the PR base `{base}` is not listed as a non-prod branch (or is also prod)")
     if delete and gate.PROTECTED_BRANCH.fullmatch(str(view.get("headRefName"))):
         raise Prod("-d would delete a shared branch")
-    return f"merge into `{base}`, a non-prod branch, with the head pinned"
+    return f"merge into `{base}`, a non-prod branch" + (", with the head pinned" if head else "")
 
 
 # ---- the shared entry point ------------------------------------------------------------------------------------
@@ -382,6 +380,37 @@ def classify(words, cwd, env, payload):
     """("non-prod", reason) or ("prod", reason) for one simple command. Anything unproven is prod."""
     try:
         return "non-prod", prove_non_prod(words, cwd, env, payload)
+    except Prod as why:
+        return "prod", str(why)
+    except Exception as error:  # no code path turns an exception into allow
+        return "prod", f"internal error ({type(error).__name__})"
+
+
+def prove_branches_non_prod(names, cwd, env, payload):
+    """Every branch in names is a non-prod branch in the working copy of the facts and in the copy on GitHub's default
+    branch. Same trust rules as a merge: the main session only, gh not redirected, exactly one factory root."""
+    if payload.get("agent_id"):
+        raise Prod("only the main session gets an allow")
+    if env.get("GH_REPO") or env.get("GH_HOST"):
+        raise Prod("the environment redirects gh")
+    deadline = Deadline(DEADLINE_SECONDS)
+    root = single_root(cwd, env, deadline)
+    working = read_working_facts(root)
+    tool = resolve_program("gh", env, root, deadline)
+    check_gh_transport(tool, root, cwd, env, deadline)
+    default, facts = all_facts(tool, origin_slug(root, env, deadline), working, cwd, env, deadline)
+    gate = gate_module()
+    for name in names:
+        shared = name == default or bool(gate.PROTECTED_BRANCH.fullmatch(name))
+        if not all(is_non_prod(f, "branch", name, shared) for f in facts):
+            raise Prod(f"the branch `{name}` is not listed as a non-prod branch (or is also prod)")
+    return "removal of non-prod branch " + ", ".join(f"`{n}`" for n in names)
+
+
+def classify_branches(names, cwd, env, payload):
+    """("non-prod", reason) or ("prod", reason) for removing the branches in names. Anything unproven is prod."""
+    try:
+        return "non-prod", prove_branches_non_prod(names, cwd, env, payload)
     except Prod as why:
         return "prod", str(why)
     except Exception as error:  # no code path turns an exception into allow
