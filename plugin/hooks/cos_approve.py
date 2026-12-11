@@ -11,9 +11,10 @@ They are allowlists where they can be:
   .git folder of the nearest factory project (docs/factory/status.md) at or above it, so a nested or separate repo
   never counts; trusted owners come from that project's origin;
 - no Bash ask rule of the user or the project matches the parsed command;
-- no git flag that runs other code; for push, fetch, pull or any request with the sandbox off, no git hook and only
-  allowlisted local and worktree config keys;
-- push, fetch and pull talk to origin only; no local move or delete of a protected branch;
+- git that runs outside the sandbox is never answered (owner, 2026-12-11): any git request with the sandbox off, and
+  every `git push`, which the owner's settings exclude from the sandbox;
+- no git flag that runs other code; for fetch and pull, no git hook, only allowlisted local and worktree config keys,
+  and origin only; no local move or delete of a protected branch;
 - gh never names a host other than github.com, and never reads a local file: a body or notes file in the project is
   read here and passed inline (updatedInput); any other file argument gets no answer.
 Then gate.py and approvals.py, run on the command that will run, must both stay silent (or allow). Everything else
@@ -62,7 +63,7 @@ GIT_REFUSED_LONG = ("--config-env", "--exec", "--exec-path", "--upload-pack", "-
                     "--gpg-sign", "--ext-diff", "--textconv", "--template")
 # Short letters with that meaning only in these subcommands (`git status -s` and `git log -S` are harmless).
 GIT_REFUSED_SHORT = {"rebase": {"x", "s", "S"}, "merge": {"s", "S"}, "pull": {"s", "S"}, "commit": {"S"}}
-NETWORK_SUBS = {"push", "fetch", "pull"}
+NETWORK_SUBS = {"fetch", "pull"}
 FETCH_ALL = ("--all", "--multiple")  # fetch every remote, or several named ones
 # Global and system config is the owner's and outside the sandbox. Command scope comes from the environment Claude
 # Code gives the hook (the sandbox proxy sets safe.directory and a proxy credential there); a command cannot set it,
@@ -94,6 +95,13 @@ SHORT_FILE_GROUPS = {"issue", "pr", "release"}  # -F is --body-file or --notes-f
 GH_SHORT_FILE = re.compile(r"-[A-Za-z]*[FT].*", re.S)
 RELEASE_VALUE_FLAGS = {"-n", "--notes", "-t", "--title", "--target", "--discussion-category", "--notes-start-tag",
                        "-F", "--notes-file", "-R", "--repo"}
+# gh options whose next word is a value (text, a path, a name), not a repo or URL target
+GH_VALUE_FLAGS = {"-t", "--title", "-b", "--body", "-F", "--body-file", "-l", "--label", "-a", "--assignee",
+                  "-m", "--milestone", "-p", "--project", "-B", "--base", "-H", "--head", "-r", "--reviewer",
+                  "-c", "--comment", "--json", "-q", "--jq", "-T", "--template", "-S", "--search", "-s", "--state",
+                  "-L", "--limit", "-A", "--author", "--add-label", "--remove-label", "--add-assignee",
+                  "--remove-assignee", "--add-project", "--remove-project", "--add-reviewer", "--remove-reviewer",
+                  "-n", "--notes", "--notes-file", "--target", "--reason", "--app", "--mention"}
 MAX_INLINE_BYTES = 60 * 1024
 ALLOWED_DOT_PARTS = {".software-factory-tmp"}
 
@@ -289,18 +297,12 @@ def moves_protected_branch(sub, rest):
     return False
 
 
-def remote_is_origin(sub, rest, optional):
-    """True when the first positional is origin (or, when optional, there is none) and no option fetches all."""
+def fetches_origin_only(rest):
+    """True when a fetch or pull names no remote or exactly origin first, and no option fetches every remote."""
     positional = [w for w in rest if not w.startswith("-")]
     if any(long_prefix_of(w, FETCH_ALL) for w in rest):
         return False
-    return positional[:1] == ["origin"] or (optional and not positional)
-
-
-def push_urls_trusted(repo, root):
-    """True when every origin push URL is a GitHub repo of an owner trusted by the factory root's own origin."""
-    urls = git_lines(repo, "remote", "get-url", "--push", "--all", "origin")
-    return bool(urls) and all(gate.push_url_trusted(url, str(root)) for url in urls)
+    return positional[:1] in ([], ["origin"])
 
 
 def repo_clean(repo):
@@ -327,23 +329,24 @@ def repo_clean(repo):
 
 
 def git_reason(words, payload, cwd, root):
-    """Why a git command gets no answer, or None."""
+    """Why a git command gets no answer, or None. Owner decision 2026-12-11: git that runs outside the sandbox is
+    never answered here. That is any request with the sandbox off, and every `git push`, which the owner's settings
+    exclude from the sandbox."""
     repo, rest = Path(os.path.realpath(cwd)), words[1:]
     if rest[:1] == ["-C"]:
         repo, rest = Path(os.path.realpath(os.path.join(cwd, rest[1]))), rest[2:]
-        if not own_repo(repo, root):
-            return "outside-project"
     sub, rest = rest[0], rest[1:]
+    if (payload.get("tool_input") or {}).get("dangerouslyDisableSandbox") is True or sub == "push":
+        return "git-unsandboxed"
+    if words[1:2] == ["-C"] and not own_repo(repo, root):
+        return "outside-project"
     if git_flag_refused(sub, rest):
         return "exec-flag"
     if moves_protected_branch(sub, rest):
         return "protected-branch"
-    sandbox_off = (payload.get("tool_input") or {}).get("dangerouslyDisableSandbox") is True
-    if (sandbox_off or sub in NETWORK_SUBS) and not repo_clean(repo):
-        return "unclean-repo"  # first: an unclean config can also rewrite the URLs the target checks read
-    if sub == "push" and not (remote_is_origin(sub, rest, False) and push_urls_trusted(repo, root)):
-        return "push-target"
-    if sub in ("fetch", "pull") and not remote_is_origin(sub, rest, True):
+    if sub in NETWORK_SUBS and not repo_clean(repo):
+        return "unclean-repo"
+    if sub in NETWORK_SUBS and not fetches_origin_only(rest):
         return "fetch-target"
     return None
 
@@ -360,12 +363,28 @@ def foreign_host(value):
     return len(pieces) > 3 or (len(pieces) == 3 and pieces[0].lower() != GITHUB_HOST)
 
 
+def gh_targets(args):
+    """The words of args that are not options and not the value of a known value-taking option. An unknown option's
+    value stays in, so it is still checked (fail closed)."""
+    targets, skip = [], False
+    for word in args:
+        if skip:
+            skip = False
+        elif word.startswith("-"):
+            skip = word in GH_VALUE_FLAGS
+        else:
+            targets.append(word)
+    return targets
+
+
 def gh_names_foreign_host(words):
-    """True when any URL word, -R/--repo value or issue/pr/repo positional names a host other than github.com."""
+    """True when a URL target, -R/--repo value or issue/pr/repo HOST/OWNER/REPO target names a host other than
+    github.com. Option values such as --title, --label or --body-file are text or paths, never targets."""
     rest = gh_args(words)
+    targets = gh_targets(rest[1:])
     repos = gate.gh_repo_option(words[1:])
-    positional = [w for w in rest[1:] if HOST_REPO.fullmatch(w)] if rest[0] in HOST_REPO_GROUPS else []
-    return (any(URL_START.match(w) and foreign_host(w) for w in words[1:])
+    positional = [w for w in targets if HOST_REPO.fullmatch(w)] if rest[0] in HOST_REPO_GROUPS else []
+    return (any(URL_START.match(w) and foreign_host(w) for w in targets)
             or any(foreign_host(r) for r in repos) or any(foreign_host(p) for p in positional))
 
 

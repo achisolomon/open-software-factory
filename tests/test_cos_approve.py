@@ -1,7 +1,7 @@
 """cos_approve.py: the PermissionRequest hook that answers for the owner when the rule says no ask.
 
 Each test gets a real throwaway factory project (docs/factory/status.md, a git repo whose origin is acme/app) so the
-project, clean-repo and push-target checks run for real. gate.py and approvals.py are faked as silent unless a test
+project, clean-repo and fetch-target checks run for real. gate.py and approvals.py are faked as silent unless a test
 says otherwise. Regression cases name the finding of docs/reviews/T-COS-1-security.md they come from (round 1 names
 such as B2, round 2 names such as R2-B1).
 """
@@ -106,7 +106,7 @@ class CosApproveTests(CosApproveBase):
         self.assert_allowed(("git -C docs add -A", "git commit -m msg", "git worktree remove /w", "git stash list",
                              "gh pr create --title t --body b", "gh -R acme/app issue close 5",
                              "gh release create v1", "gh run watch 7", "gh repo view", "gh repo view acme/app",
-                             "gh api -X POST repos/acme/app/pulls", "gh search issues x", "git push origin feature-x",
+                             "gh api -X POST repos/acme/app/pulls", "gh search issues x", "git stash push -m x",
                              "git switch -c feature-y", "git branch -D feature/x", "git fetch", "git fetch origin",
                              "git pull origin feature-x", "git status -s", "git log -S needle",
                              "gh issue view https://github.com/acme/app/issues/1", "gh issue list -R github.com/acme/app",
@@ -133,7 +133,23 @@ class CosApproveTests(CosApproveBase):
         for name, reason in (("gate.py", "gate-ask"), ("approvals.py", "approvals-ask")):
             with self.subTest(hook=name):
                 self.pre_mock.side_effect = lambda hook, payload, env, name=name: hook == name
-                self.assertIsNone(self.decide("git push origin production-x"))
+                self.assertIsNone(self.decide("git fetch origin"))
+                self.assertEqual(self.last_log()["reason"], reason)
+
+    def test_f13_gate_and_approvals_judge_the_rewritten_command(self):
+        self.pre.stop()
+        self.addCleanup(self.pre.start)
+        hooks = self.base / "hooks"
+        hooks.mkdir()
+        ask = json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}})
+        (hooks / "approvals.py").write_text("")
+        for asks_when, reason in (("not in", "gate-ask"), ("in", "rule-allows-inlined")):
+            with self.subTest(gate_asks_when_body_file=asks_when), mock.patch.object(cos_approve, "HOOKS", hooks):
+                (hooks / "gate.py").write_text("import json, sys\n"
+                                               "command = json.load(sys.stdin)['tool_input']['command']\n"
+                                               f"if '--body-file' {asks_when} command:\n"
+                                               f"    print({ask!r})\n")
+                self.decide("gh issue comment 1 --body-file docs/body.md")
                 self.assertEqual(self.last_log()["reason"], reason)
 
     def test_both_hooks_run_on_the_same_payload(self):
@@ -227,8 +243,8 @@ class FactoryScopeTests(CosApproveBase):
         self.assert_silent(("git status",), "not-factory", cwd=self.foreign, agent_type="software-factory:team-lead")
 
     def test_m1_git_c_outside_the_project_gets_silence(self):
-        self.assert_silent((f"git -C {self.foreign} push origin feature-x", "git -C /tmp push origin feature-x",
-                            "git -C ../nf push origin feature-x"), "outside-project")
+        self.assert_silent((f"git -C {self.foreign} status", "git -C /tmp fetch origin", "git -C ../nf commit -m x"),
+                           "outside-project")
 
     def test_m1_worktree_of_the_project_is_its_own_repo(self):
         worktree = self.worktree()
@@ -236,10 +252,10 @@ class FactoryScopeTests(CosApproveBase):
 
     def test_r2_m1_nested_repo_with_a_foreign_origin_gets_silence(self):
         nested = make_repo(self.project / "vendor" / "lib", "https://github.com/foreign/repo.git", factory=False)
-        self.assert_silent(("git push origin feature-x", "git status", "gh issue create -t x -b y",
+        self.assert_silent(("git fetch origin", "git status", "gh issue create -t x -b y",
                             "gh issue comment 1 -b hi", "gh pr create --head feature-x -t x -b y",
                             "gh label create bug"), "outside-project", cwd=nested)
-        self.assert_silent((f"git -C {nested} push origin feature-x",), "outside-project")
+        self.assert_silent((f"git -C {nested} fetch origin",), "outside-project")
 
     def test_r2_b1_separate_git_dir_nested_repo_with_its_own_marker_gets_silence(self):
         nested = self.project / "nested"
@@ -263,19 +279,23 @@ class FactoryScopeTests(CosApproveBase):
         self.assertEqual(Path(os.path.realpath(sub / git(sub, "rev-parse", "--git-common-dir").strip())),
                          self.project / ".git")  # the trap: the common dir alone looks like the root's
         self.assert_silent(("git rebase --continue",), "outside-project", cwd=sub, sandbox_off=True)
-        self.assert_silent((f"git -C {sub} rebase --continue",), "outside-project", sandbox_off=True)
+        self.assert_silent((f"git -C {sub} rebase --continue",), "outside-project")
 
-    def test_m1_push_must_go_to_origin_with_push_urls_trusted_by_the_root(self):
-        self.assert_silent(("git push upstream feature-x", "git push https://github.com/acme/app feature-x",
-                            "git push"), "push-target")
-        for urls in (["https://github.com/someorg/prodapp.git"],
-                     ["https://github.com/acme/app.git", "https://github.com/someorg/prodapp.git"],
-                     ["https://evil.example/github.com/acme/app.git"]):
-            with self.subTest(urls=urls):
-                git(self.project, "config", "--replace-all", "remote.origin.pushurl", urls[0])
-                for url in urls[1:]:
-                    git(self.project, "config", "--add", "remote.origin.pushurl", url)
-                self.assert_silent(("git push origin feature-x",), "push-target")
+
+class UnsandboxedGitTests(CosApproveBase):
+    """Owner decision 2026-12-11: git that runs outside the sandbox is never answered here."""
+
+    def test_every_git_push_gets_silence(self):
+        self.assert_silent(("git push origin feature-x", "git push", "git push upstream feature-x",
+                            "git -C docs push origin feature-x", "git push --force origin main"), "git-unsandboxed")
+
+    def test_any_git_with_the_sandbox_off_gets_silence(self):
+        self.assert_silent(("git status", "git commit -m x", "git fetch origin", "git -C docs add -A"),
+                           "git-unsandboxed", sandbox_off=True)
+
+    def test_sandboxed_git_and_gh_with_the_sandbox_off_are_still_answered(self):
+        self.assert_allowed(("git status", "git stash push -m x"))
+        self.assert_allowed(("gh issue list",), sandbox_off=True)
 
 
 class GitSafetyTests(CosApproveBase):
@@ -285,7 +305,7 @@ class GitSafetyTests(CosApproveBase):
         self.assert_silent(("git rebase --exec /bin/x HEAD~1", "git rebase -x 'touch a' HEAD~1",
                             "git rebase --exe=/bin/x HEAD~1", "git rebase -ix true HEAD~1",
                             "git fetch --upload-pack=/bin/x origin", "git fetch --upload-p=/bin/x origin",
-                            "git pull --upload-pack=/bin/x origin", "git push --receive-pack=/bin/x origin f",
+                            "git pull --upload-pack=/bin/x origin",
                             "git merge -s evil feature-x", "git merge --strategy=evil feature-x",
                             "git diff --ext-diff", "git show --textconv HEAD", "git commit -S -m x",
                             "git commit --gpg-sign=k -m x", "git commit --template=t", "git log --exec-path=/x"),
@@ -297,7 +317,7 @@ class GitSafetyTests(CosApproveBase):
                             "git fetch /some/repo", "git fetch --all", "git fetch --multiple origin upstream"),
                            "fetch-target")
 
-    def test_unclean_repo_gets_silence_with_the_sandbox_off_or_for_network_commands(self):
+    def test_unclean_repo_gets_silence_for_fetch_and_pull(self):
         setups = {
             "B2 hook file": lambda: (self.project / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\n"),
             "B2 core.hooksPath": lambda: git(self.project, "config", "core.hooksPath", ".husky"),
@@ -319,24 +339,28 @@ class GitSafetyTests(CosApproveBase):
             with self.subTest(setup=name):
                 self.setUp()
                 make_unclean()
-                self.assert_silent(("git status", "git commit -m x"), "unclean-repo", sandbox_off=True)
-                self.assert_silent(("git push origin feature-x", "git fetch origin", "git pull origin feature-x"),
-                                   "unclean-repo")
+                self.assert_silent(("git fetch origin", "git pull origin feature-x"), "unclean-repo")
                 self.assertEqual(self.decide("git commit -m x"), ALLOW)  # the sandbox still holds it
+
+    def test_f14_a_bad_key_in_worktree_config_makes_the_repo_unclean(self):
+        git(self.project, "config", "extensions.worktreeConfig", "true")
+        worktree = self.worktree()
+        git(worktree, "config", "--worktree", "alias.x", "!sh")
+        self.assert_silent(("git fetch origin",), "unclean-repo", cwd=worktree)
 
     def test_allowlisted_config_keys_keep_the_repo_clean(self):
         for key, value in (("user.name", "t"), ("branch.feature-x.remote", "origin"), ("pull.rebase", "true"),
                            ("push.autoSetupRemote", "true"), ("remote.origin.pushurl", "https://github.com/acme/app"),
                            ("extensions.worktreeConfig", "true"), ("fetch.prune", "true")):
             git(self.project, "config", key, value)
-        self.assert_allowed(("git status", "git push origin feature-x"), sandbox_off=True)
+        self.assert_allowed(("git fetch origin", "git pull origin feature-x"))
 
     def test_pr_extension_and_gh_metadata_keys_keep_the_repo_clean(self):
         for key, value in (("branch.feature-x.github-pr-owner-number", "acme#app#12"),
                            ("branch.feature-x.github-pr-base-branch", "acme#app#main"),
                            ("remote.origin.gh-resolved", "base")):
             git(self.project, "config", key, value)
-        self.assert_allowed(("git fetch origin", "git push origin feature-x"))
+        self.assert_allowed(("git fetch origin", "git pull origin feature-x"))
 
     def test_m1_and_r2_m2_local_moves_of_a_protected_branch_get_silence(self):
         self.assert_silent(("git branch -f main HEAD~3", "git branch -D main", "git branch -d develop",
@@ -367,6 +391,13 @@ class GhHostTests(CosApproveBase):
                             "gh repo view attacker.example.com/o/r", "gh issue view 1 -R attacker.example.com/o/r",
                             "gh issue view 1 --repo=https://evil.example/o/r", "gh pr view 1 -Rlocalhost/o/r"),
                            "foreign-host")
+
+    def test_f11_option_values_are_never_read_as_a_host(self):
+        self.assert_allowed(("gh issue create -t x -b y --label a/b/c", "gh issue create --title a/b/c -b y",
+                             "gh pr create -t x -b https://gitlab.com/o/r --head feature-x"))
+        (self.project / "docs" / "factory" / "deep.md").write_text("deep\n")
+        self.decide("gh issue create -t x --body-file docs/factory/deep.md")
+        self.assertEqual(self.last_log()["reason"], "rule-allows-inlined")
 
 
 class GhFileTests(CosApproveBase):
@@ -415,6 +446,8 @@ class GhFileTests(CosApproveBase):
         os.link(self.project / "docs" / "body.md", self.project / "hard.md")
         (self.project / "big.md").write_text("x" * (60 * 1024 + 1))
         (self.project / "bin.md").write_bytes(b"\xff\xfe")
+        (self.project / "nul.md").write_bytes(b"a\x00b")  # F15
+        os.mkfifo(self.project / "fifo.md")  # F15: no writer, so a blocking open would hang
         self.assert_silent((f"gh issue create -t x --body-file {secret}", f"gh issue comment 1 --body-file={secret}",
                             f"gh pr comment 1 -F {secret}", f"gh pr comment 1 -F{secret}",
                             f"gh release create v9.9.9 --notes-file {secret}",
@@ -422,6 +455,7 @@ class GhFileTests(CosApproveBase):
                             "gh issue create -t x --body-file .claude/notes.md",
                             "gh pr comment 1 --body-file link.md", "gh pr comment 1 --body-file hard.md",
                             "gh pr comment 1 --body-file big.md", "gh pr comment 1 --body-file bin.md",
+                            "gh pr comment 1 --body-file nul.md", "gh pr comment 1 --body-file fifo.md",
                             "gh pr comment 1 --body-file docs", "gh pr comment 1 --body-file missing.md",
                             "gh issue create -t x --body-file"), "file-arg")
 
