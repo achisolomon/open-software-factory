@@ -4,7 +4,7 @@ Source of truth: `tests/test_owner_approval_matrix.py` (`ROWS`). One subTest per
 PreToolUse Bash hooks in `plugin/hooks/hooks.json`. `no-ask` = no hook prints ask or deny.
 
 Run (needs `git init`, so outside the sandbox):
-`python3 -m unittest /Users/achisolomon/Documents/Git-Achi-gmail/software-factory/.claude/worktrees/weekly-kpi-report/tests/test_owner_approval_matrix.py`
+`python3 -m unittest discover -s tests -p test_owner_approval_matrix.py`
 
 Current result per row: NOT RUN YET. The sandbox blocks `git init` in the fixture (`cannot copy ... hooks/commit-msg.sample: Operation not permitted`). The Team Lead runs the command above and fills in the Result column from the subTest failures (each failure names the row id, the command, the decision and the hook that produced it).
 
