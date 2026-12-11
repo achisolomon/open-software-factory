@@ -494,9 +494,7 @@ class GateTests(unittest.TestCase):
             "gh api graphql -f query='mutation M($p: ID!) { updateProjectV2ItemFieldValue(input: {projectId: $p}) "
             "{ projectV2Item { id } } }'",
             "gh api graphql -f query='mutation { addProjectV2ItemById(input: {}) { item { id } } "
-            "closeIssue(input: {issueId: \"A\"}) { issue { id } } }'",
-            "gh api graphql -f query='mutation { addComment(input: {subjectId: \"A\", body: \"fix the mutation\"}) "
-            "{ clientMutationId } }'",
+            "removeSubIssue(input: {}) { issue { id } } reprioritizeSubIssue(input: {}) { issue { id } } }'",
             "gh api graphql -f query='query { viewer { login } }' -f note='the mutation word'",
         ], None, cwd=self.repo)
 
@@ -504,6 +502,9 @@ class GateTests(unittest.TestCase):
         self.assert_decision([
             "gh api graphql -f query='mutation { deleteIssue(input: {issueId: \"A\"}) { clientMutationId } }'",
             "gh api graphql -f query='mutation { transferIssue(input: {}) { issue { id } } }'",
+            "gh api graphql -f query='mutation { closeIssue(input: {issueId: \"A\"}) { issue { id } } }'",
+            "gh api graphql -f query='mutation { addSubIssue(input: {}) { issue { id } } "
+            "addComment(input: {}) { clientMutationId } }'",
             "gh api graphql -f query='mutation { a: deleteProjectV2Item(input: {}) { clientMutationId } }'",
             "gh api graphql -f query='mutation { addSubIssue(input: {}) { issue { id } } "
             "deleteIssue(input: {}) { clientMutationId } }'",

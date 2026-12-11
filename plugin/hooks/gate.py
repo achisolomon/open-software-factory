@@ -56,10 +56,10 @@ GRAPHQL_MUTATION = re.compile(r"\bmutation\b", re.I)  # a mutation asks unless e
 GRAPHQL_UNREADABLE = re.compile(r"query=@|^--input")  # the query text comes from a file or stdin: unreadable here
 GRAPHQL_TOKEN = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|#[^\n]*|[_A-Za-z]\w*|[{}()\[\]:@]')
 GRAPHQL_KEYWORDS = ("mutation", "query", "subscription", "fragment")
-# Issue and board mutations the owner never wants a prompt for (issue work never asks). Deletes and transfers are not here.
+# Mutations that pass. A mutation names its target by node ID, so the same-owner check cannot see the repo: only
+# sub-issue and board moves are here. Comments, closes and labels have gh CLI forms that do get the owner check.
 GRAPHQL_ALLOWED = frozenset({
     "addSubIssue", "removeSubIssue", "reprioritizeSubIssue", "addProjectV2ItemById", "updateProjectV2ItemFieldValue",
-    "addComment", "closeIssue", "reopenIssue", "updateIssue", "addLabelsToLabelable", "removeLabelsFromLabelable",
 })
 # Text flags of the issue-family gh commands: a run-time word that is only their value cannot pick the rule.
 ISSUE_TEXT_FLAGS = {"--body", "-b", "--title", "-t", "--comment", "-c", "--body-file", "-F"}
