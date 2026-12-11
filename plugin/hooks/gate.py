@@ -24,7 +24,7 @@ except BaseException:  # a broken approvals.py must change nothing in the gate: 
     def single_simple_command(text):
         return None
 
-    def classify_branches(names, cwd, env, payload):
+    def classify_branches(names, cwd, env, payload, repo=None, push=False):
         return "prod", "approvals.py is unavailable"
 
     def classify(words, cwd, env, payload):
@@ -71,7 +71,10 @@ ISSUE_TEXT_FLAGS = {"--body", "-b", "--title", "-t", "--comment", "-c", "--body-
 ISSUE_TEXT_ASSIGN = tuple(f + "=" for f in ISSUE_TEXT_FLAGS if f.startswith("--"))
 ISSUE_GROUPS = {"issue", "label", "project"}
 PR_FAMILY = {"comment", "create", "ready", "close", "reopen"}  # a merge into production is the prod change, not these
-API_BRANCH_REF = re.compile(r"repos/[^/]+/[^/]+/git/refs/heads/([\w./-]+)")
+API_BRANCH_REF = re.compile(r"repos/([^/]+/[^/]+)/git/refs/heads/(.+)")
+# gh pr create flags that take no value: a --head right after one of them is a flag, not that flag's value
+PR_CREATE_BOOL = {"--draft", "-d", "--fill", "-f", "--fill-first", "--fill-verbose", "--web", "-w", "--editor", "-e",
+                  "--no-maintainer-edit", "--dry-run"}
 ISSUE_NOT_FAMILY = {"develop"}  # `gh issue develop` creates a branch, so it keeps the exact-repo rule
 OWNER_FLAGS = ("--owner", "--target-owner")  # gh project: the account the command works on
 FALLBACK = re.compile(
@@ -491,19 +494,41 @@ PUSH_SAFE_FLAGS = {"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "
                    "--porcelain", "--progress", "--no-progress", "--atomic"}
 
 
-def is_tag(name, repo):
-    """True when refs/tags/<name> exists in repo, or when that cannot be told (a tag push asks)."""
+def has_ref(repo, ref):
+    """True when the full ref exists in repo, False when it does not, None when that cannot be told."""
     try:
-        return subprocess.run(["git", "-C", repo, "show-ref", "--verify", "--quiet", f"refs/tags/{name}"],
+        return subprocess.run(["git", "-C", repo, "show-ref", "--verify", "--quiet", ref],
                               capture_output=True, timeout=2).returncode == 0
     except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def is_tag(name, repo):
+    """True when refs/tags/<name> exists in repo, or when that cannot be told (a tag push asks)."""
+    return has_ref(repo, f"refs/tags/{name}") is not False
+
+
+def branch_name_ok(name):
+    """True for a plain branch name: path segments of word characters, dots and dashes, none empty or starting with a
+    dot, no "..", and no refs/, heads/, tags/ or remotes/ prefix that git would expand."""
+    return bool(re.fullmatch(r"[\w-][\w.-]*(/[\w-][\w.-]*)*", name)) and ".." not in name \
+        and not REF_PREFIX.match(name) and name != "HEAD"
+
+
+def branch_source(src, repo):
+    """True when the source side of a src:dst refspec is HEAD or a local branch (plain or refs/heads/<name>) that no
+    tag shadows. git makes a new unqualified destination a tag when the source is a tag, so anything else asks."""
+    if src == "HEAD":  # a branch when attached; git refuses a new unqualified destination from a detached HEAD
         return True
+    name = src.removeprefix("refs/heads/")
+    return bool(repo) and branch_name_ok(name) and has_ref(repo, f"refs/heads/{name}") is True \
+        and not is_tag(name, repo)
 
 
 def task_branch_push(args, repo=None):
     """True only for `git push [safe flags] <remote> <branch>...` where every target is a named, unprotected
     branch: no bare push, HEAD, variables, force (other than --force-with-lease), delete, tags, --all or --mirror.
-    With repo, a target that is a tag there is no branch."""
+    With repo, a target that is a tag there is no branch. A src:dst source must be HEAD or a branch of repo."""
     positional = []
     for a in args:
         if a.startswith("--force-with-lease="):
@@ -518,6 +543,8 @@ def task_branch_push(args, repo=None):
     for spec in positional[1:]:
         if spec.startswith(("+", ":")):
             return False  # forced update, or delete (empty source)
+        if ":" in spec and not branch_source(spec.rpartition(":")[0], repo):
+            return False
         dst = spec.rpartition(":")[2] if ":" in spec else spec
         dst = dst[len("refs/heads/"):] if dst.startswith("refs/heads/") else dst
         if (not dst or REF_PREFIX.match(dst) or dst == "HEAD" or PROTECTED_BRANCH.fullmatch(dst)
@@ -527,8 +554,8 @@ def task_branch_push(args, repo=None):
 
 
 def deleted_branches(sub, rest):
-    """Names of the branches `git push --delete`, `git push <remote> :name` or `git branch -D` removes, else None
-    (any other flag, a tag or other ref, or a name git would read as something else)."""
+    """Names of the branches `git push origin --delete`, `git push origin :name` or `git branch -D` removes, else None
+    (another remote, any other flag, a tag or other ref, or a name git would read as something else)."""
     if sub == "push":
         delete, specs = False, []
         for a in rest:
@@ -540,7 +567,7 @@ def deleted_branches(sub, rest):
                 return None
             else:
                 specs.append(a)
-        if len(specs) < 2 or not re.fullmatch(r"[\w.-]+", specs[0]):
+        if len(specs) < 2 or specs[0] != "origin":  # the facts are read for origin; another remote is another repo
             return None
         names = [s[1:] if s.startswith(":") else s if delete else "" for s in specs[1:]]
     elif sub == "branch":
@@ -552,15 +579,34 @@ def deleted_branches(sub, rest):
     else:
         return None
     names = [n.removeprefix("refs/heads/") for n in names]
-    ok = names and all(re.fullmatch(r"[\w./-]+", n) and not REF_PREFIX.match(n) and ".." not in n
-                       and n not in ("HEAD", "@") and not n.startswith(".") for n in names)
-    return names if ok else None
+    return names if names and all(branch_name_ok(n) for n in names) else None
 
 
-def branches_non_prod(names, cwd, state):
-    """True when approvals.py proves every branch is non-prod in both copies of the facts (a main-session check)."""
+def branches_non_prod(names, cwd, state, repo=None, push=False):
+    """True when approvals.py proves every branch is non-prod in both copies of the facts (a main-session check).
+    repo and push pass through to approvals.classify_branches."""
     payload = (state or {}).get("payload") or {}
-    return bool(names and cwd) and classify_branches(names, cwd, os.environ, payload)[0] == "non-prod"
+    return bool(names and cwd) and classify_branches(names, cwd, os.environ, payload, repo, push)[0] == "non-prod"
+
+
+def sole_command(name, args, state):
+    """True when the whole Bash command is the one simple command `name args`: no compound, pipe, cd, wrapper,
+    NAME=value (GIT_DIR, GIT_CONFIG_*, HOME, ...), earlier export or remote hop that could change where it runs or
+    what it reaches."""
+    words = single_simple_command(state.get("text", ""))
+    return bool(words) and not state.get("remote") and words[0] == name and words[1:] == args
+
+
+def removal_allowed(sub, rest, cwd, state, plain):
+    """True when a branch removal may go without asking: git as the sole command with no global option (plain), a
+    push to origin of names that are no local tag, and approvals.py proves every branch non-prod (for a push, also
+    that origin pushes to the factory project's origin URL)."""
+    names = deleted_branches(sub, rest)
+    if not (names and plain and cwd):
+        return False
+    if sub == "push" and any(is_tag(n, cwd) for n in names):
+        return False
+    return branches_non_prod(names, cwd, state, push=sub == "push")
 
 
 def remote_read(args):
@@ -591,6 +637,7 @@ def config_read(args):
 
 def git_rule(args, cwd=None, state=None):
     """cwd and state let a branch removal and a tag push be judged against the session's repo and its facts."""
+    state = state or {}
     i, aliases, config, repo = 0, {}, False, cwd
     while i < len(args) and args[i].startswith("-"):
         if args[i] == "-C" and i + 1 < len(args) and repo:
@@ -605,7 +652,8 @@ def git_rule(args, cwd=None, state=None):
         i += 2 if args[i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env") else 1
     if i >= len(args):
         return None
-    sub, rest = args[i], args[i + 1:]
+    # plain: git is the whole command, with no global option such as -C, -c or --work-tree
+    sub, rest, plain = args[i], args[i + 1:], i == 0 and sole_command("git", args, state)
     if sub in aliases:  # inline alias: judge the expansion
         if aliases[sub].startswith("!"):
             return UNPARSED
@@ -620,8 +668,7 @@ def git_rule(args, cwd=None, state=None):
             return EXTERNAL
         if task_branch_push(rest, repo):
             return None
-        names = deleted_branches("push", rest)
-        return None if names and repo == cwd and branches_non_prod(names, cwd, state) else EXTERNAL
+        return None if removal_allowed("push", rest, cwd, state, plain) else EXTERNAL
     if (sub == "remote" and not remote_read(rest)) or (sub == "config" and not config_read(rest)):
         return REMOTE_CONFIG  # the approvals check trusts remote.origin.url to name the repo it checks
     if sub == "reset" and "--hard" in rest:
@@ -629,8 +676,7 @@ def git_rule(args, cwd=None, state=None):
     if sub == "clean" and ("--force" in rest or "f" in flags):
         return LOCAL
     if sub == "branch" and ("D" in flags or (("--delete" in rest or "d" in flags) and ("--force" in rest or "f" in flags))):
-        names = deleted_branches("branch", rest)
-        return None if names and not config and repo == cwd and branches_non_prod(names, cwd, state) else LOCAL
+        return None if removal_allowed("branch", rest, cwd, state, plain) else LOCAL
     if sub == "restore" and ("--staged" in rest or "S" in flags) and not ("--worktree" in rest or "W" in flags):
         return None  # only unstages
     if sub in ("checkout", "restore") and WHOLE_TREE & set(rest):
@@ -861,9 +907,8 @@ def gh_api_repo_rule(endpoint, method, env, cwd, hostname):
         return None
     # placeholders resolve to GH_REPO, else to the current repo
     target = env.get("GH_REPO") if match.groups() == ("{owner}", "{repo}") else "/".join(match.groups())
-    path = "/".join(segments).lstrip("/")
-    owner_ok = issue_api_write(path, method) or api_branch_delete(path, method) is not None
-    return EXTERNAL if target and other_repo(target, cwd, owner_ok) else None
+    path = "/".join(segments).lstrip("/")  # a branch delete keeps the exact-repo rule: same owner is not enough
+    return EXTERNAL if target and other_repo(target, cwd, issue_api_write(path, method)) else None
 
 
 def issue_api_write(path, method):
@@ -872,19 +917,18 @@ def issue_api_write(path, method):
 
 
 def api_branch_delete(path, method):
-    """The branch name when this is a DELETE of refs/heads/<name> of a repo, else None."""
+    """(owner/name, branch) when this is a DELETE of repos/<owner>/<name>/git/refs/heads/<branch>, else None."""
     match = API_BRANCH_REF.fullmatch(path) if method == "DELETE" else None
-    return match[1] if match and ".." not in match[1] else None
+    return (match[1], match[2]) if match and branch_name_ok(match[2]) else None
 
 
 def classification(name, args, cwd, state):
     """(verdict, reason) from approvals.classify when this whole Bash command is the one simple command `name args`
     (no compound, pipe, wrapper, NAME=value or remote hop), else None. Any failure there counts as prod."""
-    words = single_simple_command(state.get("text", ""))
-    if not words or state.get("remote") or words[0] != name or words[1:] != args:
+    if not sole_command(name, args, state):
         return None
     try:
-        return classify(words, cwd, os.environ, state.get("payload") or {})
+        return classify([name, *args], cwd, os.environ, state.get("payload") or {})
     except BaseException:
         return "prod", "the approvals check failed"
 
@@ -988,10 +1032,26 @@ def gh_api_rule(rest, env, cwd, state):
         return EXTERNAL if unreadable or any(graphql_mutation_asks(a) for a in rest) else None
     if method == "GET":
         return None
-    branch = api_branch_delete(path, method)
-    if branch:  # a feature branch of the session's owner may go; a prod one asks
-        return None if branches_non_prod([branch], cwd, state) else EXTERNAL
+    target = api_branch_delete(path, method)
+    if target:  # a non-prod branch of the session's repo may go. {owner}/{repo} asks: gh may resolve it to GH_REPO,
+        repo, branch = target  # the set-default repo or an upstream remote, not to origin. A NAME=value such as
+        sole = sole_command("gh", ["api", *rest], state)  # GH_CONFIG_DIR could change where gh sends it
+        return None if sole and "{" not in repo and branches_non_prod([branch], cwd, state, repo=repo) else EXTERNAL
     return None if issue_api_write(path, method) else EXTERNAL
+
+
+def pr_create_head(args):
+    """True when `gh pr create` names its head branch literally (--head X, --head=X, -H X, -HX), so gh pushes
+    nothing. A word right after a flag that takes a value may be that value, so it does not count."""
+    for i, a in enumerate(args):
+        before = args[i - 1] if i else ""
+        if before.startswith("-") and "=" not in before and before not in PR_CREATE_BOOL:
+            continue
+        following = args[i + 1] if i + 1 < len(args) and a in ("--head", "-H") else ""
+        value = a[len("--head="):] if a.startswith("--head=") else a[2:] if re.match(r"-H.", a) else following
+        if value and not value.startswith("-") and not any(c in value for c in "$`"):
+            return True
+    return False
 
 
 def gh_rule(args, env, cwd, state=None):
@@ -1007,6 +1067,10 @@ def gh_rule(args, env, cwd, state=None):
         return why or gh_repo_rule(args, pos, env, cwd)
     if len(pos) >= 2 and pos[1] in GH_ASK.get(pos[0], ()):
         return EXTERNAL
+    if pos[:2] == ["pr", "close"] and ("d" in short_flags(args) or any(a.startswith("--delete-branch") for a in args)):
+        return EXTERNAL  # -d deletes the PR's head branch, which may be a prod one
+    if pos[:2] == ["pr", "create"] and not pr_create_head(args):
+        return EXTERNAL  # without --head gh pushes the current branch, which may be a prod one
     if pos[:2] == ["project", "edit"] and any(a == "--visibility" or a.startswith("--visibility=") for a in args):
         return EXTERNAL  # a private board made public can expose its draft items
     if pos[:2] == ["pr", "edit"] and ("--base" in args or "B" in short_flags(args)

@@ -278,12 +278,19 @@ def all_facts(tool, slug, working, cwd, env, deadline):
     return default, [working, parse_facts(raw)]
 
 
+def origin_url(root, env, deadline):
+    """The factory root's raw `remote.origin.url` (exactly one value, no insteadOf rewrite)."""
+    lines = git(root, ["config", "--get-all", "remote.origin.url"], env, deadline).splitlines()
+    if len(lines) != 1:
+        raise Prod("the origin repo cannot be read")
+    return lines[0]
+
+
 def origin_slug(root, env, deadline):
     """owner/name of the factory root's origin, from the raw `remote.origin.url` (one value, no insteadOf rewrite).
     Never the cwd's origin: a nested repo or a rewrite there must not pick the repo whose facts are read."""
     gate = gate_module()
-    lines = git(root, ["config", "--get-all", "remote.origin.url"], env, deadline).splitlines()
-    match = gate.ORIGIN.search(lines[0]) if len(lines) == 1 else None
+    match = gate.ORIGIN.search(origin_url(root, env, deadline))
     slug = gate.repo_slug("/".join(match.groups())) if match else None
     if not slug:
         raise Prod("the origin repo cannot be read")
@@ -347,6 +354,8 @@ def merge_verdict(args, tool, cwd, env, working, root, deadline):
     url = PR_URL.fullmatch(selector or "")
     if not (selector and (selector.isdigit() or url)):
         raise Prod("the selector is not a PR number or URL")
+    if not head:  # owner decision 2026-12-11: keep the pin, so GitHub merges the head that was checked
+        raise Prod("no --match-head-commit")
     origin = origin_slug(root, env, deadline)
     gate = gate_module()
     named = [gate.repo_slug(value) for value in (repo, url and url.group(1)) if value]
@@ -358,7 +367,7 @@ def merge_verdict(args, tool, cwd, env, working, root, deadline):
     view_url = PR_URL.fullmatch(str(view.get("url")))
     if not view_url or gate.repo_slug(view_url.group(1)) != origin or view.get("isCrossRepository") is not False:
         raise Prod("the PR is in another repo or comes from a fork")
-    if head and view.get("headRefOid") != head:  # the pin is optional (owner decision 2026-12-11); when given it must hold
+    if view.get("headRefOid") != head:
         raise Prod("--match-head-commit differs from the PR head")
     if view.get("isDraft") is not False:
         raise Prod("the PR is a draft")
@@ -366,12 +375,20 @@ def merge_verdict(args, tool, cwd, env, working, root, deadline):
     default, facts = all_facts(tool, view_url.group(1), working, cwd, env, deadline)
     check_files(view, facts)
     base = str(view.get("baseRefName") or "")
-    shared = base == default or bool(gate.PROTECTED_BRANCH.fullmatch(base))
-    if not base or not all(is_non_prod(f, "branch", base, shared) for f in facts):
+    if not base or not branch_non_prod(base, default, facts):
         raise Prod(f"the PR base `{base}` is not listed as a non-prod branch (or is also prod)")
-    if delete and gate.PROTECTED_BRANCH.fullmatch(str(view.get("headRefName"))):
-        raise Prod("-d would delete a shared branch")
-    return f"merge into `{base}`, a non-prod branch" + (", with the head pinned" if head else "")
+    head_name = str(view.get("headRefName") or "")
+    if delete and (not head_name or gate.PROTECTED_BRANCH.fullmatch(head_name)
+                   or not branch_non_prod(head_name, default, facts)):
+        raise Prod("-d would delete a shared, prod or unlisted branch")
+    return f"merge into `{base}`, a non-prod branch, with the head pinned"
+
+
+def branch_non_prod(name, default, facts):
+    """True when name is a non-prod branch in every copy of the facts. The repo default and the protected names are
+    shared: only a literal `branch:<name>` frees them."""
+    shared = name == default or bool(gate_module().PROTECTED_BRANCH.fullmatch(name))
+    return all(is_non_prod(f, "branch", name, shared) for f in facts)
 
 
 # ---- the shared entry point ------------------------------------------------------------------------------------
@@ -386,31 +403,36 @@ def classify(words, cwd, env, payload):
         return "prod", f"internal error ({type(error).__name__})"
 
 
-def prove_branches_non_prod(names, cwd, env, payload):
+def prove_branches_non_prod(names, cwd, env, payload, repo=None, push=False):
     """Every branch in names is a non-prod branch in the working copy of the facts and in the copy on GitHub's default
-    branch. Same trust rules as a merge: the main session only, gh not redirected, exactly one factory root."""
+    branch. Same trust rules as a merge: the main session only, gh not redirected, exactly one factory root.
+    repo: the owner/name the removal targets, which must be the factory root's origin. push: a `git push` from cwd,
+    whose origin push URL (after pushurl and insteadOf) must be the factory root's configured origin URL."""
     if payload.get("agent_id"):
         raise Prod("only the main session gets an allow")
     if env.get("GH_REPO") or env.get("GH_HOST"):
         raise Prod("the environment redirects gh")
     deadline = Deadline(DEADLINE_SECONDS)
     root = single_root(cwd, env, deadline)
+    slug = origin_slug(root, env, deadline)
+    if repo is not None and gate_module().repo_slug(repo) != slug:
+        raise Prod("the branch is in another repo than the factory project")
+    if push and git(cwd, ["remote", "get-url", "--push", "origin"], env, deadline) != origin_url(root, env, deadline):
+        raise Prod("origin pushes to another URL than the factory project's origin")
     working = read_working_facts(root)
     tool = resolve_program("gh", env, root, deadline)
     check_gh_transport(tool, root, cwd, env, deadline)
-    default, facts = all_facts(tool, origin_slug(root, env, deadline), working, cwd, env, deadline)
-    gate = gate_module()
+    default, facts = all_facts(tool, slug, working, cwd, env, deadline)
     for name in names:
-        shared = name == default or bool(gate.PROTECTED_BRANCH.fullmatch(name))
-        if not all(is_non_prod(f, "branch", name, shared) for f in facts):
+        if not branch_non_prod(name, default, facts):
             raise Prod(f"the branch `{name}` is not listed as a non-prod branch (or is also prod)")
     return "removal of non-prod branch " + ", ".join(f"`{n}`" for n in names)
 
 
-def classify_branches(names, cwd, env, payload):
+def classify_branches(names, cwd, env, payload, repo=None, push=False):
     """("non-prod", reason) or ("prod", reason) for removing the branches in names. Anything unproven is prod."""
     try:
-        return "non-prod", prove_branches_non_prod(names, cwd, env, payload)
+        return "non-prod", prove_branches_non_prod(names, cwd, env, payload, repo, push)
     except Prod as why:
         return "prod", str(why)
     except Exception as error:  # no code path turns an exception into allow

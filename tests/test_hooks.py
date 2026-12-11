@@ -548,18 +548,41 @@ class GateTests(unittest.TestCase):
 
     def test_pr_create_ready_and_close_pass_for_the_sessions_owner_only(self):  # T-ISSUE-2 rows 1-3
         self.assert_decision([
-            "gh pr create --fill",
-            "gh pr create --title t --body b --base dev",
-            "gh pr create --title \"$T\"",
+            "gh pr create --fill --head feature/x",
+            "gh pr create --title t --body b --base dev --head feature/x",
+            "gh pr create --title \"$T\" --head=feature/x",
+            "gh pr create --draft -H feature/x",
+            "gh pr create -Hfeature/x --fill",
             "gh pr ready 12",
             "gh pr close 12",
-            "gh pr create -R achisolomon/other --fill",
+            "gh pr close 12 -c done",
+            "gh pr create -R achisolomon/other --fill --head feature/x",
         ], None, cwd=self.repo)
         self.assert_decision([
-            "gh pr create -R evilorg/x --fill",
+            "gh pr create -R evilorg/x --fill --head feature/x",
             "gh pr close https://github.com/evilorg/x/pull/1",
             "gh pr ready 12 -R evilorg/x",
             "gh pr merge 12 --squash",  # unprovable here: no facts, so it still asks
+        ], "ask", cwd=self.repo)
+
+    def test_pr_create_without_a_literal_head_asks(self):  # T2-6: gh would push the current branch
+        self.assert_decision([
+            "gh pr create --fill",
+            "gh pr create --title t --body b --base dev",
+            "gh pr create --title -H --body b",  # -H is the title here
+            "gh pr create --head \"$B\" --fill",
+            "gh pr create --head --fill",
+            "gh pr create --head= --fill",
+        ], "ask", cwd=self.repo)
+
+    def test_pr_close_that_deletes_the_head_branch_asks(self):  # T2-1, Security R1-R4
+        self.assert_decision([
+            "gh pr close 5 --delete-branch",
+            "gh pr close 5 -d",
+            "gh pr close production -d",
+            "gh pr close 5 -R achisolomon/other -d",
+            "gh pr close 5 -dc done",
+            "gh pr close 5 --delete-branch=true",
         ], "ask", cwd=self.repo)
 
     def test_branch_removal_and_tag_pushes_without_provable_facts_ask(self):  # T-ISSUE-2 rows 6-10
@@ -577,8 +600,16 @@ class GateTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@x", "-c",
                         "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "c"], check=True)
         subprocess.run(["git", "-C", str(self.repo), "tag", "v1.0.0"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "branch", "feature/src"], check=True)
         self.assert_decision(["git push origin v1.0.0"], "ask", cwd=self.repo)
-        self.assert_decision(["git push origin feature/x"], None, cwd=self.repo)
+        self.assert_decision(["git push origin feature/x", "git push origin feature/src:feature/y",
+                              "git push origin refs/heads/feature/src:feature/y", "git push origin HEAD:feature/y"],
+                             None, cwd=self.repo)
+        # T2-2, Security P5-P7: a tag source makes git create a remote tag; any source but a branch asks
+        self.assert_decision(["git push origin v1.0.0:v9.9.9", "git push origin tags/v1.0.0:x",
+                              "git push origin refs/tags/v1.0.0:x", "git push origin missing:feature/y",
+                              "git push origin abc123:feature/y", "git push origin refs/remotes/origin/x:feature/y"],
+                             "ask", cwd=self.repo)
 
     def test_round_two_security_probes(self):  # F12 K1-K3, F13 U5-U7, F14 E1 and E5, F15, N2 S3
         self.assert_decision([

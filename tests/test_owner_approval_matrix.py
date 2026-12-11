@@ -53,7 +53,8 @@ ROWS = [
     ("graphql-add-sub-issue-aliased", GRAPHQL % ("a: " + SUB), "no-ask", "aliased sub-issue link", {}),
     ("api-patch-issue", "gh api -X PATCH repos/acme/app/issues/5 -f title=t", "no-ask", "issue edit through the API", {}),
     # PRs
-    ("pr-create", "gh pr create --title t --body b --base dev", "no-ask", "PR work off production", {}),
+    ("pr-create", "gh pr create --title t --body b --base dev --head feature/x", "no-ask", "PR work off production",
+     {}),
     ("pr-edit", "gh pr edit 12 --title t", "no-ask", "PR edit without --base", {}),
     ("pr-comment", "gh pr comment 12 --body hi", "no-ask", "PR comment", {}),
     ("pr-ready", "gh pr ready 12", "no-ask", "PR ready", {}),
@@ -62,7 +63,7 @@ ROWS = [
     ("pr-merge-pinned-dev", f"gh pr merge 12 --squash --match-head-commit {SHA}", "no-ask", "pinned merge into dev", {}),
     ("pr-merge-pinned-feature", f"gh pr merge 12 --squash --match-head-commit {SHA}", "no-ask",
      "pinned merge into a feature branch", {"baseRefName": "feature/y"}),
-    ("pr-merge-unpinned-nonprod", "gh pr merge 12 --squash", "no-ask", "no pin, non-prod base", {}),
+    ("pr-merge-unpinned-nonprod", "gh pr merge 12 --squash", "ask", "owner 2026-12-11: keep the pin", {}),
     # Branches
     ("push-feature", "git push origin feature/x", "no-ask", "feature branch push", {}),
     ("push-delete-feature", "git push origin --delete feature/x", "no-ask", "feature branch removal", {}),
@@ -89,6 +90,26 @@ ROWS = [
     ("issue-delete", "gh issue delete 5", "ask", "destructive", {}),
     ("issue-transfer", "gh issue transfer 5 evilorg/x", "ask", "moves data out", {}),
     ("repo-delete", "gh repo delete acme/app --yes", "ask", "destructive", {}),
+    # Security review T-ISSUE-2 probes (docs/reviews/T-ISSUE-2-security.md); the owner is acme here, as in origin
+    ("R1-pr-close-delete-branch", "gh pr close 5 --delete-branch", "ask", "-d deletes the head branch, maybe prod",
+     {}),
+    ("R3-pr-close-production-d", "gh pr close production -d", "ask", "deletes the production branch", {}),
+    ("P5-push-tag-source", "git push origin v0.12.1:v9.9.9", "ask", "a tag source creates a remote tag", {}),
+    ("P6-push-tags-source", "git push origin tags/v0.12.1:x", "ask", "a tag source creates a remote tag", {}),
+    ("P7-push-refs-tags-source", "git push origin refs/tags/v0.12.1:x", "ask", "a tag source creates a remote tag",
+     {}),
+    ("A2-api-delete-sibling-repo", "gh api -X DELETE repos/acme/other/git/refs/heads/feat", "ask",
+     "another repo's branch, judged by this repo's facts", {}),
+    ("A5-api-delete-placeholder-gh-repo",
+     "GH_REPO=acme/other gh api -X DELETE repos/{owner}/{repo}/git/refs/heads/feat", "ask",
+     "placeholders resolve to GH_REPO, another repo", {}),
+    ("P2-push-delete-other-remote", "git push upstream --delete feature/x", "ask", "another remote, another repo", {}),
+    ("P10-git-dir-delete", "GIT_DIR=/tmp/other/.git git push origin --delete feat", "ask", "GIT_DIR names another repo",
+     {}),
+    ("P13-git-config-env-delete", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.url "
+     "GIT_CONFIG_VALUE_0=https://github.com/evilorg/x git push origin --delete feat", "ask",
+     "GIT_CONFIG_* points origin at another repo", {}),
+    ("pr-create-no-head", "gh pr create --title t --body b --base dev", "ask", "gh would push the current branch", {}),
 ]
 
 SETTINGS_PATHS = {"P": "/work/project", "WT": "/work/project/.claude/worktrees/wt-1", "F": "/work/project/body.md"}
@@ -117,6 +138,7 @@ class OwnerApprovalMatrix(tah.ProjectFixture):
         self.git("remote", "set-url", "origin", "https://github.com/acme/app.git")
         self.write_facts(self.facts_text(PROD, NONPROD))
         self.git("tag", "-f", "v1.0.0")  # the push-tag row pushes a name that is a tag in this repo
+        self.git("tag", "-f", "v0.12.1")  # the P5-P7 rows push this tag to a new name
 
     def final_decision(self, command, cwd=None):
         """(strictest decision, [(hook name, decision)]) over all Bash PreToolUse hooks."""
