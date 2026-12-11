@@ -900,8 +900,8 @@ class ExpansionAfterTheHookTests(ProjectFixture):
     def test_run_time_text_values_ask_314(self):
         self.assert_unparsed(['gh api repos/{owner}/{repo}/issues -f body="$B" -f title=x'])
         # Issue work never asks (T-ISSUE-1): a quoted run-time value of a text flag passes.
-        self.assert_gate_silent(['gh issue comment 5 --body "$(cat f)"', 'gh issue comment 12 --body "$(cat notes.md)"',
-                                 'gh issue create --title "$T" --body "$B"', 'gh issue create --title="$T" -b x'])
+        self.assert_silent(['gh issue comment 5 --body "$(cat f)"', 'gh issue comment 12 --body "$(cat notes.md)"',
+                            'gh issue create --title "$T" --body "$B"', 'gh issue create --title="$T" -b x'])
 
     HEREDOC_COMMENT = "gh issue comment 5 --body-file - <<'EOF'\nsee $(echo merge) and `date`\nEOF"
 
