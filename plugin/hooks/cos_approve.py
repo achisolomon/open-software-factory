@@ -5,36 +5,40 @@ repo, a foreign repo, or deleting main, develop or a prod branch. gate.py and ap
 PreToolUse hooks, but a dialog still opens when settings have no allow rule or a command retries outside the sandbox.
 
 gate.py was written so its silence meant "the sandbox and the owner's dialog still decide". Here silence becomes an
-allow, possibly outside the sandbox, so this hook adds its own checks first (security review T-COS-1):
-- the session folder is inside a Software Factory project, and every `git -C` folder is that project or one of its
-  worktrees (B1, M1);
-- no Bash ask rule of the user or the project matches (m3);
-- no git flag that runs other code (B2), and for push, fetch, pull or any request with the sandbox off, a repo with no
-  hook and no config key that runs a program (B2);
-- a push goes to origin, and every origin push URL is under a trusted owner (M1);
-- no local move or delete of a protected branch (m1);
-- every file gh reads is a regular project or scratch file, never a dotfile or stdin (B3);
-- no `gh --hostname`, GH_HOST or GH_ENTERPRISE_TOKEN (M3).
-Then gate.py and approvals.py, run on the same command, must both stay silent (or allow). Everything else prints
-nothing, so the owner's normal prompt opens. Any fault prints nothing. Kill switch: the file <state home>/cos-approve-off.
+allow, possibly outside the sandbox, so this hook adds its own checks first (security review T-COS-1, rounds 1 and 2).
+They are allowlists where they can be:
+- the session folder (and every `git -C` folder) is the factory project's own repo: its git common dir is the real
+  .git folder of the nearest factory project (docs/factory/status.md) at or above it, so a nested or separate repo
+  never counts; trusted owners come from that project's origin;
+- no Bash ask rule of the user or the project matches the parsed command;
+- no git flag that runs other code; for push, fetch, pull or any request with the sandbox off, no git hook and only
+  allowlisted local and worktree config keys;
+- push, fetch and pull talk to origin only; no local move or delete of a protected branch;
+- gh never names a host other than github.com, and never reads a local file: a body or notes file in the project is
+  read here and passed inline (updatedInput); any other file argument gets no answer.
+Then gate.py and approvals.py, run on the command that will run, must both stay silent (or allow). Everything else
+prints nothing, so the owner's normal prompt opens. Any fault prints nothing. Kill switch: <state home>/cos-approve-off.
 
 Every call is logged to <state home>/attention/prompts.jsonl: the shape (fixed words only), never the command.
 """
 
+import fcntl
 import fnmatch
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from approval_ledger import allow, home_dir  # noqa: E402
 from approvals import single_simple_command  # noqa: E402
-from factory_scope import factory_roots  # noqa: E402
+from factory_scope import MARKER  # noqa: E402
 import gate  # noqa: E402
 
 HOOKS = Path(__file__).resolve().parent
@@ -52,30 +56,45 @@ API_METHODS = {"GET", "POST", "PATCH", "PUT", "DELETE"}
 SHAPE_WORDS = ({"git", "gh", "bash", "complex", "unknown", "other"} | GIT_SUBS | set(GIT_SUB_SUBS) | GH_SUBS
                | set(GH_SUB_SUBS) | API_METHODS | set().union(*GIT_SUB_SUBS.values(), *GH_SUB_SUBS.values()))
 
-# git options that run another program or read a template (B2). git accepts any unambiguous prefix of a long option,
-# so a word that is a prefix of one of these counts as it.
+# git options that run another program or read a template. git accepts any unambiguous prefix of a long option, so a
+# word that is a prefix of one of these counts as it.
 GIT_REFUSED_LONG = ("--config-env", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--strategy",
                     "--gpg-sign", "--ext-diff", "--textconv", "--template")
 # Short letters with that meaning only in these subcommands (`git status -s` and `git log -S` are harmless).
 GIT_REFUSED_SHORT = {"rebase": {"x", "s", "S"}, "merge": {"s", "S"}, "pull": {"s", "S"}, "commit": {"S"}}
 NETWORK_SUBS = {"push", "fetch", "pull"}
-JUDGED_SCOPES = {"local", "worktree", "command"}  # global and system config is the owner's and outside the sandbox
-EXEC_CONFIG = re.compile(
-    r"core\.(hookspath|fsmonitor|sshcommand|pager|editor|gitproxy)|sequence\.editor|diff\.external|.+\.textconv"
-    r"|diff\..+\.command|merge\..+\.driver|gpg\.program|gpg\..+\.program|filter\..+\.(clean|smudge|process)"
-    r"|alias\..+|remote\..+\.(uploadpack|receivepack)", re.S)
-CREDENTIAL_HELPER = re.compile(r"credential(\..+)?\.helper", re.S)
-SAFE_HELPER = re.compile(r"|osxkeychain|store|cache|!gh auth git-credential|!\S*/gh auth git-credential")
+FETCH_ALL = ("--all", "--multiple")  # fetch every remote, or several named ones
+# Global and system config is the owner's and outside the sandbox. Command scope comes from the environment Claude
+# Code gives the hook (the sandbox proxy sets safe.directory and a proxy credential there); a command cannot set it,
+# because a NAME=value prefix is never one plain command.
+JUDGED_SCOPES = {"local", "worktree"}
+# The only local or worktree config keys a clean repo may hold (git prints keys in lower case).
+SAFE_CONFIG = re.compile(
+    r"core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks)"
+    r"|extensions\.worktreeconfig|remote\.origin\.(url|fetch|pushurl|gh-resolved)|branch\..+\.(remote|merge|rebase"
+    r"|vscode-merge-base|github-pr-owner-number|github-pr-base-branch)|user\.(name|email)|pull\.rebase|push\.(default|autosetupremote)|fetch\.prune"
+    r"|init\.defaultbranch|gc\.auto|submodule\.active|lfs\.repositoryformatversion", re.S)
 BRANCH_MOVE_LONG = ("--force", "--delete", "--move", "--copy")
 BRANCH_MOVE_SHORT = set("fDdMmCc")
 FORCE_CREATE = {"checkout": ("-B", None), "switch": ("-C", "--force-create")}
+WORKTREE_BRANCH_FLAGS = ("-b", "-B", "--orphan")
 
-GH_FILE_FLAGS = ("--body-file", "--notes-file", "--input")
-GH_SHORT_FILE_GROUPS = {"issue", "pr", "release"}  # there -F is --body-file or --notes-file
-GH_SHORT_F = re.compile(r"-[A-Za-z]*F(.*)", re.S)
+GH_HOST_ENV = ("GH_HOST", "GH_ENTERPRISE_TOKEN")
+GITHUB_HOST = "github.com"
+URL_START = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:/|//")
+HOST_REPO_GROUPS = {"issue", "pr", "repo"}  # their positionals may be HOST/OWNER/REPO
+HOST_REPO = re.compile(r"[^/\s]+/[^/\s]+/[^/\s]+")
+# A body or notes file is read here and passed inline; every other gh option that reads a local file gets no answer.
+INLINE_FILES = {("issue", "create"): ("--body-file", "--body"), ("issue", "edit"): ("--body-file", "--body"),
+                ("issue", "comment"): ("--body-file", "--body"), ("pr", "create"): ("--body-file", "--body"),
+                ("pr", "edit"): ("--body-file", "--body"), ("pr", "comment"): ("--body-file", "--body"),
+                ("release", "create"): ("--notes-file", "--notes"), ("release", "edit"): ("--notes-file", "--notes")}
+GH_FILE_LONG = ("--body-file", "--notes-file", "--input", "--recover", "--template")
+SHORT_FILE_GROUPS = {"issue", "pr", "release"}  # -F is --body-file or --notes-file, -T is --template
+GH_SHORT_FILE = re.compile(r"-[A-Za-z]*[FT].*", re.S)
 RELEASE_VALUE_FLAGS = {"-n", "--notes", "-t", "--title", "--target", "--discussion-category", "--notes-start-tag",
                        "-F", "--notes-file", "-R", "--repo"}
-GH_HOST_ENV = ("GH_HOST", "GH_ENTERPRISE_TOKEN")
+MAX_INLINE_BYTES = 60 * 1024
 ALLOWED_DOT_PARTS = {".software-factory-tmp"}
 
 
@@ -86,12 +105,6 @@ def state_home():
 
 def user_settings():
     return home_dir() / ".claude" / "settings.json"
-
-
-def scratch_roots():
-    """Claude Code's per-user temp folder; it holds every session scratchpad."""
-    uid = os.getuid()
-    return {Path(os.path.realpath(f"/tmp/claude-{uid}")), Path(os.path.realpath(f"/private/tmp/claude-{uid}"))}
 
 
 def program_shape(words):
@@ -144,8 +157,8 @@ def safe_shape(shape):
     return " ".join(word if word in SHAPE_WORDS else "other" for word in str(shape).split()) or "other"
 
 
-def inside(path, folders):
-    return any(path == folder or folder in path.parents for folder in folders)
+def inside(path, folder):
+    return path == folder or folder in path.parents
 
 
 def git_lines(repo, *args):
@@ -157,23 +170,27 @@ def git_lines(repo, *args):
     return done.stdout.splitlines() if done.returncode == 0 else None
 
 
-def factory_checkouts(cwd):
-    """The factory project folder that holds cwd and its git worktrees (real paths), or an empty set when cwd is in
-    no factory project. A workspace folder with projects below it does not count (B1)."""
+def factory_root(cwd):
+    """The nearest folder at or above cwd with the factory marker and a real .git folder (no link, no gitfile), else
+    None. A worktree has a gitfile, so its root is the project that holds it."""
     here = Path(os.path.realpath(cwd))
-    roots = [root for root in factory_roots(here) if inside(here, {root})]
-    if not roots:
-        return set()
-    listed = git_lines(roots[0], "worktree", "list", "--porcelain") or []
-    return {roots[0]} | {Path(os.path.realpath(line[len("worktree "):])) for line in listed
-                         if line.startswith("worktree ")}
+    for folder in [here, *here.parents]:
+        git_dir = folder / ".git"
+        if (folder / MARKER).is_file() and git_dir.is_dir() and not git_dir.is_symlink():
+            return folder
+    return None
 
 
-def ask_rule_files(cwd, env, checkouts):
-    """The user's settings, then the shared and local settings of the factory checkout holding cwd, of cwd itself and
-    of Claude Code's project folder."""
-    here = Path(os.path.realpath(cwd))
-    projects = {here} | {checkout for checkout in checkouts if inside(here, {checkout})}
+def own_repo(path, root):
+    """True when git in path uses the factory root's own .git as its common dir: the root checkout, a folder in it, or
+    one of its worktrees. A nested repo, a gitfile or a --separate-git-dir repo is never the root's."""
+    common = git_lines(path, "rev-parse", "--git-common-dir")
+    return bool(common) and Path(os.path.realpath(os.path.join(path, common[0]))) == root / ".git"
+
+
+def ask_rule_files(cwd, env, root):
+    """The user's settings, then the shared and local settings of cwd, the factory root and Claude Code's project."""
+    projects = {Path(os.path.realpath(cwd)), root}
     if env.get("CLAUDE_PROJECT_DIR"):
         projects.add(Path(os.path.realpath(env["CLAUDE_PROJECT_DIR"])))
     return [user_settings(), *(p / ".claude" / name for p in sorted(projects)
@@ -198,24 +215,21 @@ def ask_globs(files):
     return globs
 
 
-def ask_match(command, globs):
-    """The first glob that matches a segment of command, as retro-scan's ask_match does, else None."""
-    for seg in re.split(r"&&|\|\||;|\|", command):
-        seg = re.sub(r"^([A-Za-z_][A-Za-z0-9_]*=\S*\s+)+", "", seg.strip())
-        for glob in globs:
-            if fnmatch.fnmatchcase(seg, glob):
-                return glob
-    return None
+def ask_match(words, globs):
+    """The first glob that matches the parsed command (words joined by single spaces, quotes gone), else None. Odd
+    spacing or quoting cannot dodge a rule."""
+    command = " ".join(words)
+    return next((glob for glob in globs if fnmatch.fnmatchcase(command, glob)), None)
 
 
 def long_prefix_of(word, options):
-    """True when word (before any "=") is one of options or an unambiguous-looking prefix git would expand to it."""
+    """True when word (before any "=") is one of options or a prefix git would expand to one of them."""
     name = word.partition("=")[0]
     return name.startswith("--") and len(name) > 2 and any(option.startswith(name) for option in options)
 
 
 def git_flag_refused(sub, rest):
-    """True for a git option that runs another program or a template (B2)."""
+    """True for a git option that runs another program or a template."""
     letters = GIT_REFUSED_SHORT.get(sub, set())
     for word in rest:
         if long_prefix_of(word, GIT_REFUSED_LONG):
@@ -229,10 +243,24 @@ def protected(name):
     return bool(gate.PROTECTED_BRANCH.fullmatch(name.removeprefix("refs/heads/")))
 
 
+def option_value_names(rest, short, long_name):
+    """Values of `short v`, `shortv`, `long v` and `long=v` in rest."""
+    found = []
+    for i, word in enumerate(rest):
+        following = rest[i + 1] if i + 1 < len(rest) else ""
+        if word == short or (long_name and word == long_name):
+            found.append(following)
+        elif short and word.startswith(short) and len(word) > len(short) and not word.startswith("--"):
+            found.append(word[len(short):])
+        elif long_name and word.startswith(long_name + "="):
+            found.append(word.partition("=")[2])
+    return found
+
+
 def moves_protected_branch(sub, rest):
-    """True for a local move or delete of a protected branch (m1): branch -f/-d/-D/-m/-M/-c/-C naming one (or a
-    rename of the current branch), checkout -B or switch -C to one, and a fetch or pull refspec that is forced or
-    lands on one."""
+    """True for a local move or delete of a protected branch: branch -f/-d/-D/-m/-M/-c/-C naming one (or a rename of
+    the current branch), checkout -B, switch -C or worktree add -b/-B/--orphan to one, and a fetch or pull refspec
+    that is forced or lands on one."""
     if sub == "branch":
         flags = [w for w in rest if w.startswith("-")]
         names = [w for w in rest if not w.startswith("-")]
@@ -242,34 +270,34 @@ def moves_protected_branch(sub, rest):
                               for w in flags) and len(names) < 2
         return bool(moving) and (renames_current or any(protected(n) for n in names))
     if sub in FORCE_CREATE:
-        short, long_name = FORCE_CREATE[sub]
-        for i, word in enumerate(rest):
-            following = rest[i + 1] if i + 1 < len(rest) else ""
-            if word == short or (long_name and word == long_name):
-                if protected(following):
-                    return True
-            elif word.startswith(short) and len(word) > 2 and protected(word[2:]):
-                return True
-            elif long_name and word.startswith(long_name + "=") and protected(word.partition("=")[2]):
-                return True
-        return False
+        return any(protected(n) for n in option_value_names(rest, *FORCE_CREATE[sub]))
+    if sub == "worktree":
+        names = [n for flag in ("-b", "-B") for n in option_value_names(rest, flag, None)]
+        names += option_value_names(rest, None, "--orphan")
+        return any(protected(n) for n in names)
     if sub in ("fetch", "pull"):
         return any(w.startswith("+") or (":" in w and protected(w.rpartition(":")[2]))
                    for w in rest if not w.startswith("-"))
     return False
 
 
-def push_target_trusted(repo, rest, cwd):
-    """True when a push names origin and every origin push URL is a GitHub repo of a trusted owner (M1)."""
+def remote_is_origin(sub, rest, optional):
+    """True when the first positional is origin (or, when optional, there is none) and no option fetches all."""
     positional = [w for w in rest if not w.startswith("-")]
-    if positional[:1] != ["origin"]:
+    if any(long_prefix_of(w, FETCH_ALL) for w in rest):
         return False
+    return positional[:1] == ["origin"] or (optional and not positional)
+
+
+def push_urls_trusted(repo, root):
+    """True when every origin push URL is a GitHub repo of an owner trusted by the factory root's own origin."""
     urls = git_lines(repo, "remote", "get-url", "--push", "--all", "origin")
-    return bool(urls) and all(gate.push_url_trusted(url, cwd) for url in urls)
+    return bool(urls) and all(gate.push_url_trusted(url, str(root)) for url in urls)
 
 
 def repo_clean(repo):
-    """True when git in repo runs no hook and no config-named program (B2). Any git failure counts as unclean."""
+    """True when git in repo runs no hook and its local, worktree and command config holds only allowlisted keys. Any
+    git failure counts as unclean."""
     common = git_lines(repo, "rev-parse", "--git-common-dir")
     config = git_lines(repo, "config", "--list", "--show-origin", "--show-scope")
     if not common or config is None:
@@ -284,37 +312,58 @@ def repo_clean(repo):
         return False
     for line in config:
         scope, _, rest = line.partition("\t")
-        key, _, value = rest.partition("\t")[2].partition("=")
-        if scope not in JUDGED_SCOPES:
-            continue
-        key = key.lower()
-        if EXEC_CONFIG.fullmatch(key) or (CREDENTIAL_HELPER.fullmatch(key) and not SAFE_HELPER.fullmatch(value)):
+        key = rest.partition("\t")[2].partition("=")[0].lower()
+        if scope in JUDGED_SCOPES and not SAFE_CONFIG.fullmatch(key):
             return False
     return True
 
 
-def git_reason(words, payload, cwd, checkouts):
+def git_reason(words, payload, cwd, root):
     """Why a git command gets no answer, or None."""
     repo, rest = Path(os.path.realpath(cwd)), words[1:]
     if rest[:1] == ["-C"]:
         repo, rest = Path(os.path.realpath(os.path.join(cwd, rest[1]))), rest[2:]
-        if not inside(repo, checkouts):
+        if not own_repo(repo, root):
             return "outside-project"
     sub, rest = rest[0], rest[1:]
     if git_flag_refused(sub, rest):
         return "exec-flag"
     if moves_protected_branch(sub, rest):
         return "protected-branch"
-    if sub == "push" and not push_target_trusted(repo, rest, cwd):
-        return "push-target"
     sandbox_off = (payload.get("tool_input") or {}).get("dangerouslyDisableSandbox") is True
     if (sandbox_off or sub in NETWORK_SUBS) and not repo_clean(repo):
-        return "unclean-repo"
+        return "unclean-repo"  # first: an unclean config can also rewrite the URLs the target checks read
+    if sub == "push" and not (remote_is_origin(sub, rest, False) and push_urls_trusted(repo, root)):
+        return "push-target"
+    if sub in ("fetch", "pull") and not remote_is_origin(sub, rest, True):
+        return "fetch-target"
     return None
 
 
+def foreign_host(value):
+    """True when a URL or HOST/OWNER/REPO value names a host other than github.com (parsed, not a substring)."""
+    if URL_START.match(value):
+        try:
+            parts = urlsplit(value)
+            return parts.hostname != GITHUB_HOST or parts.port is not None or parts.username is not None
+        except ValueError:
+            return True
+    pieces = value.split("/")
+    return len(pieces) > 3 or (len(pieces) == 3 and pieces[0].lower() != GITHUB_HOST)
+
+
+def gh_names_foreign_host(words):
+    """True when any URL word, -R/--repo value or issue/pr/repo positional names a host other than github.com."""
+    rest = gh_args(words)
+    repos = gate.gh_repo_option(words[1:])
+    positional = [w for w in rest[1:] if HOST_REPO.fullmatch(w)] if rest[0] in HOST_REPO_GROUPS else []
+    return (any(URL_START.match(w) and foreign_host(w) for w in words[1:])
+            or any(foreign_host(r) for r in repos) or any(foreign_host(p) for p in positional))
+
+
 def no_hidden_part(parts):
-    """True when no path part starts with "." except .software-factory-tmp and .claude/worktrees."""
+    """True when no path part starts with "." except .software-factory-tmp and .claude/worktrees (session worktrees
+    inside the project)."""
     skip = False
     for i, part in enumerate(parts):
         if skip:
@@ -326,41 +375,85 @@ def no_hidden_part(parts):
     return True
 
 
-def readable_file_ok(path, cwd, checkouts):
-    """True for a regular file inside the project (or its worktrees) or the Claude temp folder, with no hidden part."""
+def fd_path(fd):
+    """The real path of an open file (no race with the name it was opened by)."""
+    if hasattr(fcntl, "F_GETPATH"):
+        return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0])
+    return os.readlink(f"/proc/self/fd/{fd}")
+
+
+def read_inline_file(path, cwd, root):
+    """The UTF-8 text of a regular, single-link file of at most 60 KB inside the factory root with no hidden path
+    part, else None. The file is opened once without following a final link, and judged by what was opened."""
     if path in ("", "-"):
-        return False
-    real = Path(os.path.realpath(os.path.join(cwd, path)))
+        return None
     try:
-        if not stat.S_ISREG(real.stat().st_mode):
-            return False
+        fd = os.open(os.path.join(cwd, path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
-        return False
-    for base in (*sorted(checkouts), *sorted(scratch_roots())):
-        if inside(real, {base}) and no_hidden_part(real.relative_to(base).parts):
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_INLINE_BYTES:
+            return None
+        real = Path(os.path.realpath(fd_path(fd)))
+        if not inside(real, root) or not no_hidden_part(real.relative_to(root).parts):
+            return None
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            data = handle.read(MAX_INLINE_BYTES + 1)
+        text = data.decode("utf-8")
+        return None if len(data) > MAX_INLINE_BYTES or "\0" in text else text
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def inline_gh_files(words, cwd, root):
+    """The gh words with each body or notes file replaced by its text (--body-file F becomes --body TEXT), or None
+    when the command reads any other local file or a file that cannot be inlined."""
+    rest = gh_args(words)
+    group, sub = rest[0], rest[1] if len(rest) > 1 else ""
+    file_flag, text_flag = INLINE_FILES.get((group, sub), (None, None))
+    out, i = [], 0
+    while i < len(words):
+        word = words[i]
+        name, eq, value = word.partition("=")
+        short = not word.startswith("--") and word.startswith("-") and group in SHORT_FILE_GROUPS \
+            and GH_SHORT_FILE.fullmatch(word)
+        if file_flag and (name == file_flag or (short and word.startswith("-F"))):
+            attached = eq if name == file_flag else word[2:]
+            path = (value if name == file_flag else word[2:]) if attached else (words[i + 1] if i + 1 < len(words)
+                                                                                else "")
+            text = read_inline_file(path, cwd, root)
+            if text is None:
+                return None
+            out += [text_flag, text]
+            i += 1 if attached else 2
+            continue
+        if name in GH_FILE_LONG or short:  # gh takes no abbreviated long options
+            return None
+        out.append(word)
+        i += 1
+    if group == "api" and api_reads_file(rest[1:]):
+        return None
+    if (group, sub) == ("release", "create") and release_assets(rest[2:]):
+        return None
+    return out
+
+
+def api_reads_file(args):
+    """True when a gh api field reads a file (-F k=@file, --field k=@file)."""
+    for i, word in enumerate(args):
+        following = args[i + 1] if i + 1 < len(args) else ""
+        name, eq, value = word.partition("=")
+        if word.startswith("--"):
+            field = (value if eq else following) if name == "--field" else ""
+        else:
+            match = re.fullmatch(r"-[A-Za-z]*F(.*)", word, re.S)
+            field = (match[1] or following) if match else ""
+        if field.partition("=")[2].startswith("@"):
             return True
     return False
-
-
-def gh_file_paths(rest):
-    """Every local file gh would read for this command (B3); "-" stands for stdin or a missing value."""
-    group, paths = rest[0], []
-    for i, word in enumerate(rest):
-        following = rest[i + 1] if i + 1 < len(rest) else "-"
-        name, eq, value = word.partition("=")
-        value = value if eq else following
-        short = None if word.startswith("--") else GH_SHORT_F.fullmatch(word)
-        if name in GH_FILE_FLAGS:
-            paths.append(value)
-        elif group == "api" and (name == "--field" or short):
-            field = value if name == "--field" else (short[1] or following)
-            if field.partition("=")[2].startswith("@"):
-                paths.append(field.partition("=")[2][1:])
-        elif group in GH_SHORT_FILE_GROUPS and short:
-            paths.append(short[1] or following)
-    if rest[:2] == ["release", "create"]:
-        paths += release_assets(rest[2:])
-    return paths
 
 
 def release_assets(args):
@@ -376,16 +469,16 @@ def release_assets(args):
     return positional[1:]
 
 
-def gh_reason(words, env, cwd, checkouts):
-    """Why a gh command gets no answer, or None."""
-    if any(env.get(name) for name in GH_HOST_ENV):
-        return "gh-host"
-    rest = gh_args(words)
-    if any(long_prefix_of(w, ("--hostname",)) for w in words):
-        return "gh-host"
-    if not all(readable_file_ok(path, cwd, checkouts) for path in gh_file_paths(rest)):
-        return "file-arg"
-    return None
+def gh_reason(words, env, cwd, root):
+    """(why a gh command gets no answer or None, the words to run)."""
+    if any(env.get(name) for name in GH_HOST_ENV) or any(long_prefix_of(w, ("--hostname",)) for w in words):
+        return "gh-host", words
+    if gh_names_foreign_host(words):
+        return "foreign-host", words
+    if gate.origin_slugs(str(Path(os.path.realpath(cwd)))) != gate.origin_slugs(str(root)):
+        return "outside-project", words
+    inlined = inline_gh_files(words, cwd, root)
+    return ("file-arg", words) if inlined is None else (None, inlined)
 
 
 def pre_hook_says_no(name, payload, env):
@@ -403,44 +496,65 @@ def pre_hook_says_no(name, payload, env):
         return True
 
 
-def judge(payload, env):
-    """(decision, reason, shape) for one PermissionRequest."""
+def with_command(payload, words):
+    """payload with its command rebuilt from words, each shell-quoted."""
+    tool_input = {**(payload.get("tool_input") or {}), "command": " ".join(shlex.quote(w) for w in words)}
+    return {**payload, "tool_input": tool_input}
+
+
+def judge_request(payload, env):
+    """(decision, reason, shape, updated tool input or None) for one PermissionRequest."""
     tool = payload.get("tool_name")
     if tool != "Bash":
-        return "owner", "non-bash", str(tool)
+        return "owner", "non-bash", str(tool), None
     if (state_home() / OFF_FILE).exists():
-        return "owner", "kill-switch", "bash"
-    command = str((payload.get("tool_input") or {}).get("command") or "")
-    words = single_simple_command(command)
+        return "owner", "kill-switch", "bash", None
+    words = single_simple_command(str((payload.get("tool_input") or {}).get("command") or ""))
     if not words:
-        return "owner", "not-plain", "complex"
+        return "owner", "not-plain", "complex", None
     in_class, shape = program_shape(words)
     if not in_class:
-        return "owner", "not-in-class", shape
+        return "owner", "not-in-class", shape, None
     cwd = str(payload.get("cwd") or "")
-    checkouts = factory_checkouts(cwd) if cwd else set()
-    if not checkouts:
-        return "owner", "not-factory", shape
-    if ask_match(command, ask_globs(ask_rule_files(cwd, env, checkouts))):
-        return "owner", "user-ask-rule", shape
-    is_git = os.path.basename(words[0]) == "git"
-    reason = git_reason(words, payload, cwd, checkouts) if is_git else gh_reason(words, env, cwd, checkouts)
+    root = factory_root(cwd) if cwd else None
+    if not root:
+        return "owner", "not-factory", shape, None
+    if not own_repo(cwd, root):
+        return "owner", "outside-project", shape, None
+    if ask_match(words, ask_globs(ask_rule_files(cwd, env, root))):
+        return "owner", "user-ask-rule", shape, None
+    final = words
+    if os.path.basename(words[0]) == "git":
+        reason = git_reason(words, payload, cwd, root)
+    else:
+        reason, final = gh_reason(words, env, cwd, root)
     if reason:
-        return "owner", reason, shape
-    if pre_hook_says_no("gate.py", payload, env):
-        return "owner", "gate-ask", shape
+        return "owner", reason, shape, None
+    run = payload if final == words else with_command(payload, final)
+    if pre_hook_says_no("gate.py", run, env):
+        return "owner", "gate-ask", shape, None
     # approvals.py can only allow or stay silent (it is silent on its own errors), so this rarely says no. It stays
     # because a pinned `gh pr merge` is cleared by its allow, and a crash there must still reach the owner.
-    if pre_hook_says_no("approvals.py", payload, env):
-        return "owner", "approvals-ask", shape
-    return "cos-allow", "rule-allows", shape
+    if pre_hook_says_no("approvals.py", run, env):
+        return "owner", "approvals-ask", shape, None
+    updated = None if run is payload else run["tool_input"]
+    return "cos-allow", "rule-allows-inlined" if updated else "rule-allows", shape, updated
+
+
+def judge(payload, env):
+    """(decision, reason, shape) for one PermissionRequest."""
+    return judge_request(payload, env)[:3]
 
 
 def log_call(payload, decision, reason, shape):
-    """One JSON line, mode 0600, never through a symlink. A write failure changes nothing."""
+    """One JSON line, mode 0600, only into the real state folder and a regular single-link file. A write failure
+    changes nothing."""
     try:
         folder = state_home() / "attention"
         folder.mkdir(parents=True, exist_ok=True)
+        expected = Path(os.path.realpath(state_home().parent)) / state_home().name / "attention"
+        if Path(os.path.realpath(folder)) != expected:
+            return  # a linked state or attention folder
         line = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "cwd": str(payload.get("cwd") or ""),
                 "session_id": str(payload.get("session_id") or ""), "agent_type": payload.get("agent_type") or "main",
                 "tool_name": str(payload.get("tool_name") or ""), "shape": safe_shape(shape),
@@ -448,9 +562,10 @@ def log_call(payload, decision, reason, shape):
                 "decision": decision, "reason": reason}
         # O_NONBLOCK: a planted FIFO fails to open instead of hanging the dialog
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-        fd = os.open(folder / "prompts.jsonl", flags, 0o600)
+        fd = os.open(expected / "prompts.jsonl", flags, 0o600)
         with os.fdopen(fd, "a") as handle:
-            if stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                 handle.write(json.dumps(line) + "\n")
     except Exception:
         pass
@@ -459,11 +574,16 @@ def log_call(payload, decision, reason, shape):
 def decide(payload, env=None):
     """The PermissionRequest output for one request, or None for silence."""
     try:
-        decision, reason, shape = judge(payload, env or os.environ.copy())
+        decision, reason, shape, updated = judge_request(payload, env or os.environ.copy())
     except Exception:
-        decision, reason, shape = "owner", "error", "unknown"
+        decision, reason, shape, updated = "owner", "error", "unknown", None
     log_call(payload, decision, reason, shape)
-    return allow() if decision == "cos-allow" else None
+    if decision != "cos-allow":
+        return None
+    out = allow()
+    if updated:
+        out["hookSpecificOutput"]["decision"]["updatedInput"] = updated
+    return out
 
 
 def main():
