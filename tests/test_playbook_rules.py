@@ -261,7 +261,7 @@ class ContractExceptionTests(unittest.TestCase):
             "a Prod target",
             "`--admin` and `--auto` merges",
             "base-branch edits",
-            "remote branch deletes",
+            "deletes of a Prod or unlisted branch",
             "tag pushes",
             "force pushes",
             "deleting data",
