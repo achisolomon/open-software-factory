@@ -158,7 +158,10 @@ CONFIG_WRITE_SUBS = {"set", "unset", "rename-section", "remove-section", "edit"}
 CONFIG_VALUE_OPTS = {"-f", "--file", "--blob", "--default", "--type"}
 GH_READ_VERBS = {"list", "view", "status", "diff", "checks", "download", "watch", "get", "browse", "checkout"}
 GH_READ_GROUPS = {"search", "browse", "status"}
-ORIGIN = re.compile(r"(?:^|[@/])github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", re.I)
+# The host is anchored: only https://[user[:pass]@]github.com/, ssh://git@github.com/ or git@github.com: may come
+# before owner/repo, so a path that merely contains github.com (https://evil.example/github.com/me/own) never matches.
+ORIGIN = re.compile(r"^(?:https://(?:[^@/?#\\\s]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)"
+                    r"([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", re.I)
 API_REPO = re.compile(r"/?repos/([^/]+)/([^/?#]+)")
 API_URL = re.compile(r"https?://([^/]+)(/.*)?$", re.I)
 HOOK_ENV = ("PGHOST", "PGHOSTADDR", "PGSERVICE", "DATABASE_URL", "MYSQL_HOST", "GH_REPO", "GH_HOST",
@@ -579,13 +582,18 @@ def tag_name_ok(name):
 
 
 def push_url_owner_trusted(cwd):
-    """True when `git remote get-url --push origin` (after pushurl and insteadOf) names a GitHub repo whose owner owns
-    a repo of this session, the same trusted-owner set the issue rule uses. No facts needed."""
+    """True when every URL of `git remote get-url --push --all origin` (after pushurl and insteadOf; git pushes to
+    each) names a GitHub repo whose owner owns a repo of this session, the same trusted-owner set the issue rule uses.
+    No facts needed."""
     try:
-        url = subprocess.run(["git", "-C", cwd, "remote", "get-url", "--push", "origin"], capture_output=True,
-                             text=True, timeout=2).stdout.strip() if cwd else ""
+        urls = subprocess.run(["git", "-C", cwd, "remote", "get-url", "--push", "--all", "origin"],
+                              capture_output=True, text=True, timeout=2).stdout.splitlines() if cwd else []
     except (OSError, subprocess.SubprocessError):
         return False
+    return bool(urls) and all(push_url_trusted(url, cwd) for url in urls)
+
+
+def push_url_trusted(url, cwd):
     match = ORIGIN.search(url)
     slug = repo_slug("/".join(match.groups())) if match else None
     return bool(slug) and not other_owner(slug.partition("/")[0], cwd)

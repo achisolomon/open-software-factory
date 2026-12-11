@@ -197,6 +197,18 @@ class OwnerApprovalMatrix(tah.ProjectFixture):
                 else:
                     self.assertEqual(decision, "ask", f"{command}: decision {decision}, hooks {seen}")
 
+    def test_tag_push_asks_for_a_push_url_outside_trusted_github(self):
+        # Security review T-ISSUE-3 S3-5 (host not anchored) and S3-7 (only the first pushurl was checked)
+        cases = (("S3-5-host-in-path", ["https://evil.example/github.com/acme/app.git"]),
+                 ("S3-7-second-foreign-pushurl", ["https://github.com/acme/app.git", "https://github.com/evilorg/x.git"]))
+        for case, push_urls in cases:
+            with self.subTest(case=case):
+                self.git("config", "--replace-all", "remote.origin.pushurl", push_urls[0])
+                for url in push_urls[1:]:
+                    self.git("config", "--add", "remote.origin.pushurl", url)
+                decision, seen = self.final_decision("git push origin --tags")
+                self.assertEqual(decision, "ask", f"{case}: decision {decision}, hooks {seen}")
+
 
 if __name__ == "__main__":
     unittest.main()

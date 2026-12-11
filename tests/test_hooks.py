@@ -890,6 +890,20 @@ class GateTests(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {k: "x" for k in gate.HOOK_ENV}):
             self.assertEqual(set(gate.hook_env()), set(gate.HOOK_ENV) - {"DATABASE_URL"})
 
+    def test_origin_regex_anchors_the_github_host(self):
+        sys.path.insert(0, str(HOOKS))
+        self.addCleanup(sys.path.remove, str(HOOKS))
+        import gate
+        for url in ("https://github.com/me/own.git", "https://github.com/me/own", "https://x:tok@GitHub.com/me/own/",
+                    "ssh://git@github.com/me/own.git", "git@github.com:me/own.git"):
+            self.assertEqual(gate.ORIGIN.search(url).groups()[0], "me", url)
+        for url in ("https://evil.example/github.com/me/own.git", "https://evil.example/a/b/github.com/me/own",
+                    "ssh://git@evil.example/github.com/me/own.git", "git@evil.example:/github.com/me/own.git",
+                    "https://github.com:x@evil.example/github.com/me/own", "/tmp/github.com/me/own",
+                    "file:///tmp/github.com/me/own", "https://a#@github.com/me/own", "https://github.com/me/own/x",
+                    "https://github.com.evil.example/me/own", "ssh://git@github.com:me/own"):
+            self.assertIsNone(gate.ORIGIN.search(url), url)
+
     def test_ignores_malformed_input(self):
         for raw in ("not json", "[]", json.dumps({"tool_input": {}}), json.dumps({"tool_input": {"command": 3}})):
             result = run("gate.py", None, raw=raw)
