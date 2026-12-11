@@ -883,6 +883,9 @@ class HooksJsonTests(unittest.TestCase):
                  for event, entries in config.items() for entry in entries for hook in entry["hooks"]}
         expected = {
             ("PreToolUse", "Agent|Task", "require_agent_model.py"),
+            ("PreToolUse", "Agent|Task|Skill|Workflow", "laptop_guard.py"),
+            ("SessionStart", "startup|resume|clear", "laptop_guard.py start"),
+            ("UserPromptSubmit", None, "laptop_guard.py prompt"),
             ("PreToolUse", "Bash", "gate.py"),
             ("PreToolUse", "Bash", "approvals.py"),
             ("PreToolUse", "Bash", "no_wait.py"),
