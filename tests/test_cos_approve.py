@@ -293,6 +293,12 @@ class UnsandboxedGitTests(CosApproveBase):
         self.assert_silent(("git status", "git commit -m x", "git fetch origin", "git -C docs add -A"),
                            "git-unsandboxed", sandbox_off=True)
 
+    def test_final_f2_gh_that_starts_git_itself_gets_silence(self):
+        self.assert_silent(("gh pr checkout 12", "gh issue develop 5 -c", "gh issue develop 5 --checkout",
+                            "gh issue develop 5 -n x -c", "gh pr merge 3 -d", "gh pr merge 3 --squash --delete-branch",
+                            "gh pr merge 3 -sd", "gh -R acme/app pr checkout 12"), "git-unsandboxed")
+        self.assert_allowed(("gh issue develop 5 -n x", "gh pr view 12"))
+
     def test_sandboxed_git_and_gh_with_the_sandbox_off_are_still_answered(self):
         self.assert_allowed(("git status", "git stash push -m x"))
         self.assert_allowed(("gh issue list",), sandbox_off=True)
@@ -394,7 +400,12 @@ class GhHostTests(CosApproveBase):
 
     def test_f11_option_values_are_never_read_as_a_host(self):
         self.assert_allowed(("gh issue create -t x -b y --label a/b/c", "gh issue create --title a/b/c -b y",
-                             "gh pr create -t x -b https://gitlab.com/o/r --head feature-x"))
+                             "gh pr create -t x -b y -a a/b/c --head feature-x", "gh pr list -s open -L 5"))
+
+    def test_final_f1_a_url_after_a_short_flag_is_still_host_checked(self):
+        self.assert_silent(("gh pr view -c https://evil.example.com/o/r/pull/1",
+                            "gh issue view -c https://evil.example.com/o/r/issues/1",
+                            "gh pr create -t x -b https://gitlab.com/o/r"), "foreign-host")
         (self.project / "docs" / "factory" / "deep.md").write_text("deep\n")
         self.decide("gh issue create -t x --body-file docs/factory/deep.md")
         self.assertEqual(self.last_log()["reason"], "rule-allows-inlined")

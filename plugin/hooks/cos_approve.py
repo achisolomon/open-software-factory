@@ -377,14 +377,24 @@ def gh_targets(args):
     return targets
 
 
+def gh_runs_git(rest):
+    """True when gh would start git itself, outside the sandbox (owner, 2026-12-11: never answered here):
+    `pr checkout`, `issue develop --checkout|-c` and `pr merge --delete-branch|-d`. A short-flag cluster holding the
+    letter counts too, even when the letter sits in an attached value (silence is the safe side)."""
+    def flagged(long_name, letter):
+        return any(w.startswith(long_name) or re.fullmatch(rf"-[A-Za-z]*{letter}.*", w, re.S) for w in rest[2:])
+    return (rest[:2] == ["pr", "checkout"] or (rest[:2] == ["issue", "develop"] and flagged("--checkout", "c"))
+            or (rest[:2] == ["pr", "merge"] and flagged("--delete-branch", "d")))
+
+
 def gh_names_foreign_host(words):
-    """True when a URL target, -R/--repo value or issue/pr/repo HOST/OWNER/REPO target names a host other than
-    github.com. Option values such as --title, --label or --body-file are text or paths, never targets."""
+    """True when any URL word, a -R/--repo value or an issue/pr/repo HOST/OWNER/REPO target names a host other than
+    github.com. The URL check runs on every word (a short flag can be a boolean in one subcommand and take a value in
+    another); only the HOST/OWNER/REPO check skips option values such as --title, --label or --body-file."""
     rest = gh_args(words)
-    targets = gh_targets(rest[1:])
     repos = gate.gh_repo_option(words[1:])
-    positional = [w for w in targets if HOST_REPO.fullmatch(w)] if rest[0] in HOST_REPO_GROUPS else []
-    return (any(URL_START.match(w) and foreign_host(w) for w in targets)
+    positional = [w for w in gh_targets(rest[1:]) if HOST_REPO.fullmatch(w)] if rest[0] in HOST_REPO_GROUPS else []
+    return (any(URL_START.match(w) and foreign_host(w) for w in words[1:])
             or any(foreign_host(r) for r in repos) or any(foreign_host(p) for p in positional))
 
 
@@ -500,6 +510,8 @@ def gh_reason(words, env, cwd, root):
     """(why a gh command gets no answer or None, the words to run)."""
     if any(env.get(name) for name in GH_HOST_ENV) or any(long_prefix_of(w, ("--hostname",)) for w in words):
         return "gh-host", words
+    if gh_runs_git(gh_args(words)):
+        return "git-unsandboxed", words
     if gh_names_foreign_host(words):
         return "foreign-host", words
     if gate.origin_slugs(str(Path(os.path.realpath(cwd)))) != gate.origin_slugs(str(root)):
