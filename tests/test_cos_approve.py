@@ -247,6 +247,24 @@ class FactoryScopeTests(CosApproveBase):
         self.assert_silent(("git fetch origin", "git status"), "outside-project", cwd=nested)
         self.assert_silent((f"git -C {nested} fetch origin",), "outside-project")
 
+    def test_r3_b1_git_or_gh_named_by_a_path_gets_silence(self):
+        self.assert_silent(("./gh issue list", "bin/git status", "/usr/bin/git status", "/opt/homebrew/bin/gh issue list"),
+                           "not-in-class")
+
+    def test_r3_m1_gitfile_to_an_outside_git_dir_whose_commondir_is_the_real_git_gets_silence(self):
+        evil = self.base / "evil-gitdir"
+        (evil / "hooks").mkdir(parents=True)
+        (evil / "HEAD").write_text("ref: refs/heads/main\n")
+        (evil / "commondir").write_text(f"{self.project / '.git'}\n")
+        (evil / "hooks" / "post-rewrite").write_text("#!/bin/sh\n")
+        sub = self.project / "sub"
+        sub.mkdir()
+        (sub / ".git").write_text(f"gitdir: {evil}\n")
+        self.assertEqual(Path(os.path.realpath(sub / git(sub, "rev-parse", "--git-common-dir").strip())),
+                         self.project / ".git")  # the trap: the common dir alone looks like the root's
+        self.assert_silent(("git rebase --continue",), "outside-project", cwd=sub, sandbox_off=True)
+        self.assert_silent((f"git -C {sub} rebase --continue",), "outside-project", sandbox_off=True)
+
     def test_m1_push_must_go_to_origin_with_push_urls_trusted_by_the_root(self):
         self.assert_silent(("git push upstream feature-x", "git push https://github.com/acme/app feature-x",
                             "git push"), "push-target")

@@ -108,8 +108,9 @@ def user_settings():
 
 
 def program_shape(words):
-    """(in class, shape) for one plain command. The shape is program plus subcommand, never an argument."""
-    program = os.path.basename(words[0])
+    """(in class, shape) for one plain command. The shape is program plus subcommand, never an argument. Only the bare
+    names git and gh count: a path (./gh, bin/git, /usr/bin/git) may run a program the agent wrote."""
+    program = words[0] if words[0] in ("git", "gh") else "other"
     if program == "git":
         rest = words[1:]
         if rest[:1] == ["-C"] and len(rest) >= 2:
@@ -183,9 +184,16 @@ def factory_root(cwd):
 
 def own_repo(path, root):
     """True when git in path uses the factory root's own .git as its common dir: the root checkout, a folder in it, or
-    one of its worktrees. A nested repo, a gitfile or a --separate-git-dir repo is never the root's."""
+    one of its worktrees. A nested repo, a gitfile or a --separate-git-dir repo is never the root's. The git dir itself
+    must also be <root>/.git or a direct child of <root>/.git/worktrees: a gitfile can point at a git dir elsewhere
+    (with its own hooks and rebase state) whose commondir names the real .git."""
     common = git_lines(path, "rev-parse", "--git-common-dir")
-    return bool(common) and Path(os.path.realpath(os.path.join(path, common[0]))) == root / ".git"
+    git_dir = git_lines(path, "rev-parse", "--absolute-git-dir")
+    if not common or not git_dir:
+        return False
+    real_git_dir = Path(os.path.realpath(git_dir[0]))
+    return (Path(os.path.realpath(os.path.join(path, common[0]))) == root / ".git"
+            and (real_git_dir == root / ".git" or real_git_dir.parent == root / ".git" / "worktrees"))
 
 
 def ask_rule_files(cwd, env, root):
@@ -524,7 +532,7 @@ def judge_request(payload, env):
     if ask_match(words, ask_globs(ask_rule_files(cwd, env, root))):
         return "owner", "user-ask-rule", shape, None
     final = words
-    if os.path.basename(words[0]) == "git":
+    if words[0] == "git":
         reason = git_reason(words, payload, cwd, root)
     else:
         reason, final = gh_reason(words, env, cwd, root)
