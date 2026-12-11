@@ -610,10 +610,11 @@ class GateTests(unittest.TestCase):
         self.assert_decision(["git push origin feature/x", "git push origin feature/src:feature/y",
                               "git push origin refs/heads/feature/src:feature/y", "git push origin HEAD:feature/y"],
                              None, cwd=self.repo)
-        self.assert_decision(["git push origin v1.0.0:v9.9.9", "git push origin tags/v1.0.0:x",
-                              "git push origin refs/tags/v1.0.0:x"], None, cwd=self.repo)
-        # a tag source into a prod branch, a force or a delete still asks, as does any unknown source
-        self.assert_decision(["git push origin v1.0.0:production", "git push origin v1.0.0:refs/heads/main",
+        self.assert_decision(["git push origin refs/tags/v1.0.0:refs/tags/x", "git push origin v1.0.0:refs/tags/v9.9.9"], None,
+                             cwd=self.repo)
+        # a tag source into a prod branch, a force or a delete still asks, as does any unknown source; an unqualified
+        # destination may be a remote branch, so with no facts proving it non-prod it asks too
+        self.assert_decision(["git push origin v1.0.0:v9.9.9", "git push origin tags/v1.0.0:x", "git push origin refs/tags/v1.0.0:x","git push origin v1.0.0:production", "git push origin v1.0.0:refs/heads/main",
                               "git push --force origin v1.0.0", "git push origin +v1.0.0",
                               "git push origin --delete v1.0.0", "git push origin :refs/tags/v1.0.0",
                               "git push origin missing:feature/y",

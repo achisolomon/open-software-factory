@@ -562,15 +562,23 @@ def tag_ref(name, repo):
         and has_ref(repo, f"refs/heads/{name}") is False
 
 
-def tag_destination_ok(dst):
-    """True for a destination that makes a tag: refs/tags/<x>, or a plain name no protected branch can match
-    (owner decision 2026-12-11: a tag push never asks, but a tag source pushed to a prod branch does)."""
+def tag_destination_ok(dst, cwd, state):
+    """True for a destination of `tag:dst`: refs/tags/<x>, or a name (also heads/<x>, refs/heads/<x>) that git may read
+    as the remote BRANCH of that name, so it must be unprotected and proven non-prod by the facts (owner decision
+    2026-12-11: a tag push never asks, but a tag source pushed to a prod branch does)."""
     if dst.startswith("refs/tags/"):
         return tag_ref(dst, None)
-    return branch_name_ok(dst) and not PROTECTED_BRANCH.fullmatch(dst)
+    name = dst.removeprefix("refs/heads/").removeprefix("heads/")
+    return (branch_name_ok(name) and not PROTECTED_BRANCH.fullmatch(name)
+            and branches_non_prod([name], cwd, state, push=True))
 
 
-def tag_push(args, repo=None):
+def tag_name_ok(name):
+    """True for the bare `git push <remote> <tag>` (destination = the tag's own ref) when no protected name matches."""
+    return branch_name_ok(name) and not PROTECTED_BRANCH.fullmatch(name)
+
+
+def tag_push(args, repo=None, cwd=None, state=None):
     """True for a push that only creates tags (owner decision 2026-12-11): `git push <remote> --tags`, or
     `<remote> <tag>...` where each spec is a tag or tag:destination whose destination is no protected branch. No force
     (--force, -f, +spec, --force-with-lease), delete (--delete, -d, :spec), --all or --mirror."""
@@ -588,9 +596,9 @@ def tag_push(args, repo=None):
         return False  # a remote, then either --tags or tag specs
     for spec in positional[1:]:
         src, colon, dst = spec.partition(":")
-        if spec.startswith("+") or not tag_ref(src, repo) or (colon and not tag_destination_ok(dst)):
+        if spec.startswith("+") or not tag_ref(src, repo) or (colon and not tag_destination_ok(dst, cwd, state)):
             return False
-        if not colon and not tag_destination_ok(src.removeprefix("refs/tags/").removeprefix("tags/")):
+        if not colon and not tag_name_ok(src.removeprefix("refs/tags/").removeprefix("tags/")):
             return False
     return True
 
@@ -708,7 +716,7 @@ def git_rule(args, cwd=None, state=None):
             return None
         if config:
             return EXTERNAL
-        if task_branch_push(rest, repo) or tag_push(rest, repo):
+        if task_branch_push(rest, repo) or tag_push(rest, repo, cwd, state):
             return None
         return None if removal_allowed("push", rest, cwd, state, plain) else EXTERNAL
     if (sub == "remote" and not remote_read(rest)) or (sub == "config" and not config_read(rest)):

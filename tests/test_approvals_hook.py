@@ -354,13 +354,14 @@ class MergeAllowTests(ProjectFixture):
 
     def test_a_tag_source_goes_to_a_tag_but_not_to_a_prod_branch(self):  # T-ISSUE-3, was T2-2 P5-P7
         self.git("tag", "-f", "v9.9.9")
+        self.write_facts(self.facts_text("branch:main, branch:prod-eu, tag:*", DEFAULT_NONPROD))
         for command in ("git push origin v9.9.9:v8.8.8", "git push origin tags/v9.9.9:x",
                         "git push origin refs/tags/v9.9.9:x", "git push origin refs/tags/v9.9.9:refs/tags/v8"):
             with self.subTest(command=command):
                 self.assertIsNone(self.gate_says(command))
         for command in ("git push origin nobranch:feature/y", "git push origin v9.9.9:main",
                         "git push origin v9.9.9:production", "git push origin v9.9.9:refs/heads/main",
-                        "git push origin v9.9.9:heads/x", "git push origin +v9.9.9:v8"):
+                        "git push origin v9.9.9:prod-eu", "git push origin +v9.9.9:v8"):
             with self.subTest(command=command):
                 self.assertEqual(self.gate_says(command), "ask")
         self.assertIsNone(self.gate_says("git push origin main:feature/y"))

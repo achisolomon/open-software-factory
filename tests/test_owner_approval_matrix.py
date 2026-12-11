@@ -25,7 +25,7 @@ import test_approvals_hook as tah  # noqa: E402
 
 ROOT = tah.ROOT
 SHA = "abc123"
-PROD = "branch:production, tag:*, dir:infra/prod, workspace:prod"
+PROD = "branch:production, branch:prod-eu, tag:*, dir:infra/prod, workspace:prod"
 # branch:dev is literal because dev is a shared name (PROTECTED_BRANCH): a glob alone never frees it, so a merge into
 # dev needs this entry, as in DEFAULT_NONPROD of test_approvals_hook.py.
 NONPROD = "branch:dev, branch:*, dir:infra/dev, workspace:dev"
@@ -98,6 +98,8 @@ ROWS = [
     ("push-force-tag", "git push --force origin v1.0.0", "ask", "tag force push", {}),
     ("push-plus-tag", "git push origin +refs/tags/v1.0.0", "ask", "tag force push", {}),
     ("push-tag-source-to-production", "git push origin v1.0.0:production", "ask", "a tag source into a prod branch", {}),
+    ("push-tag-source-to-listed-prod", "git push origin v1.0.0:prod-eu", "ask", "the facts list prod-eu as prod", {}),
+    ("push-tag-source-to-heads-listed-prod", "git push origin v1.0.0:refs/heads/prod-eu", "ask", "facts: prod-eu", {}),
     ("push-tag-source-to-main", "git push origin v1.0.0:refs/heads/main", "ask", "a tag source into main", {}),
     ("terraform-apply-prod", "terraform -chdir={P}/infra/prod apply", "ask", "prod dir", {}),
     ("release-create", "gh release create v1", "no-ask", "owner 2026-12-11: releases never ask", {}),
