@@ -596,22 +596,21 @@ class GateTests(unittest.TestCase):
 
     def test_tag_work_and_releases_never_ask_for_the_sessions_repo(self):  # T-ISSUE-3
         self.assert_decision([
-            "git tag v1.2.3", "git tag -a v1.2.3 -m release", "git tag -d v1.2.3", "git push origin refs/tags/v1.0.0",
-            "git push --tags origin", "git push origin --tags", "gh release create v1.0.0 --notes n",
+            "git tag v1.2.3", "git tag -a v1.2.3 -m release", "git tag -d v1.2.3", "gh release create v1.0.0 --notes n",
             "gh release edit v1.0.0 --notes n",
         ], None, cwd=self.repo)
+        # a tag push also needs the origin push-URL proof (S3-1); with no facts it asks. The matrix holds the no-ask rows.
+        self.assert_decision(["git push origin refs/tags/v1.0.0", "git push --tags origin", "git push origin --tags",
+                              "git push upstream --tags", "gh release delete-asset v1 a.zip"], "ask", cwd=self.repo)
 
     def test_a_push_of_a_name_that_is_a_tag_goes_unless_forced_deleted_or_sent_to_prod(self):  # T-ISSUE-3
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@x", "-c",
                         "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "c"], check=True)
         subprocess.run(["git", "-C", str(self.repo), "tag", "v1.0.0"], check=True)
         subprocess.run(["git", "-C", str(self.repo), "branch", "feature/src"], check=True)
-        self.assert_decision(["git push origin v1.0.0"], None, cwd=self.repo)
         self.assert_decision(["git push origin feature/x", "git push origin feature/src:feature/y",
                               "git push origin refs/heads/feature/src:feature/y", "git push origin HEAD:feature/y"],
                              None, cwd=self.repo)
-        self.assert_decision(["git push origin refs/tags/v1.0.0:refs/tags/x", "git push origin v1.0.0:refs/tags/v9.9.9"], None,
-                             cwd=self.repo)
         # a tag source into a prod branch, a force or a delete still asks, as does any unknown source; an unqualified
         # destination may be a remote branch, so with no facts proving it non-prod it asks too
         self.assert_decision(["git push origin v1.0.0:v9.9.9", "git push origin tags/v1.0.0:x", "git push origin refs/tags/v1.0.0:x","git push origin v1.0.0:production", "git push origin v1.0.0:refs/heads/main",
