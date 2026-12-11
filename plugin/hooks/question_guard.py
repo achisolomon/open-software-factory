@@ -21,19 +21,28 @@ REASON = (
 
 
 def last_assistant_text(transcript_path):
+    """Text of the final assistant entry of the main thread; "" when a user entry or a text-less entry ends it."""
     last = ""
     with open(transcript_path, encoding="utf-8") as lines:
         for line in lines:
             entry = json.loads(line)
-            message = entry.get("message") if entry.get("type") == "assistant" else None
+            if entry.get("isSidechain") or entry.get("type") not in ("user", "assistant"):
+                continue
+            message = entry.get("message") if entry["type"] == "assistant" else None
             content = message.get("content") if isinstance(message, dict) else None
             if isinstance(content, str):
                 content = [{"type": "text", "text": content}]
-            text = "\n".join(str(b.get("text") or "") for b in content or []
+            last = "\n".join(str(b.get("text") or "") for b in content or []
                              if isinstance(b, dict) and b.get("type") == "text").strip()
-            if text:
-                last = text
     return last
+
+
+def final_message(payload):
+    # The payload field is current; the transcript may lag the turn, so it is only the fallback.
+    message = payload.get("last_assistant_message")
+    if isinstance(message, str) and message.strip():
+        return message
+    return last_assistant_text(str(payload.get("transcript_path") or ""))
 
 
 def is_untagged_question(text):
@@ -41,6 +50,8 @@ def is_untagged_question(text):
     if not paragraphs:
         return False
     final = paragraphs[-1]
+    if final.endswith("```"):
+        return False  # a closed code block is not a question to the owner
     return final.rstrip("*_`\"') \t").endswith("?") and not any(tag in final.lower() for tag in OWNER_TAGS)
 
 
@@ -51,7 +62,7 @@ def main():
             return 0
         if not factory_roots(str(payload.get("cwd") or os.getcwd())):
             return 0
-        if not is_untagged_question(last_assistant_text(str(payload.get("transcript_path") or ""))):
+        if not is_untagged_question(final_message(payload)):
             return 0
     except (ValueError, AttributeError, TypeError, RecursionError, OSError):
         return 0  # fail open: an unreadable transcript is not ours to judge

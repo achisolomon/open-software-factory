@@ -80,6 +80,50 @@ class QuestionGuardTests(unittest.TestCase):
         self.transcript.write_text("not json\n")
         self.assertPasses(self.stop())
 
+    def write_entries(self, *entries):
+        self.transcript.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+
+    @staticmethod
+    def said(text, **extra):
+        return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}, **extra}
+
+    def test_payload_message_wins_over_a_lagging_transcript(self):
+        self.assertPasses(self.stop("Should I delete?", last_assistant_message="All done."))
+        result = self.stop("All done.", last_assistant_message="Should I delete?")
+        self.assertEqual(json.loads(result.stdout)["decision"], "block")
+
+    def test_empty_payload_message_falls_back_to_the_transcript(self):
+        result = self.stop("Should I delete?", last_assistant_message="  ")
+        self.assertEqual(json.loads(result.stdout)["decision"], "block")
+
+    def test_final_tool_use_only_message_passes(self):
+        self.write_entries(self.said("Should I delete?"),
+                           {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}})
+        self.assertPasses(self.stop())
+
+    def test_question_before_the_last_user_entry_passes(self):
+        self.write_entries(self.said("Should I delete?"), {"type": "user", "message": {"content": "yes"}})
+        self.assertPasses(self.stop())
+
+    def test_sidechain_entries_are_skipped(self):
+        self.write_entries(self.said("All done."), self.said("Should I delete?", isSidechain=True))
+        self.assertPasses(self.stop())
+
+    def test_closing_punctuation_after_the_question_mark_still_blocks(self):
+        for text in ("Should I remove them (the clean ones?)", "**Should I remove them?**"):
+            with self.subTest(text=text):
+                self.assertEqual(json.loads(self.stop(text).stdout)["decision"], "block")
+
+    def test_closed_code_block_ending_in_a_question_mark_passes(self):
+        self.assertPasses(self.stop("Run this:\n\n```\nwhy is it red?\n```"))
+
+    def test_hebrew_question_blocks_unless_tagged(self):
+        self.assertEqual(json.loads(self.stop("למחוק את ה-worktrees?").stdout)["decision"], "block")
+        self.assertPasses(self.stop("[prod] לקדם לפרודקשן?"))
+
+    def test_question_mark_inside_a_url_passes(self):
+        self.assertPasses(self.stop("See https://example.com/page?id=1 for the report."))
+
     def test_bad_payload_passes(self):
         result = subprocess.run([sys.executable, str(HOOK)], input="not json", capture_output=True, text=True)
         self.assertPasses(result)
