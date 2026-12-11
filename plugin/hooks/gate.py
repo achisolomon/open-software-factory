@@ -660,9 +660,20 @@ def other_repo(value, cwd, same_owner_ok=False):
     return not (target and target in origin_slugs(cwd))
 
 
+def gh_repo_option(args):
+    """Values of --repo and of -R, which gh reads in any short-flag cluster (-fRowner/x, -fR owner/x). A cluster whose
+    earlier letter takes a value would read R... as that value; reading it as -R only fails closed."""
+    found = option_values(args, ("--repo",))
+    for i, a in enumerate(args):
+        match = None if a.startswith("--") else re.fullmatch(r"-[A-Za-z]*R(.*)", a, re.S)
+        if match:
+            found.append(match[1] or (args[i + 1] if i + 1 < len(args) else ""))
+    return found
+
+
 def other_owner(owner, cwd):
-    """True unless owner (an account or org) owns one of the repos the session works on."""
-    return owner.lower() not in {s.partition("/")[0] for s in origin_slugs(cwd)}
+    """True unless owner (an account or org) owns one of the repos the session works on. @me is the signed-in user."""
+    return owner != "@me" and owner.lower() not in {s.partition("/")[0] for s in origin_slugs(cwd)}
 
 
 def issue_family(pos):
@@ -735,8 +746,8 @@ def gh_repo_rule(args, pos, env, cwd):
     Issue-family writes may go to any repo of the same owner. Targets come from -R, GH_REPO, an issue or PR URL
     and --branch-repo; --owner and --target-owner name an account. A GH_HOST other than github.com always asks."""
     family = issue_family(pos)
-    targets = option_values(args, ("-R", "--repo")) or ([env["GH_REPO"]] if env.get("GH_REPO") else [])
-    targets += option_values(args, ("--branch-repo",)) + (url_targets(pos[2:]) if family else [])
+    targets = gh_repo_option(args) or ([env["GH_REPO"]] if env.get("GH_REPO") else [])
+    targets += option_values(args, ("--branch-repo",)) + ([] if pos[:2] == ["repo", "clone"] else url_targets(pos[2:]))
     owners = option_values(args, OWNER_FLAGS)
     if not pos[1:2] or pos[1] in GH_READ_VERBS or pos[1].endswith("-list") or pos[0] in GH_READ_GROUPS:
         return None
@@ -925,6 +936,8 @@ def gh_rule(args, env, cwd, state=None):
         return why or gh_repo_rule(args, pos, env, cwd)
     if len(pos) >= 2 and pos[1] in GH_ASK.get(pos[0], ()):
         return EXTERNAL
+    if pos[:2] == ["project", "edit"] and any(a == "--visibility" or a.startswith("--visibility=") for a in args):
+        return EXTERNAL  # a private board made public can expose its draft items
     if pos[:2] == ["pr", "edit"] and ("--base" in args or "B" in short_flags(args)
                                       or any(a.startswith("--base=") for a in args)):
         return EXTERNAL  # a retargeted PR can merge into another branch than the one that was judged
@@ -1322,6 +1335,9 @@ def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False, strings
     name, args = command_name(words[0]), words[1:]
     if name in ("export", "declare", "typeset", "readonly"):
         remember_gh_env(state, [a for a in args if "=" in a])
+    if (name in ("source", ".") or (name == "set" and "a" in short_flags(args))
+            or (name in ("read", "printf", "export", "declare", "typeset", "readonly") and "GH_REPO" in args)):
+        remember_gh_env(state, ["GH_REPO=?"])  # set from a file or an input the gate cannot read: asks like an unknown repo
     env_loaded = state["env_loaded"]  # read before this command's own effect: it only matters for later commands
     if name in ("export", "source", ".") or (name == "set" and "a" in short_flags(args)):
         state["env_loaded"] = True

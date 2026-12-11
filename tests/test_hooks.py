@@ -516,6 +516,8 @@ class GateTests(unittest.TestCase):
             "gh pr --body comment merge 5",
             "gh --preview issue api -X PUT repos/achisolomon/x/pulls/1/merge",
             "gh --body issue secret set TOKEN --body v",
+            "gh -b \"$B\" issue comment 5",
+            "gh --body issue pr merge 5",
         ], "ask", cwd=self.repo)
         self.assert_decision([
             "gh --repo achisolomon/software-factory issue comment 5 --body hi",
@@ -545,6 +547,26 @@ class GateTests(unittest.TestCase):
         ], "ask", cwd=self.repo)
         self.assert_decision(["export GH_REPO=achisolomon/other && gh issue create --title t --body b"], None,
                              cwd=self.repo)
+
+    def test_round_two_security_probes(self):  # F12 K1-K3, F13 U5-U7, F14 E1 and E5, F15, N2 S3
+        self.assert_decision([
+            "gh label create bug -fRevilorg/x",
+            "gh label create bug -fR evilorg/x",
+            "gh pr review 1 --approve -wRevilorg/x",
+            "gh issue create -eR evilorg/x",
+            "gh issue develop https://github.com/evilorg/x/issues/1 --name b",
+            "gh pr review https://github.com/evilorg/x/pull/1 --approve",
+            "gh pr edit https://github.com/evilorg/x/pull/1 --title t",
+            "set -a && source gh.env && gh issue create --title t --body b",
+            ". ./gh.env && gh issue create --title t --body b",
+            "read GH_REPO <<< evilorg/x; export GH_REPO; gh issue create --title t --body b",
+            "gh project edit 1 --owner achisolomon --visibility PUBLIC",
+        ], "ask", cwd=self.repo)
+        self.assert_decision([
+            "gh project item-add 1 --owner @me --url https://github.com/achisolomon/other/issues/1",
+            "gh label create bug -fR achisolomon/software-factory",
+            "gh repo clone https://github.com/evilorg/x",
+        ], None, cwd=self.repo)
 
     def test_owner_flags_and_host_are_checked(self):  # security F8, F10, F11
         self.assert_decision([
