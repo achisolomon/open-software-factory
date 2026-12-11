@@ -477,8 +477,8 @@ class GhFileTests(CosApproveBase):
 
     def test_r2_m1_no_scratch_folder_is_a_file_source(self):
         scratch = Path(os.path.realpath(f"/private/tmp/claude-{os.getuid()}"))
-        if not scratch.is_dir():
-            self.skipTest("no Claude temp folder on this machine")
+        if not scratch.is_dir():  # CI has no Claude temp folder; any folder outside the project proves the same
+            scratch = Path(os.path.realpath(tempfile.gettempdir()))
         with tempfile.NamedTemporaryFile("w", dir=scratch, suffix=".md") as handle:
             handle.write("b")
             handle.flush()
