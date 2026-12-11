@@ -378,6 +378,13 @@ class MeasureTests(unittest.TestCase):
         h = self.measure()["headline"]
         self.assertEqual((h["approval_prompts"], h["approval_source"]), (1, "prompts-log"))
 
+    def test_prompts_log_ignores_rows_newer_than_until(self):
+        # retro-scan's window ends at the time it runs; these two rows are dated after it
+        self.prompts(self.prompt("owner", age=2000), self.prompt("owner", age=-3600),
+                     self.prompt("cos-allow", age=-3600))
+        h = self.measure()["headline"]
+        self.assertEqual((h["approval_prompts"], h["cos_approved"]), (1, 0))
+
     def test_without_prompt_rows_the_ask_rules_count(self):
         self.f.state.mkdir(parents=True)
         (self.f.state / "settings.json").write_text(json.dumps({"permissions": {"ask": ["Bash(git push:*)"]}}))

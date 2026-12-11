@@ -153,7 +153,7 @@ COS_SILENT = ("python3 x.py", "curl https://example.com", "rm f", "gh workflow r
               "GITHUB_TOKEN=x gh pr create --title t --body b --base dev --head feature/x",
               'git commit -m "$(cat f)"')
 
-SETTINGS_PATHS ={"P": "/work/project", "WT": "/work/project/.claude/worktrees/wt-1", "F": "/work/project/body.md"}
+SETTINGS_PATHS = {"P": "/work/project", "WT": "/work/project/.claude/worktrees/wt-1", "F": "/work/project/body.md"}
 
 
 def expand(command, paths):
@@ -211,8 +211,9 @@ class OwnerApprovalMatrix(tah.ProjectFixture):
 
     def cos_says(self, command, cwd=None):
         """What cos_approve.py answers to a PermissionRequest for command: "allow" or None for silence."""
-        with tempfile.TemporaryDirectory() as home, mock.patch.object(cos_approve, "state_home",
-                                                                      return_value=Path(home)):
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(cos_approve, "state_home", return_value=Path(home)), \
+                mock.patch.object(cos_approve, "user_settings", return_value=Path(home) / "settings.json"):
             out = cos_approve.decide(self.payload(command, cwd, session_id="s1"), self.env)
         return out["hookSpecificOutput"]["decision"]["behavior"] if out else None
 
