@@ -578,11 +578,25 @@ def tag_name_ok(name):
     return branch_name_ok(name) and not PROTECTED_BRANCH.fullmatch(name)
 
 
+def push_url_owner_trusted(cwd):
+    """True when `git remote get-url --push origin` (after pushurl and insteadOf) names a GitHub repo whose owner owns
+    a repo of this session, the same trusted-owner set the issue rule uses. No facts needed."""
+    try:
+        url = subprocess.run(["git", "-C", cwd, "remote", "get-url", "--push", "origin"], capture_output=True,
+                             text=True, timeout=2).stdout.strip() if cwd else ""
+    except (OSError, subprocess.SubprocessError):
+        return False
+    match = ORIGIN.search(url)
+    slug = repo_slug("/".join(match.groups())) if match else None
+    return bool(slug) and not other_owner(slug.partition("/")[0], cwd)
+
+
 def tag_push(args, repo=None, cwd=None, state=None, plain=False):
     """True for a push that only creates tags (owner decision 2026-12-11): `git push origin --tags`, or
     `origin <tag>...` where each spec is a tag or tag:destination whose destination is no protected branch. No force
-    (--force, -f, +spec, --force-with-lease), delete (--delete, -d, :spec), --all or --mirror. Like a branch removal
-    it needs git as the sole command (plain) and the proof that origin pushes to the factory project's origin URL."""
+    (--force, -f, +spec, --force-with-lease), delete (--delete, -d, :spec), --all or --mirror. It needs git as the
+    sole command (plain), origin as the first positional and an origin push URL under a trusted owner; a destination
+    that may be a branch still needs the facts proof."""
     positional, tags = [], False
     for a in args:
         if a == "--tags":
@@ -595,7 +609,7 @@ def tag_push(args, repo=None, cwd=None, state=None, plain=False):
             positional.append(a)
     if not plain or positional[:1] != ["origin"] or bool(positional[1:]) == tags:
         return False  # origin alone in the command, then either --tags or tag specs
-    if not branches_non_prod([], cwd, state, push=True):  # no names: only the origin push-URL proof and the facts
+    if not push_url_owner_trusted(cwd):
         return False
     for spec in positional[1:]:
         src, colon, dst = spec.partition(":")
@@ -639,7 +653,7 @@ def branches_non_prod(names, cwd, state, repo=None, push=False):
     """True when approvals.py proves every branch is non-prod in both copies of the facts (a main-session check).
     repo and push pass through to approvals.classify_branches."""
     payload = (state or {}).get("payload") or {}
-    return bool(cwd) and classify_branches(names, cwd, os.environ, payload, repo, push)[0] == "non-prod"
+    return bool(names and cwd) and classify_branches(names, cwd, os.environ, payload, repo, push)[0] == "non-prod"
 
 
 def sole_command(name, args, state):
