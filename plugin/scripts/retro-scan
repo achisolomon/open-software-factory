@@ -93,6 +93,7 @@ HOOK_SLUGS = tuple((re.compile(pattern), slug) for pattern, slug in (
     (r"Software Factory approvals: ", "approvals"),
     (r"Software Factory reply check", "reply-check"),
     (r"Blocked: the question", "ask-no-owner-tag"),
+    (r"Blocked: your last message ends with a question", "question-no-owner-tag"),
     (r"Software Factory: this command blocks your turn", "no-wait"),
     (r"Software Factory gate: this agent may run only", "gate-gh-only"),
     (r"Software Factory gate: [^\n]*writes a file from the shell", "gate-file-write"),

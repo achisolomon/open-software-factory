@@ -1183,6 +1183,7 @@ class HooksJsonTests(unittest.TestCase):
             ("PermissionRequest", None, "cos_approve.py"),
             ("PostToolUse", None, "approval_ledger.py ran"),
             ("PostToolUseFailure", None, "approval_ledger.py ran"),
+            ("Stop", None, "question_guard.py"),
             ("SubagentStop", None, "check_reply.py"),
             ("SessionStart", "compact", "after_compact.py"),
             ("SessionStart", "compact", "retro_overlay.py"),

@@ -872,8 +872,9 @@ class FailSafeTests(ProjectFixture):
 
     def test_only_approvals_can_allow(self):
         allowing = sorted(p.name for p in HOOKS.glob("*.py") if '"allow"' in p.read_text())
-        # the ledger replays an owner yes (RT-008); gmail_send_guard allows the one prepared digest mail (RT-010)
-        self.assertEqual(allowing, ["approval_ledger.py", "approvals.py", "gmail_send_guard.py"])
+        # the ledger replays an owner yes (RT-008); gmail_send_guard allows the one prepared digest mail (RT-010);
+        # cos_approve answers non-prod PermissionRequests after gate.py and approvals.py stay silent (T-COS-1, reviewed)
+        self.assertEqual(allowing, ["approval_ledger.py", "approvals.py", "cos_approve.py", "gmail_send_guard.py"])
 
     def test_approvals_never_prints_deny_or_ask(self):
         commands = [MERGE, APPLY, "gh pr merge 12 --admin", "gh pr merge 12 --auto", "git push origin main",

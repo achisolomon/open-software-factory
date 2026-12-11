@@ -745,6 +745,8 @@ HOOK_MESSAGES = {  # one real message form per row of HOOK_SLUGS, made-up names
     "reply-check": "Stop hook error: Software Factory reply check:\n- Status line missing.\nFix your reply.",
     "ask-no-owner-tag": "PreToolUse:AskUserQuestion hook error: Blocked: the question 'Pick a db' has a recommended "
                         "option and no owner tag.",
+    "question-no-owner-tag": "Stop hook error: Blocked: your last message ends with a question that has no owner tag. "
+                             "Otherwise decide it yourself.",
     "no-wait": "PreToolUse:Bash hook error: Software Factory: this command blocks your turn (sleep 90). "
                "Do not wait in the foreground.",
     "gate-gh-only": "PreToolUse:Bash hook error: Software Factory gate: this agent may run only `gh` from the shell.",
