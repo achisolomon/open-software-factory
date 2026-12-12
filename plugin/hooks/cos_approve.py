@@ -15,6 +15,8 @@ They are allowlists where they can be:
   every `git push`, which the owner's settings exclude from the sandbox;
 - no git flag that runs other code; for fetch and pull, no git hook, only allowlisted local and worktree config keys,
   and origin only; no local move or delete of a protected branch;
+- gh pr update-branch and gh run rerun only as `<number> -R <origin>` (rerun may add --failed), and only when
+  approvals.py proves it: the PR head, or the run (a pull_request or merge_group CI run), is non-prod;
 - gh never names a host other than github.com, and never reads a local file: a body or notes file in the project is
   read here and passed inline (updatedInput); any other file argument gets no answer.
 Then gate.py and approvals.py, run on the command that will run, must both stay silent (or allow). Everything else
@@ -52,6 +54,9 @@ GIT_SUB_SUBS = {"worktree": {"add", "remove", "prune", "list"}, "stash": {"push"
 GH_SUBS = {"issue", "pr", "label", "project", "api", "search"}
 GH_SUB_SUBS = {"release": {"create", "edit", "view", "list"}, "run": {"view", "list", "watch", "rerun"}, "repo": {"view"}}
 GH_REPO_FLAGS = ("-R", "--repo")
+# gh commands that need `<number> -R <origin>` and an approvals.py allow (it reads the PR head or the run); the value is
+# the bool flags they may carry
+PINNED_GH = {("pr", "update-branch"): (), ("run", "rerun"): ("--failed",)}
 GH_FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
 API_METHODS = {"GET", "POST", "PATCH", "PUT", "DELETE"}
 SHAPE_WORDS = ({"git", "gh", "bash", "complex", "unknown", "other"} | GIT_SUBS | set(GIT_SUB_SUBS) | GH_SUBS
@@ -524,16 +529,21 @@ def release_assets(args):
     return positional[1:]
 
 
-def update_branch_unpinned(words, root):
-    """True for `gh pr update-branch` unless it is exactly `<digits>` plus a -R/--repo naming the origin of root. The
-    hook reads no PR data, so it cannot prove the head branch is not a prod target (approvals.py proves that for a
-    merge, with network calls); an explicit own repo is the cheap limit. Any other flag (--rebase) fails closed."""
-    rest = without_repo_option(words[1:])
-    if rest[:2] != ["pr", "update-branch"]:
+def pinned_flags(words):
+    """The bool flags allowed on a pinned gh command (`pr update-branch`, `run rerun`), or None for any other."""
+    return PINNED_GH.get(tuple(without_repo_option(words[1:])[:2]))
+
+
+def pin_unproven(words, root):
+    """True for a pinned gh command unless it is exactly `<digits>` (plus its allowed flag) and one -R/--repo naming
+    the origin of root: without -R, gh may pick another owner's repo (a fork's upstream). Any other flag fails closed."""
+    flags = pinned_flags(words)
+    if flags is None:
         return False
-    repos = [gate.repo_slug(r) for r in gate.gh_repo_option(words[1:])]
-    own = gate.origin_slugs(str(root))
-    return not (len(rest) == 3 and rest[2].isdigit() and len(repos) == 1 and repos[0] in own)
+    extras = [w for w in without_repo_option(words[1:])[2:] if w not in flags]
+    repos = gate.gh_repo_option(words[1:])
+    return not (len(extras) == 1 and re.fullmatch(r"[0-9]+", extras[0]) and len(repos) == 1
+                and not gate.other_repo(repos[0], str(root)))
 
 
 def gh_reason(words, env, cwd, root):
@@ -546,25 +556,35 @@ def gh_reason(words, env, cwd, root):
         return "foreign-host", words
     if gate.origin_slugs(str(Path(os.path.realpath(cwd)))) != gate.origin_slugs(str(root)):
         return "outside-project", words
-    if update_branch_unpinned(words, root):
+    if pin_unproven(words, root):
         return "head-branch-unproven", words
-    inlined =inline_gh_files(words, cwd, root)
+    inlined = inline_gh_files(words, cwd, root)
     return ("file-arg", words) if inlined is None else (None, inlined)
 
 
-def pre_hook_says_no(name, payload, env):
-    """True when a PreToolUse hook asks, denies, fails, times out or prints anything but allow."""
+def pre_hook_output(name, payload, env):
+    """The permissionDecision a PreToolUse hook printed: "" for silence, "error" when it fails or times out."""
     pre = {**payload, "hook_event_name": "PreToolUse"}
     try:
         done = subprocess.run([sys.executable, str(HOOKS / name)], input=json.dumps(pre), capture_output=True,
                               text=True, env=env, timeout=HOOK_TIMEOUT)
         if done.returncode != 0:
-            return True
+            return "error"
         if not done.stdout.strip():
-            return False
-        return json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"] != "allow"
+            return ""
+        return str(json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"])
     except Exception:
-        return True
+        return "error"
+
+
+def pre_hook_says_no(name, payload, env):
+    """True when a PreToolUse hook asks, denies, fails, times out or prints anything but allow."""
+    return pre_hook_output(name, payload, env) not in ("", "allow")
+
+
+def pre_hook_allows(name, payload, env):
+    """True only when a PreToolUse hook printed allow: silence is not proof."""
+    return pre_hook_output(name, payload, env) == "allow"
 
 
 def with_command(payload, words):
@@ -608,6 +628,8 @@ def judge_request(payload, env):
     # because a pinned `gh pr merge` is cleared by its allow, and a crash there must still reach the owner.
     if pre_hook_says_no("approvals.py", run, env):
         return "owner", "approvals-ask", shape, None
+    if pinned_flags(words) is not None and not pre_hook_allows("approvals.py", run, env):
+        return "owner", "approvals-unproven", shape, None  # head branch or run kind not proven non-prod
     updated = None if run is payload else run["tool_input"]
     return "cos-allow", "rule-allows-inlined" if updated else "rule-allows", shape, updated
 
