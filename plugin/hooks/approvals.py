@@ -36,7 +36,8 @@ UNTRACKED_TF_FILES = ("*.auto.tfvars", "*.auto.tfvars.json", "*_override.tf", "*
 FACTS_PATH = "docs/architecture/project-facts.md"
 KINDS = {"branch", "tag", "dir", "workspace", "cmd"}
 FACT_LINE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?(Approvals|Prod targets|Non-prod targets):[ \t]*(.*?)[ \t]*$", re.M)
-PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
+APPROVALS_VALUE = re.compile(r"prod-only(?:[ \t]+\([^()]*\))?")  # one parenthetical note is the owner's, not a setting
+PR_URL =re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 MERGE_VALUE_FLAGS = {"-b", "--body", "-t", "--subject", "-F", "--body-file", "-A", "--author-email",
                      "--match-head-commit", "-R", "--repo"}
 MERGE_BOOL_FLAGS = {"-m", "-s", "-r", "-d", "--merge", "--squash", "--rebase", "--delete-branch"}
@@ -109,12 +110,16 @@ def split_entries(text):
 def parse_entry(entry, allow_cmd):
     kind, _, value = entry.partition(":")
     value = value.strip()
-    if kind not in KINDS or not value or (kind == "cmd" and not allow_cmd):
+    if kind not in KINDS or not value:
         raise Prod(f"facts entry `{entry}` is not in the grammar")
     if kind == "cmd":
-        if not (value.startswith("`") and value.endswith("`") and value.strip("`").strip()):
-            raise Prod("a cmd: entry must be a backticked command")
-        return kind, value.strip("`").strip()
+        if not allow_cmd:
+            return None  # dropping a non-prod entry can only make a target more prod
+        backticked = value.startswith("`") and value.endswith("`") and len(value) > 1
+        text = value.strip("`").strip() if backticked else value
+        if not text or "`" in text:
+            raise Prod("a cmd: entry must be a command, in backticks or plain")
+        return kind, text
     if re.search(r"\s|`", value):
         raise Prod(f"facts entry `{entry}` is not in the grammar")
     return kind, value
@@ -130,11 +135,11 @@ def parse_facts(text):
         lines[key] = value
     if set(lines) != {"Approvals", "Prod targets", "Non-prod targets"}:
         raise Prod("the facts lack an Approvals, Prod targets or Non-prod targets line")
-    if lines["Approvals"] != "prod-only":
+    if not APPROVALS_VALUE.fullmatch(lines["Approvals"]):
         raise Prod(f"Approvals is `{lines['Approvals']}`, not prod-only")
     prod = [parse_entry(e, True) for e in split_entries(lines["Prod targets"])]
     nonprod = [parse_entry(e, False) for e in split_entries(lines["Non-prod targets"])]
-    return Facts(prod, nonprod)
+    return Facts(prod, [entry for entry in nonprod if entry])
 
 
 def is_glob(value):
