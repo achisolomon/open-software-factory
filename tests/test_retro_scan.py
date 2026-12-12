@@ -2136,9 +2136,23 @@ class BusinessChecksTests(DeliveryTestCase):
     def test_an_unknown_target_kind_or_empty_value_makes_the_facts_invalid(self):
         module = load_module()
         self.assertTrue(module.facts_valid(VALID_FACTS))
-        for bad in ("- Prod targets: host:prod\n", "- Prod targets: branch:\n", "- Non-prod targets: cmd:`x y`\n",
-                    "- Approvals: sometimes\n"):
+        for bad in ("- Prod targets: host:prod\n", "- Prod targets: branch:\n", "- Prod targets: cmd:`unclosed\n",
+                    "- Non-prod targets: host:dev\n", "- Approvals: sometimes\n"):
             self.assertFalse(module.facts_valid(bad), bad)
+
+    def test_facts_follow_the_gate_grammar_for_cmd_entries(self):
+        module = load_module()
+        for good in ("- Prod targets: branch:main, cmd:./scripts/promote prod\n",
+                     "- Prod targets: cmd:`x``y`, cmd:`./p prod`\n", "- Non-prod targets: cmd:`x y`, branch:dev\n",
+                     "- Non-prod targets: cmd:./plain deploy\n"):
+            self.assertTrue(module.facts_valid(good), good)
+
+    def test_an_approvals_note_follows_the_approvals_hook_rule(self):
+        module = load_module()
+        noted = VALID_FACTS.replace("prod-only", "prod-only (owner, 2026-12-04, epic #1 session)")
+        self.assertTrue(module.facts_valid(noted))
+        for bad in ("prod-only, mostly", "prod-only (a) (b)", "prod-only (a b)", "prod-only(note)"):
+            self.assertFalse(module.facts_valid(VALID_FACTS.replace("prod-only", bad)), bad)
 
     def test_the_retro_skill_asks_before_approving_and_runs_the_flagged_scan_in_the_sandbox(self):
         step = next(line for line in (ROOT / "skills" / "retro" / "SKILL.md").read_text().splitlines()

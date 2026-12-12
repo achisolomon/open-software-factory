@@ -109,10 +109,42 @@ class FactsGrammarTests(unittest.TestCase):
 
     def test_unknown_kind_empty_value_and_approvals_all_are_prod(self):
         for prod, nonprod, value in (("repo:x", "branch:*", "prod-only"), ("branch:", "branch:*", "prod-only"),
-                                     ("branch:main,", "branch:*", "prod-only"), ("branch:main", "cmd:`x`", "prod-only"),
-                                     ("branch:main", "branch:*", "all")):
+                                     ("branch:main,", "branch:*", "prod-only"), ("branch:main", "branch:*", "all")):
             with self.subTest(prod=prod, nonprod=nonprod, approvals=value), self.assertRaises(approvals.Prod):
                 self.parse(prod, nonprod, value)
+
+    def test_a1_approvals_prod_only_takes_one_parenthetical_note(self):
+        facts = self.parse("branch:main", "branch:dev", "prod-only (owner, 2026-12-04, epic #1 session)")
+        self.assertEqual(facts.prod, [("branch", "main")])
+
+    def test_a1_anything_else_after_prod_only_is_prod(self):
+        for value in ("prod-only, mostly", "prod-only-ish", "prod-only(note)", "prod-only (a) (b)", "prod-only (a) b",
+                      "prod-only (open", "prod-only ((a))", "prod-only ()x", "all (prod-only)", "prod-only (",
+                      "prod-only (a b)", "prod-only (a\x0bb)", "prod-only (a\x00b)"):
+            with self.subTest(value=value), self.assertRaises(approvals.Prod):
+                self.parse("branch:main", "branch:dev", value)
+
+    def test_a2_a_prod_cmd_without_backticks_is_read_as_its_text(self):
+        facts = self.parse("branch:main, cmd:./scripts/promote prod", "branch:dev")
+        self.assertIn(("cmd", "./scripts/promote prod"), facts.prod)
+
+    def test_a2_a_prod_cmd_with_a_stray_backtick_is_prod(self):
+        for prod in ("cmd:`./promote prod", "cmd:./promote` prod", "cmd:", "cmd:a`b`c"):
+            with self.subTest(prod=prod), self.assertRaises(approvals.Prod):
+                self.parse(prod, "branch:dev")
+
+    def test_m2_a_fully_backticked_prod_cmd_with_inner_backticks_keeps_every_prod_cmd(self):
+        facts = self.parse("cmd:`./p prod`, cmd:`x``y`", "branch:dev")
+        self.assertEqual([e for e in facts.prod if e[0] == "cmd"], [("cmd", "./p prod"), ("cmd", "x``y")])
+
+    def test_a3_a_nonprod_cmd_is_ignored_and_other_nonprod_entries_still_parse(self):
+        facts = self.parse("branch:main", "branch:dev, cmd:`./scripts/deploy dev`, cmd:./scripts/other, dir:infra/dev")
+        self.assertEqual(facts.nonprod, [("branch", "dev"), ("dir", "infra/dev")])
+
+    def test_a3_a_nonprod_entry_that_is_not_in_the_grammar_still_raises(self):
+        for nonprod in ("repo:x", "branch:dev, cmd:", "branch:a b", "cmd:`unclosed"):
+            with self.subTest(nonprod=nonprod), self.assertRaises(approvals.Prod):
+                self.parse("branch:main", nonprod)
 
     def test_both_match_is_prod(self):
         facts = self.parse("branch:main", "branch:main, branch:*")
@@ -958,6 +990,28 @@ class CmdEntryTests(ProjectFixture):
         for command in ("bash -x scripts/promote prod", "sh -e ./scripts/promote prod"):
             with self.subTest(command=command):
                 self.assertEqual(self.gate_says(command), "ask")
+
+
+class OwnerNotesReplayTests(ProjectFixture):
+    """T-125-1 A5: a facts file with the owner's notes (made-up project names) still gates a pinned merge."""
+
+    NOTED = ("- Approvals: prod-only (owner, 2026-12-04, epic #295 session)\n"
+             "- Prod targets: branch:main, tag:*, dir:infra/prod, workspace:prod, cmd:gcloud run deploy web --project=acme-prod, "
+             "cmd:./scripts/promote prod\n"
+             "- Non-prod targets: branch:dev, branch:*, dir:infra/dev, workspace:dev, cmd:`gcloud run deploy web --project=acme-dev`\n")
+
+    def test_a5_a_pinned_merge_into_dev_is_allowed_and_into_main_still_asks(self):
+        self.write_facts(self.NOTED)
+        self.set_view(pr_view(baseRefName="dev"))
+        self.assertEqual(self.approvals_says(MERGE), "allow")
+        self.set_view(pr_view(baseRefName="main"))
+        self.assertIsNone(self.approvals_says(MERGE))
+        self.assertEqual(self.gate_says(MERGE), "ask")
+
+    def test_a5_the_unquoted_prod_cmd_entry_still_asks(self):
+        self.write_facts(self.NOTED)
+        self.assertEqual(self.gate_says("./scripts/promote prod"), "ask")  # only the cmd entry gates this command
+        self.assertIsNone(self.gate_says("./scripts/promote dev"))
 
 
 class ExpansionAfterTheHookTests(ProjectFixture):
