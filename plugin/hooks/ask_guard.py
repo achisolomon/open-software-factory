@@ -21,9 +21,15 @@ _FORMS = _STEMS + tuple(stem[:-1] + "ing" for stem in _STEMS if stem.endswith("e
 OWNER_WORDS = re.compile(r"\b(?:" + "|".join(_FORMS) + r")(?:s|es|d|ed|ing)?\b|\$", re.I)
 TAG_PADDING = " \t\r\n*_\"'"
 HEADER_LIMIT = 80
+ACCEPTED_TAGS_TEXT = (
+    "Accepted tags (exactly one of): " + " ".join(OWNER_TAGS) + ". "
+    "Example: \"" + OWNER_TAGS[0] + " Should the export include archived rows?\" "
+)
 REASON = (
     "Blocked: the question '{header}' has a recommended option and no owner tag. "
     "If this touches a requirement, prod, a gate, cost, contact or deletion, re-ask with the tag instead. "
+    "Put the tag first in the question text. " + ACCEPTED_TAGS_TEXT +
+    "Do not combine tags or add a prefix such as 'owner:'. "
     "Otherwise pick the recommended option, write it to `decisions.md` with `by: team-lead (recommended)`, "
     "and put it in the next status."
 )
