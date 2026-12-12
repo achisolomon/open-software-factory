@@ -53,6 +53,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+import approvals  # noqa: E402
 import overlay  # noqa: E402
 from retro_labels import classify, shape  # noqa: E402
 
@@ -149,8 +150,6 @@ APPROVED_FILE = "business-checks-approved.json"
 CHECKS_HEADER = re.compile(r"- Business checks:\s*$")
 CHECK_LINE = re.compile(r"\s+-\s+([^:`]+?):\s*`([^`]+)`\s*$")
 FACT_LINE = re.compile(r"- (Approvals|Prod targets|Non-prod targets):\s*(.*)$")
-TARGET_KINDS = ("branch", "tag", "dir", "workspace")
-COMMA_OUTSIDE_TICKS = re.compile(r",(?=(?:[^`]*`[^`]*`)*[^`]*$)")
 MAX_CHECKS = 10
 CHECK_TIMEOUT = 120
 NAME_MAX = 80
@@ -1085,11 +1084,14 @@ def role_inputs(project, since, until, roles=None):
     return {role: metrics for role, metrics in read.items() if metrics is not None}
 
 
-def target_valid(entry, prod_line):
-    kind, _, value = entry.strip().partition(":")
-    if kind == "cmd":
-        return prod_line and bool(re.fullmatch(r"`[^`]+`", value.strip()))
-    return kind in TARGET_KINDS and bool(value.strip())
+def targets_valid(value, prod_line):
+    """True when every entry of a targets line is in the gate's grammar (approvals.parse_entry, one grammar)."""
+    try:
+        for entry in approvals.split_entries(value):
+            approvals.parse_entry(entry, prod_line)
+    except approvals.Prod:
+        return False
+    return True
 
 
 def facts_valid(text):
@@ -1100,9 +1102,9 @@ def facts_valid(text):
             continue
         key, value = m.groups()
         if key == "Approvals":
-            ok = value.strip() in ("prod-only", "all")
+            ok = value.strip() == "all" or approvals.approvals_value_ok(value.strip())
         else:
-            ok = all(target_valid(e, key == "Prod targets") for e in COMMA_OUTSIDE_TICKS.split(value))
+            ok = targets_valid(value, key == "Prod targets")
         if not ok:
             return False
     return True
