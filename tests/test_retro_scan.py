@@ -354,6 +354,49 @@ class MeasureTests(unittest.TestCase):
         self.f.session(r, [bash("a", "git push origin feature/x", NOW - 100, r)])
         self.assertEqual(self.measure()["ask_hits"], {"git push*": 1})
 
+    def prompts(self, *rows, raw=()):
+        (self.f.state / "attention").mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps(r) for r in rows] + list(raw)
+        (self.f.state / "attention" / "prompts.jsonl").write_text("\n".join(lines) + "\n")
+
+    def prompt(self, decision, shape="git commit", age=100, cwd=None):
+        return {"ts": iso(NOW - age), "cwd": cwd or self.repo, "decision": decision, "shape": shape}
+
+    def test_prompts_log_sets_headline_and_cos_approved(self):
+        self.prompts(self.prompt("owner"), self.prompt("owner", "gh api POST"), self.prompt("owner"),
+                     self.prompt("cos-allow"), raw=["not json", "[1]", '{"ts": "x"}'])
+        m = self.measure()
+        h = m["headline"]
+        self.assertEqual((h["approval_prompts"], h["cos_approved"], h["approval_source"]), (3, 1, "prompts-log"))
+        self.assertEqual(h["owner_shapes"], {"git commit": 2, "gh api POST": 1})
+        self.assertEqual(m["scorecard"]["approval_prompts"], {"value": 3})
+
+    def test_prompts_log_ignores_other_window_and_other_project(self):
+        other = str(self.f.base / "work" / "notes")
+        self.prompts(self.prompt("owner", age=7200), self.prompt("owner", cwd=other),
+                     self.prompt("owner", cwd=str(self.f.repo / "sub" / "dir")))
+        h = self.measure()["headline"]
+        self.assertEqual((h["approval_prompts"], h["approval_source"]), (1, "prompts-log"))
+
+    def test_prompts_log_ignores_rows_newer_than_until(self):
+        # retro-scan's window ends at the time it runs; these two rows are dated after it
+        self.prompts(self.prompt("owner", age=2000), self.prompt("owner", age=-3600),
+                     self.prompt("cos-allow", age=-3600))
+        h = self.measure()["headline"]
+        self.assertEqual((h["approval_prompts"], h["cos_approved"]), (1, 0))
+
+    def test_without_prompt_rows_the_ask_rules_count(self):
+        self.f.state.mkdir(parents=True)
+        (self.f.state / "settings.json").write_text(json.dumps({"permissions": {"ask": ["Bash(git push:*)"]}}))
+        r = self.repo
+        self.f.session(r, [bash("a", "git push origin x", NOW - 100, r)])
+        for rows in ((), (self.prompt("owner", age=7200),)):
+            self.prompts(*rows, raw=["bad"])
+            h = self.measure()["headline"]
+            self.assertEqual((h["approval_prompts"], h["cos_approved"], h["approval_source"]), (1, 0, "ask-rules"))
+        (self.f.state / "attention" / "prompts.jsonl").unlink()
+        self.assertEqual(self.measure()["headline"]["approval_source"], "ask-rules")
+
     def test_github_metrics_from_gh(self):
         bin_dir = self.f.base / "bin"
         bin_dir.mkdir()
@@ -702,6 +745,8 @@ HOOK_MESSAGES = {  # one real message form per row of HOOK_SLUGS, made-up names
     "reply-check": "Stop hook error: Software Factory reply check:\n- Status line missing.\nFix your reply.",
     "ask-no-owner-tag": "PreToolUse:AskUserQuestion hook error: Blocked: the question 'Pick a db' has a recommended "
                         "option and no owner tag.",
+    "question-no-owner-tag": "Stop hook error: Blocked: your last message ends with a question that has no owner tag. "
+                             "Otherwise decide it yourself.",
     "no-wait": "PreToolUse:Bash hook error: Software Factory: this command blocks your turn (sleep 90). "
                "Do not wait in the foreground.",
     "gate-gh-only": "PreToolUse:Bash hook error: Software Factory gate: this agent may run only `gh` from the shell.",

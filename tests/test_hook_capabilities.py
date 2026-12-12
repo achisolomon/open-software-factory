@@ -39,6 +39,9 @@ ALLOWLIST = {
     ("retro_session.py", "subprocess"),
     ("scratch.py", "subprocess"),
     ("worktree_safety.py", "subprocess"),
+    # T-COS-1 (security reviewed): subprocess runs git (5 s timeout) and gate.py/approvals.py; urllib is urllib.parse only
+    ("cos_approve.py", "subprocess"),
+    ("cos_approve.py", "urllib"),
 }
 HOOK_COMMAND = re.compile(r'python3 "\$\{CLAUDE_PLUGIN_ROOT\}/hooks/([a-z_]+\.py)"( [a-z][a-z-]*)?')
 FRONTMATTER_HOOKS = re.compile(r"^hooks:", re.MULTILINE)
