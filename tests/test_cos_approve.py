@@ -140,6 +140,20 @@ class CosApproveTests(CosApproveBase):
                             "gh pr update-branch 7 -R acme/app", "gh -R acme/app pr update-branch 7"),
                            "approvals-unproven")
 
+    def test_t126_5_pre_hook_allows_is_true_only_for_an_allow(self):
+        self.allows.stop()
+        self.addCleanup(self.allows.start)  # setUp's cleanup stops it once more
+        for output, expected in (("", False), ("ask", False), ("error", False), ("deny", False), ("allow", True)):
+            with self.subTest(output=output), mock.patch.object(cos_approve, "pre_hook_output", return_value=output):
+                self.assertIs(cos_approve.pre_hook_allows("approvals.py", {}, {}), expected)
+
+    def test_t126_5_silent_approvals_leaves_a_pinned_command_unproven(self):
+        self.allows.stop()
+        self.addCleanup(self.allows.start)  # setUp's cleanup stops it once more
+        with mock.patch.object(cos_approve, "pre_hook_output", return_value=""):
+            self.assertIsNone(self.decide("gh run rerun 12345 -R acme/app"))
+        self.assertEqual(self.last_log()["reason"], "approvals-unproven")
+
     def test_t126_5_an_empty_permission_decision_is_a_failure_not_silence(self):
         done = subprocess.CompletedProcess([], 0, stdout='{"hookSpecificOutput": {"permissionDecision": ""}}')
         with mock.patch.object(cos_approve.subprocess, "run", return_value=done):
