@@ -544,11 +544,36 @@ def meeting_agent_command(root, meeting, kind, prompt, settings, role=None, scan
     return [*common, "--agent", "software-factory:retro", "--model", settings["lead_model"], *denied, "--allowedTools", *allowed]
 
 
-def private_call(log, start):
+ROLE_NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
+
+
+def remove_own_memory_chain(folder, role):
+    """Claude Code makes an empty .claude/agent-memory/software-factory-<role>/ chain in the working folder when it
+    starts an agent with `memory: project`. Remove exactly that chain (rmdir only, bottom-up) and return True. Return
+    False and remove nothing for anything else: another role, no role, a link in the chain, any extra entry or a file
+    in the memory folder."""
+    if not role or not ROLE_NAME.fullmatch(role):
+        return False
+    memory = Path(folder) / ".claude" / "agent-memory" / f"software-factory-{role}"
+    chain = (memory, memory.parent, memory.parent.parent)
+    try:
+        if not all(stat.S_ISDIR(os.lstat(p).st_mode) for p in chain):  # lstat: a link is not a directory here
+            return False
+        if os.listdir(memory) or os.listdir(memory.parent) != [memory.name] or os.listdir(memory.parent.parent) != ["agent-memory"]:
+            return False
+        for p in chain:
+            os.rmdir(p)
+    except OSError:
+        return False
+    return True
+
+
+def private_call(log, start, role=None):
     """(word, result) of start(folder) run in a fresh private working folder (S-1). word is None when the call ran clean,
     else a fixed failure word and result is None: cwd-planted (nothing started), cwd-planted-after (a settings, memory
     or MCP file appeared during the call, so its output is not used) or cwd-not-empty. A timeout or OSError from start
-    goes to the caller; the folder is removed first."""
+    goes to the caller; the folder is removed first. role is the role the call runs (None for a call with no role): only
+    that role's own empty agent-memory chain, made by Claude Code itself, is allowed after the call."""
     overlay, home = safe_overlay(), Path.home()
     try:
         with overlay.headless_folder() as folder:
@@ -556,8 +581,12 @@ def private_call(log, start):
                 log_line(log, "headless start refused: cwd-planted")
                 return "cwd-planted", None
             result = start(folder)
-            if overlay.planted(folder, home):
+            found = overlay.planted(folder, home)
+            if found and remove_own_memory_chain(folder, role):
+                found = overlay.planted(folder, home)
+            if found:
                 log_line(log, "headless run failed: cwd-planted-after")
+                log_line(log, f"headless planted names: {' '.join(found)}")  # fixed words from PLANTED_NAMES only
                 return "cwd-planted-after", None
             return None, result
     except overlay.HeadlessFolderError:
@@ -565,13 +594,14 @@ def private_call(log, start):
         return "cwd-not-empty", None
 
 
-def call_model(argv, timeout, output_cap, log):
+def call_model(argv, timeout, output_cap, log, role=None):
     """(exit code, stdout) of one meeting call, or (None, word) for "timeout" or "error" (also for a refused folder: the
-    reason is in the log). The model's text is returned to the caller and never logged (it is untrusted)."""
+    reason is in the log). The model's text is returned to the caller and never logged (it is untrusted). role is the
+    role of a role call, passed explicitly, never read from argv."""
     try:
         word, run = private_call(log, lambda cwd: subprocess.run(
             argv, capture_output=True, text=True, cwd=str(cwd), timeout=max(1, timeout), env=agent_env(cwd, output_cap),
-            stdin=subprocess.DEVNULL))  # an open pipe costs a 3 s wait per call
+            stdin=subprocess.DEVNULL), role)  # an open pipe costs a 3 s wait per call
     except subprocess.TimeoutExpired:
         return None, "timeout"
     except OSError:
@@ -652,7 +682,7 @@ def hold_meeting(root, state, day, scans, settings, log, mod):
             mod.reject(meeting, role, "timeout")
             continue
         code, out = call_model(meeting_agent_command(root, meeting, "role", role_prompt(meeting, role), settings, role=role),
-                               left(ROLE_TIMEOUT, LEAD_TIMEOUT), ROLE_OUTPUT_TOKENS, log)
+                               left(ROLE_TIMEOUT, LEAD_TIMEOUT), ROLE_OUTPUT_TOKENS, log, role)
         if code is None:  # out is the fixed word "timeout" or "error"
             mod.reject(meeting, role, out)
         elif code:
