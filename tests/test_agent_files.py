@@ -183,11 +183,14 @@ class TeamLeadStatusLines(unittest.TestCase):
     def test_newer_installed_plugin_gets_a_reload_line_without_being_asked(self):
         lead = text("agents/team-lead.md")
         self.assertIn(
-            "If the context shows a newer installed plugin than the one loaded, post once, unasked: "
+            "At each status, compare the version in `${CLAUDE_PLUGIN_ROOT}/.claude-plugin/plugin.json` "
+            "with the `version` of `software-factory@software-factory-marketplace` in "
+            "`~/.claude/plugins/installed_plugins.json`. If the installed one is newer, post once, unasked: "
             "`Plugin <new> installed. Safe to reload: yes|no (<why>). Handover needed: yes|no.`",
             lead,
         )
         self.assertIn("Safe means no `## In flight` row is running and no Background process is needed.", lead)
+        self.assertIn("Handover needed is yes when a `## In flight` row or a Background process is running, else no.", lead)
 
 
 if __name__ == "__main__":
