@@ -180,6 +180,15 @@ class TeamLeadStatusLines(unittest.TestCase):
         self.assertIn("When the owner has nothing to do, say so (\"nothing until <milestone>\").", lead)
         self.assertIn("If asked whether there are manual steps, start the answer with yes or no.", lead)
 
+    def test_newer_installed_plugin_gets_a_reload_line_without_being_asked(self):
+        lead = text("agents/team-lead.md")
+        self.assertIn(
+            "If the context shows a newer installed plugin than the one loaded, post once, unasked: "
+            "`Plugin <new> installed. Safe to reload: yes|no (<why>). Handover needed: yes|no.`",
+            lead,
+        )
+        self.assertIn("Safe means no `## In flight` row is running and no Background process is needed.", lead)
+
 
 if __name__ == "__main__":
     unittest.main()
