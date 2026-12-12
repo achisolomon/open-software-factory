@@ -2,6 +2,16 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.12.5 (2026-12-12)
+
+The approvals gate reads the project facts the way owners write them, and the Team Lead tells you your next step and when to reload. Update soon.
+
+**What to do:** nothing is required. A facts line like `Approvals: prod-only (owner, date, note)` now works as written.
+
+- **Facts with notes are read.** `Approvals: prod-only` may carry one note in parentheses (printable characters only). A Prod `cmd:` entry may be plain or in backticks. A `cmd:` entry under Non-prod targets is ignored. Anything else still counts as prod, so a pinned merge into a non-prod branch is allowed again instead of asking every time, and a merge into `main` still asks. The retro scan reads the facts with the same grammar.
+- **Status ends with your next step.** Every Team Lead status ends with a line `For you: <the step, or "nothing"> | next milestone: <what> by ~HH:MM`. When you ask whether there are manual steps, the answer starts with yes or no.
+- **Reload line.** When `installed_plugins.json` shows a newer plugin than the one loaded, the Team Lead posts one line: `Plugin <new> installed. Safe to reload: yes|no (<why>). Handover needed: yes|no.`
+
 ## 0.12.3 (2026-12-11)
 
 The Chief of Staff answers routine permission dialogs, and the Team Lead stops asking you what it can decide. Update soon.
