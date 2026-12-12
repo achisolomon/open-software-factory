@@ -2,6 +2,16 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.12.6 (2026-12-12)
+
+The daily retro meeting calls run again, and the Chief of Staff can rerun CI and update your PR branch. Update soon.
+
+**What to do:** nothing is required. If a workflow of yours deploys on `pull_request` or `merge_group` events, list it as a Prod target in the project facts as `dir:.github/workflows/<caller>.yml`, so its reruns still ask you.
+
+- **Retro meeting role calls work.** A role call no longer fails with `cwd-planted-after` because Claude Code made its own empty `.claude/agent-memory/software-factory-<role>/` folders for the called role. Those empty folders are removed, then the planted-file check runs as before.
+- **CI reruns and branch updates.** The Chief of Staff approves `gh run rerun <id> [--failed] -R <origin>` only for a run proven to be CI: a `pull_request` or `merge_group` event, in your own repo, on a non-prod head, from a workflow that is not a Prod dir. It approves `gh pr update-branch <n> -R <origin>` only for your own non-prod PR head. Anything else still asks.
+- **Clearer question refusals.** When the question guard refuses a reply, the message now names the accepted owner tags.
+
 ## 0.12.5 (2026-12-12)
 
 The approvals gate reads the project facts the way owners write them, and the Team Lead tells you your next step and when to reload. Update soon.

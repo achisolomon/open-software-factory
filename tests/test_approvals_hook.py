@@ -52,6 +52,7 @@ if [ "$1" = "api" ]; then
       [ -n "$FAKE_GH_CONTENTS_FAIL" ] && exit 1
       [ -n "$FAKE_GH_CONTENTS_SLEEP" ] && exec sleep "$FAKE_GH_CONTENTS_SLEEP"
       cat "$FAKE_GH_FACTS"; exit 0;;
+    *actions/runs/*) cat "$FAKE_GH_RUN"; exit 0;;
     *)
       [ -n "$FAKE_GH_DEFAULT_FAIL" ] && exit 1
       cat "$FAKE_GH_DEFAULT"; exit 0;;
@@ -74,6 +75,14 @@ def pr_view(**changes):
             "files": [{"path": "src/app.py"}], "changedFiles": 1}
     view.update(changes)
     return view
+
+
+def run_info(**changes):
+    """The GitHub REST view of one workflow run (made-up names)."""
+    info = {"event": "pull_request", "head_branch": "feature/x", "path": ".github/workflows/ci.yml@refs/pull/7/merge",
+            "head_repository": {"full_name": "o/r"}}
+    info.update(changes)
+    return info
 
 
 def decision_of(result):
@@ -207,7 +216,8 @@ class ProjectFixture(unittest.TestCase):
         cls.facts_file, cls.default_file = cls.base / "facts.md", cls.base / "default.txt"
         cls.env = {**os.environ, **BLANK_ENV, "PATH": f"{cls.bin}{os.pathsep}{os.environ['PATH']}",
                    "CLAUDE_PROJECT_DIR": str(cls.project), "FAKE_GH_JSON": str(cls.view_file),
-                   "FAKE_GH_FACTS": str(cls.facts_file), "FAKE_GH_DEFAULT": str(cls.default_file)}
+                   "FAKE_GH_FACTS": str(cls.facts_file), "FAKE_GH_DEFAULT": str(cls.default_file),
+                   "FAKE_GH_RUN": str(cls.base / "run.json")}
 
     @classmethod
     def tearDownClass(cls):
@@ -518,6 +528,78 @@ class ProgramResolutionTests(ProjectFixture):
                         "gh pr close 12 --delete-branch=true", "gh pr close 12 13 -d", "gh pr close 12 -d -R o/other"):
             with self.subTest(command=command):
                 self.assert_prod(command)
+
+
+class PinnedGhTests(ProjectFixture):  # T-126-5: `gh pr update-branch` and `gh run rerun`
+    UPDATE = "gh pr update-branch 12 -R o/r"
+    RERUN = "gh run rerun 99 -R o/r"
+
+    def set_run(self, **changes):
+        (self.base / "run.json").write_text(json.dumps(run_info(**changes)))
+
+    def setUp(self):
+        super().setUp()
+        self.set_run()
+
+    def test_update_branch_is_non_prod_only_for_a_non_prod_own_head(self):
+        self.assert_non_prod(self.UPDATE)
+        self.assert_non_prod("gh pr update-branch 12 --repo=o/r")
+        for label, view in (("develop is protected", pr_view(headRefName="develop")),
+                            ("the prod branch", pr_view(headRefName="main"))):
+            with self.subTest(label=label):
+                self.set_view(view)
+                self.assertIn("update-branch would push to", self.assert_prod(self.UPDATE))
+        self.set_view(pr_view(isCrossRepository=True))
+        self.assertIn("fork", self.assert_prod(self.UPDATE))
+
+    def test_update_branch_needs_a_number_the_own_repo_and_no_other_flag(self):
+        for command in ("gh pr update-branch 12", "gh pr update-branch 12 -R o/other", "gh pr update-branch 12 -R o/r --rebase",
+                        "gh pr update-branch feature -R o/r", "gh pr update-branch ² -R o/r",
+                        "gh pr update-branch 12 13 -R o/r", "gh pr update-branch 12 -R o/r -R o/r",
+                        "gh pr update-branch -R o/r"):
+            with self.subTest(command=command):
+                self.assert_prod(command)
+
+    def test_rerun_is_non_prod_only_for_a_non_prod_ci_run_of_the_own_repo(self):
+        self.assert_non_prod(self.RERUN)
+        self.assert_non_prod("gh run rerun 99 --failed -R o/r")
+        self.set_run(event="merge_group", head_branch="gh-readonly-queue/dev/pr-7-abc", path=".github/workflows/ci.yml")
+        self.assert_non_prod(self.RERUN)
+
+    def test_rerun_of_a_run_that_may_deploy_is_prod(self):
+        for label, changes in (("a push run", {"event": "push"}), ("a release run", {"event": "release"}),
+                               ("a dispatch run", {"event": "workflow_dispatch"}),
+                               ("a prod branch", {"head_branch": "main"}), ("no branch", {"head_branch": None}),
+                               ("a fork", {"head_repository": {"full_name": "x/r"}}),
+                               ("no head repo", {"head_repository": None}),
+                               ("a prod dir workflow", {"path": "infra/prod/ci.yml"}), ("no path", {"path": ""})):
+            with self.subTest(label=label):
+                self.write_facts(f"- Approvals: prod-only\n- Prod targets: {DEFAULT_PROD}, dir:.github/workflows/deploy\n"
+                                 f"- Non-prod targets: {DEFAULT_NONPROD}\n")
+                self.set_run(**changes)
+                self.assert_prod(self.RERUN)
+        self.write_facts(f"- Approvals: prod-only\n- Prod targets: {DEFAULT_PROD}, dir:.github/workflows/deploy\n"
+                         f"- Non-prod targets: {DEFAULT_NONPROD}\n")
+        self.set_run(path=".github/workflows/deploy/prod.yml@refs/pull/7/merge")
+        self.assertIn("prod dir", self.assert_prod(self.RERUN))
+
+    def test_rerun_needs_a_number_the_own_repo_and_no_other_flag(self):
+        for command in ("gh run rerun 99", "gh run rerun 99 -R o/other", "gh run rerun 99 -R x/r",
+                        "gh run rerun 99 --job 5 -R o/r", "gh run rerun 99 --debug -R o/r", "gh run rerun -R o/r",
+                        "gh run rerun latest -R o/r", "gh run rerun ٧ -R o/r", "gh run rerun 99 -R o/r -R o/r"):
+            with self.subTest(command=command):
+                self.assert_prod(command)
+
+    def test_rerun_with_a_failing_run_lookup_or_a_subagent_is_prod(self):
+        self.assert_prod(self.RERUN, env={"FAKE_GH_FAIL": "1"})
+        self.assert_prod(self.RERUN, payload={"agent_id": "a1"})
+        self.assert_prod(self.UPDATE, payload={"agent_id": "a1"})
+
+    def test_the_hook_prints_allow_only_for_the_proven_shapes(self):
+        self.assertEqual(self.approvals_says(self.RERUN), "allow")
+        self.assertEqual(self.approvals_says(self.UPDATE), "allow")
+        self.set_run(event="push")
+        self.assertIsNone(self.approvals_says(self.RERUN))
 
 
 class FactsTrustTests(ProjectFixture):

@@ -42,6 +42,7 @@ MERGE_VALUE_FLAGS = {"-b", "--body", "-t", "--subject", "-F", "--body-file", "-A
                      "--match-head-commit", "-R", "--repo"}
 MERGE_BOOL_FLAGS = {"-m", "-s", "-r", "-d", "--merge", "--squash", "--rebase", "--delete-branch"}
 VIEW_FIELDS = "baseRefName,url,isDraft,statusCheckRollup,headRefName,headRefOid,isCrossRepository,files,changedFiles"
+RERUN_EVENTS = {"pull_request", "merge_group"}  # CI runs; a push, release or dispatch run may deploy
 GOOD_CONCLUSIONS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 MAX_CHANGED_FILES = 100  # the gh listing limit: a longer list cannot be checked
 GUARDED_PREFIXES = (".github/", ".claude/")  # CI config, issue and PR templates, CODEOWNERS and agent settings
@@ -409,16 +410,86 @@ def parse_close(args):
     return selector, repo
 
 
-def close_verdict(args, tool, cwd, env, working, root, deadline):
-    """Owner decision 2026-12-11: `gh pr close <PR> -d` may go when the PR head branch is non-prod."""
-    selector, repo = parse_close(args)
-    view, view_url = view_own_pr(selector, repo, "url,headRefName,isCrossRepository", tool, cwd, env, root, deadline)
+def non_prod_head(view, view_url, what, tool, cwd, env, working, deadline):
+    """The PR head branch of view, which must be a non-prod branch (never a shared or protected one)."""
     default, facts = all_facts(tool, view_url.group(1), working, cwd, env, deadline)
     head_name = str(view.get("headRefName") or "")
     if (not head_name or gate_module().PROTECTED_BRANCH.fullmatch(head_name)
             or not branch_non_prod(head_name, default, facts)):
-        raise Prod("-d would delete a shared, prod or unlisted branch")
+        raise Prod(f"{what} a shared, prod or unlisted branch")
+    return head_name
+
+
+def close_verdict(args, tool, cwd, env, working, root, deadline):
+    """Owner decision 2026-12-11: `gh pr close <PR> -d` may go when the PR head branch is non-prod."""
+    selector, repo = parse_close(args)
+    view, view_url = view_own_pr(selector, repo, "url,headRefName,isCrossRepository", tool, cwd, env, root, deadline)
+    head_name = non_prod_head(view, view_url, "-d would delete", tool, cwd, env, working, deadline)
     return f"close, deleting the non-prod head `{head_name}`"
+
+
+def parse_pinned(args, bool_flags=()):
+    """(number, -R value) from the words after `gh pr update-branch` or `gh run rerun`: one number, exactly one -R
+    (or --repo), and only the bool flags named. Anything else fails closed."""
+    number, repo, i = None, None, 0
+    while i < len(args):
+        arg = args[i]
+        name, equals, inline = arg.partition("=") if arg.startswith("--") else (arg, "", "")
+        if name in ("-R", "--repo"):
+            if not equals:
+                i += 1
+                inline = args[i] if i < len(args) else ""
+            if repo or not inline:
+                raise Prod(f"{name} is repeated or empty")
+            repo = inline
+        elif arg in bool_flags:
+            pass
+        elif arg.startswith("-"):
+            raise Prod(f"the flag `{arg}` is not on the allowed list")
+        elif number is not None:
+            raise Prod("more than one number")
+        else:
+            number = arg
+        i += 1
+    if not repo:
+        raise Prod("no -R <origin>")
+    if not re.fullmatch(r"[0-9]+", number or ""):
+        raise Prod("the selector is not a number")
+    return number, repo
+
+
+def update_branch_verdict(args, tool, cwd, env, working, root, deadline):
+    """`gh pr update-branch <number> -R <origin>` merges the base into the PR head: the head must be non-prod."""
+    number, repo = parse_pinned(args)
+    view, view_url = view_own_pr(number, repo, "url,headRefName,isCrossRepository", tool, cwd, env, root, deadline)
+    head_name = non_prod_head(view, view_url, "update-branch would push to", tool, cwd, env, working, deadline)
+    return f"update-branch of the non-prod head `{head_name}`"
+
+
+def rerun_verdict(args, tool, cwd, env, working, root, deadline):
+    """`gh run rerun <id> [--failed] -R <origin>` reruns the commit and inputs of the original run, so only a CI run
+    goes: a pull_request or merge_group run of the own repo, on a non-prod branch, of a workflow no prod dir covers.
+    For a merge-queue run the branch check proves nothing (its branch name is not the base it merges into): the event
+    check and the prod `dir:` entries for deploying workflows are the controls."""
+    run_id, repo = parse_pinned(args, ("--failed",))
+    gate = gate_module()
+    origin = origin_slug(root, env, deadline)
+    if gate.repo_slug(repo) != origin:
+        raise Prod("the run is in another repo")
+    check_gh_transport(tool, root, cwd, env, deadline)
+    run_info = json.loads(github_api(tool, [f"repos/{origin}/actions/runs/{run_id}"], cwd, env, deadline))
+    if run_info.get("event") not in RERUN_EVENTS:
+        raise Prod(f"the run event `{run_info.get('event')}` is not a pull_request or merge_group run")
+    if gate.repo_slug(str((run_info.get("head_repository") or {}).get("full_name"))) != origin:
+        raise Prod("the run comes from a fork")
+    default, facts = all_facts(tool, origin, working, cwd, env, deadline)
+    branch = str(run_info.get("head_branch") or "")
+    if not branch or not branch_non_prod(branch, default, facts):
+        raise Prod(f"the run branch `{branch}` is not listed as a non-prod branch (or is also prod)")
+    path = str(run_info.get("path") or "").partition("@")[0]  # a PR run may carry an @ref suffix
+    if not path or any(entry_matches("dir", d, path) for f in facts for k, d in f.prod if k == "dir"):
+        raise Prod(f"the workflow `{path}` is unknown or covered by a prod dir")
+    return f"rerun of a non-prod CI run on `{branch}`"
 
 
 def merge_verdict(args, tool, cwd, env, working, root, deadline):
@@ -604,12 +675,18 @@ def apply_check(words, args, tool, cwd, env, working, root, deadline):
     return f"apply in `{folder}`, a non-prod folder"
 
 
+GH_VERDICTS = {("gh", "pr", "close"): close_verdict, ("gh", "pr", "update-branch"): update_branch_verdict,
+               ("gh", "run", "rerun"): rerun_verdict}  # `gh pr merge` is the default verdict
+
+
 def prove_non_prod(words, cwd, env, payload):
     if payload.get("agent_id"):
         raise Prod("only the main session gets an allow")
     args = apply_args(words)
-    if args is None and words[:3] not in (["gh", "pr", "merge"], ["gh", "pr", "close"]):
-        raise Prod("only `gh pr merge`, `gh pr close -d` and a non-prod `terraform apply` get an allow in this version")
+    shape = tuple(words[:3])
+    if args is None and shape not in GH_VERDICTS and shape != ("gh", "pr", "merge"):
+        raise Prod("only `gh pr merge`, `gh pr close -d`, a pinned `gh pr update-branch` or `gh run rerun` and a "
+                   "non-prod `terraform apply` get an allow in this version")
     if env.get("GH_REPO") or env.get("GH_HOST"):
         raise Prod("the environment redirects gh")
     if args is not None and any(k.startswith("TF_") and v for k, v in env.items()):
@@ -620,7 +697,7 @@ def prove_non_prod(words, cwd, env, payload):
     working = read_working_facts(root)
     if args is not None:
         return apply_check(words, args, tool, cwd, env, working, root, deadline)
-    verdict = close_verdict if words[:3] == ["gh", "pr", "close"] else merge_verdict
+    verdict = GH_VERDICTS.get(shape, merge_verdict)
     return verdict(words[3:], tool, cwd, env, working, root, deadline)
 
 

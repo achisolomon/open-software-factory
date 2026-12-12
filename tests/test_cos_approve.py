@@ -64,6 +64,9 @@ class CosApproveBase(unittest.TestCase):
         self.pre = mock.patch.object(cos_approve, "pre_hook_says_no", return_value=False)
         self.pre_mock = self.pre.start()
         self.addCleanup(self.pre.stop)
+        self.allows = mock.patch.object(cos_approve, "pre_hook_allows", return_value=True)
+        self.allows_mock = self.allows.start()
+        self.addCleanup(self.allows.stop)
 
     def request(self, command, tool="Bash", cwd=None, sandbox_off=False, **extra):
         tool_input = {"command": command}
@@ -126,8 +129,63 @@ class CosApproveTests(CosApproveBase):
                             "git clean -fd", "git remote add x y", "git config user.name x", "git -c core.x=1 status",
                             "git -C docs -c core.x=1 status", "git"), "not-in-class")
 
-    def test_m2_run_rerun_is_out_of_the_class(self):
-        self.assert_silent(("gh run rerun 12345", "gh run rerun 12345 --failed"), "not-in-class")
+    def test_t126_5_run_view_list_watch_and_a_pinned_proven_rerun_are_allowed(self):
+        self.assert_allowed(("gh run view 12345", "gh run list", "gh run watch 12345", "gh run rerun 12345 -R acme/app",
+                             "gh run rerun 12345 --failed -R acme/app", "gh run rerun 12345 --repo=acme/app"))
+        self.allows_mock.assert_called_with("approvals.py", mock.ANY, mock.ANY)
+
+    def test_t126_5_rerun_and_update_branch_ask_when_approvals_gives_no_allow(self):
+        self.allows_mock.return_value = False  # silence or a failure of approvals.py is no proof
+        self.assert_silent(("gh run rerun 12345 -R acme/app", "gh run rerun 12345 --failed -R acme/app",
+                            "gh pr update-branch 7 -R acme/app", "gh -R acme/app pr update-branch 7"),
+                           "approvals-unproven")
+
+    def test_t126_5_pre_hook_allows_is_true_only_for_an_allow(self):
+        self.allows.stop()
+        self.addCleanup(self.allows.start)  # setUp's cleanup stops it once more
+        for output, expected in (("", False), ("ask", False), ("error", False), ("deny", False), ("allow", True)):
+            with self.subTest(output=output), mock.patch.object(cos_approve, "pre_hook_output", return_value=output):
+                self.assertIs(cos_approve.pre_hook_allows("approvals.py", {}, {}), expected)
+
+    def test_t126_5_silent_approvals_leaves_a_pinned_command_unproven(self):
+        self.allows.stop()
+        self.addCleanup(self.allows.start)  # setUp's cleanup stops it once more
+        with mock.patch.object(cos_approve, "pre_hook_output", return_value=""):
+            self.assertIsNone(self.decide("gh run rerun 12345 -R acme/app"))
+        self.assertEqual(self.last_log()["reason"], "approvals-unproven")
+
+    def test_t126_5_an_empty_permission_decision_is_a_failure_not_silence(self):
+        done = subprocess.CompletedProcess([], 0, stdout='{"hookSpecificOutput": {"permissionDecision": ""}}')
+        with mock.patch.object(cos_approve.subprocess, "run", return_value=done):
+            self.assertEqual(cos_approve.pre_hook_output("approvals.py", {}, {}), "error")
+
+    def test_t126_5_rerun_needs_the_number_the_own_repo_and_no_other_flag(self):
+        self.assert_silent(("gh run rerun 12345", "gh run rerun 12345 -R otherorg/app",
+                            "gh run rerun 12345 -R acme/app -R acme/app", "gh run rerun 12345 --job 5 -R acme/app",
+                            "gh run rerun 12345 --debug -R acme/app", "gh run rerun -R acme/app",
+                            "gh run rerun latest -R acme/app", "gh run rerun ٧ -R acme/app"),
+                           "head-branch-unproven")
+        self.allows_mock.assert_not_called()
+
+    def test_t126_5_run_cancel_and_delete_and_workflow_run_still_ask(self):
+        self.assert_silent(("gh run cancel 12345", "gh run delete 12345", "gh workflow run deploy.yml"),
+                           "not-in-class")
+
+    def test_t126_5_run_rerun_chained_gets_silence(self):
+        self.assert_silent(("gh run rerun 1 && ls", "gh run rerun 1 | cat", "gh run rerun $(echo 1)"), "not-plain")
+
+    def test_t126_5_update_branch_with_the_own_repo_pinned_and_proven_is_allowed(self):
+        self.assert_allowed(("gh pr update-branch 7 -R acme/app", "gh pr update-branch 7 --repo github.com/acme/app"))
+
+    def test_t126_5_update_branch_without_a_provable_own_repo_asks(self):
+        self.assert_silent(("gh pr update-branch 7", "gh pr update-branch 7 -R otherorg/app",
+                            "gh pr update-branch 7 -R acme/app --rebase", "gh pr update-branch",
+                            "gh pr update-branch feature-x -R acme/app", "gh pr update-branch ² -R acme/app"),
+                           "head-branch-unproven")
+
+    def test_t126_5_update_branch_chained_gets_silence(self):
+        self.assert_silent(("gh pr update-branch 7 -R acme/app && ls", "gh pr update-branch 7 -R acme/app | cat"),
+                           "not-plain")
 
     def test_a_gate_or_approvals_ask_leaves_the_prompt_to_the_owner(self):
         for name, reason in (("gate.py", "gate-ask"), ("approvals.py", "approvals-ask")):
@@ -547,7 +605,7 @@ class LogTests(CosApproveBase):
     def test_m2_shape_words_outside_the_vocabulary_become_other(self):
         for command, shape in (("gh api -X SECRETNAME repos/a/b", "gh api other"),
                                ("gh release frobnicate-private", "gh release other"),
-                               ("/opt/private-tool/deploy-acme", "other"), ("gh run rerun 1", "gh run other"),
+                               ("/opt/private-tool/deploy-acme", "other"), ("gh run cancel 1", "gh run other"),
                                ("git worktree secret-name", "git worktree other")):
             with self.subTest(command=command):
                 self.decide(command)

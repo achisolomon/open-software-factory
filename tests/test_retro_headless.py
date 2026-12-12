@@ -313,6 +313,60 @@ class PlantedStartTests(HeadlessBase):
         self.assertEqual(self.log_text(), "")
 
 
+class OwnMemoryChainTests(HeadlessBase):
+    """Claude Code makes an empty .claude/agent-memory/software-factory-<role>/ chain for an agent with `memory: project`."""
+
+    def role_call(self, role="architect"):
+        settings = dict(self.daily.MEETING_DEFAULTS)
+        argv = self.daily.meeting_agent_command(PLUGIN, self.meeting, "role", "p", settings, role=role)
+        with mock.patch.object(self.daily.subprocess, "run", side_effect=self.fake_run):
+            return self.daily.call_model(argv, 60, 1000, self.log, role)
+
+    def make_chain(self, cwd, role="architect"):
+        chain = cwd / ".claude" / "agent-memory" / f"software-factory-{role}"
+        chain.mkdir(parents=True)
+        return chain
+
+    def test_the_called_roles_empty_chain_is_removed_and_the_reply_is_kept(self):  # D2: fails before the fix
+        self.during = self.make_chain
+        self.assertEqual(self.role_call(), (0, "SECRET model text"))
+        self.assertEqual(self.log_text(), "")
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_a_file_in_the_memory_folder_still_fails_the_call(self):  # D3
+        self.during = lambda cwd: (self.make_chain(cwd) / "notes.md").write_text("x")
+        self.assertEqual(self.role_call(), (None, "error"))
+        self.assertIn("headless run failed: cwd-planted-after\n", self.log_text())
+        self.assertIn("headless planted names: .claude\n", self.log_text())
+
+    def test_a_link_in_place_of_agent_memory_still_fails_the_call(self):  # D3
+        def link(cwd):
+            (cwd / ".claude").mkdir()
+            (self.base / "elsewhere").mkdir(exist_ok=True)
+            os.symlink(self.base / "elsewhere", cwd / ".claude" / "agent-memory")
+        self.during = link
+        self.assertEqual(self.role_call(), (None, "error"))
+        self.assertIn("cwd-planted-after", self.log_text())
+
+    def test_a_settings_file_next_to_the_chain_still_fails_the_call(self):  # D3
+        def chain_and_settings(cwd):
+            self.make_chain(cwd)
+            (cwd / ".claude" / "settings.json").write_text("{}")
+        self.during = chain_and_settings
+        self.assertEqual(self.role_call(), (None, "error"))
+        self.assertIn("cwd-planted-after", self.log_text())
+
+    def test_another_roles_chain_still_fails_the_call(self):  # D3
+        self.during = lambda cwd: self.make_chain(cwd, "security-engineer")
+        self.assertEqual(self.role_call(), (None, "error"))
+        self.assertIn("cwd-planted-after", self.log_text())
+
+    def test_the_chain_of_a_call_with_no_role_still_fails_the_call(self):  # D3: the lead call
+        self.during = self.make_chain
+        self.assertEqual(self.start("lead"), (None, "error"))
+        self.assertIn("cwd-planted-after", self.log_text())
+
+
 class CleanupTests(HeadlessBase):
     def test_the_folder_is_gone_after_success(self):
         self.start("agent")
