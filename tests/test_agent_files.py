@@ -170,5 +170,16 @@ class ExplorerWiring(unittest.TestCase):
         self.assertIn("any review or exploratory session touching auth", lead)
 
 
+class TeamLeadStatusLines(unittest.TestCase):
+    def test_status_ends_with_for_you_line_and_manual_steps_answer_starts_yes_or_no(self):
+        lead = text("agents/team-lead.md")
+        self.assertIn(
+            "End every status with `For you: <the exact step, or \"nothing\"> | next milestone: <what> by ~HH:MM`.",
+            lead,
+        )
+        self.assertIn("When the owner has nothing to do, say so (\"nothing until <milestone>\").", lead)
+        self.assertIn("If asked whether there are manual steps, start the answer with yes or no.", lead)
+
+
 if __name__ == "__main__":
     unittest.main()
