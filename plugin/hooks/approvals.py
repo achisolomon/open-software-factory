@@ -43,7 +43,7 @@ MERGE_VALUE_FLAGS = {"-b", "--body", "-t", "--subject", "-F", "--body-file", "-A
 MERGE_BOOL_FLAGS = {"-m", "-s", "-r", "-d", "--merge", "--squash", "--rebase", "--delete-branch"}
 VIEW_FIELDS = "baseRefName,url,isDraft,statusCheckRollup,headRefName,headRefOid,isCrossRepository,files,changedFiles"
 RERUN_EVENTS = {"pull_request", "merge_group"}  # CI runs; a push, release or dispatch run may deploy
-GOOD_CONCLUSIONS ={"SUCCESS", "NEUTRAL", "SKIPPED"}
+GOOD_CONCLUSIONS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 MAX_CHANGED_FILES = 100  # the gh listing limit: a longer list cannot be checked
 GUARDED_PREFIXES = (".github/", ".claude/")  # CI config, issue and PR templates, CODEOWNERS and agent settings
 
@@ -468,7 +468,9 @@ def update_branch_verdict(args, tool, cwd, env, working, root, deadline):
 
 def rerun_verdict(args, tool, cwd, env, working, root, deadline):
     """`gh run rerun <id> [--failed] -R <origin>` reruns the commit and inputs of the original run, so only a CI run
-    goes: a pull_request or merge_group run of the own repo, on a non-prod branch, of a workflow no prod dir covers."""
+    goes: a pull_request or merge_group run of the own repo, on a non-prod branch, of a workflow no prod dir covers.
+    For a merge-queue run the branch check proves nothing (its branch name is not the base it merges into): the event
+    check and the prod `dir:` entries for deploying workflows are the controls."""
     run_id, repo = parse_pinned(args, ("--failed",))
     gate = gate_module()
     origin = origin_slug(root, env, deadline)

@@ -140,6 +140,11 @@ class CosApproveTests(CosApproveBase):
                             "gh pr update-branch 7 -R acme/app", "gh -R acme/app pr update-branch 7"),
                            "approvals-unproven")
 
+    def test_t126_5_an_empty_permission_decision_is_a_failure_not_silence(self):
+        done = subprocess.CompletedProcess([], 0, stdout='{"hookSpecificOutput": {"permissionDecision": ""}}')
+        with mock.patch.object(cos_approve.subprocess, "run", return_value=done):
+            self.assertEqual(cos_approve.pre_hook_output("approvals.py", {}, {}), "error")
+
     def test_t126_5_rerun_needs_the_number_the_own_repo_and_no_other_flag(self):
         self.assert_silent(("gh run rerun 12345", "gh run rerun 12345 -R otherorg/app",
                             "gh run rerun 12345 -R acme/app -R acme/app", "gh run rerun 12345 --job 5 -R acme/app",

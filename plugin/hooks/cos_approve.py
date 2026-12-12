@@ -572,7 +572,7 @@ def pre_hook_output(name, payload, env):
             return "error"
         if not done.stdout.strip():
             return ""
-        return str(json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"])
+        return str(json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"]) or "error"
     except Exception:
         return "error"
 
