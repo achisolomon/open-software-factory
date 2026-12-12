@@ -45,6 +45,16 @@ class AskGuardTests(unittest.TestCase):
         self.assertIn("decisions.md", reason)
         self.assertIn("next status", reason)
 
+    def test_reason_lists_every_accepted_tag_with_an_example(self):
+        sys.path.insert(0, str(HOOK.parent))
+        self.addCleanup(sys.path.remove, str(HOOK.parent))
+        from ask_guard import OWNER_TAGS
+        reason = json.loads(self.ask(question()).stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        for tag in OWNER_TAGS:
+            self.assertIn(tag, reason)
+        self.assertIn("Example:", reason)
+        self.assertNotIn("—", reason)
+
     def test_empty_agent_id_is_main_session(self):
         self.assertIn("deny", self.ask(question(), agent_id="").stdout)
 

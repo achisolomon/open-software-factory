@@ -9,12 +9,14 @@ import json
 import os
 import sys
 
-from ask_guard import OWNER_TAGS
+from ask_guard import ACCEPTED_TAGS_TEXT, OWNER_TAGS
 from factory_scope import factory_roots
 
 REASON = (
     "Blocked: your last message ends with a question that has no owner tag. "
-    "If this needs the owner (requirement, prod, gate, cost, contact, delete), re-ask with the tag. "
+    "If this needs the owner (requirement, prod, gate, cost, contact, delete), re-ask with the tag "
+    "in the final paragraph. " + ACCEPTED_TAGS_TEXT +
+    "Do not combine tags or add a prefix such as 'owner:'. "
     "Otherwise decide it yourself, record it in `decisions.md` with `by: team-lead`, "
     "and report it in the next status."
 )
