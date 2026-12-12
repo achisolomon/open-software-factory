@@ -50,7 +50,7 @@ GIT_SUBS = {"add", "commit", "fetch", "pull", "switch", "checkout", "branch", "t
             "restore", "rm", "mv", "status", "log", "diff", "show", "rev-parse"}
 GIT_SUB_SUBS = {"worktree": {"add", "remove", "prune", "list"}, "stash": {"push", "apply", "list", "show"}}
 GH_SUBS = {"issue", "pr", "label", "project", "api", "search"}
-GH_SUB_SUBS = {"release": {"create", "edit", "view", "list"}, "run": {"view", "list", "watch"}, "repo": {"view"}}
+GH_SUB_SUBS = {"release": {"create", "edit", "view", "list"}, "run": {"view", "list", "watch", "rerun"}, "repo": {"view"}}
 GH_REPO_FLAGS = ("-R", "--repo")
 GH_FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
 API_METHODS = {"GET", "POST", "PATCH", "PUT", "DELETE"}
@@ -524,6 +524,18 @@ def release_assets(args):
     return positional[1:]
 
 
+def update_branch_unpinned(words, root):
+    """True for `gh pr update-branch` unless it is exactly `<digits>` plus a -R/--repo naming the origin of root. The
+    hook reads no PR data, so it cannot prove the head branch is not a prod target (approvals.py proves that for a
+    merge, with network calls); an explicit own repo is the cheap limit. Any other flag (--rebase) fails closed."""
+    rest = without_repo_option(words[1:])
+    if rest[:2] != ["pr", "update-branch"]:
+        return False
+    repos = [gate.repo_slug(r) for r in gate.gh_repo_option(words[1:])]
+    own = gate.origin_slugs(str(root))
+    return not (len(rest) == 3 and rest[2].isdigit() and len(repos) == 1 and repos[0] in own)
+
+
 def gh_reason(words, env, cwd, root):
     """(why a gh command gets no answer or None, the words to run)."""
     if any(env.get(name) for name in GH_HOST_ENV) or any(long_prefix_of(w, ("--hostname",)) for w in words):
@@ -534,7 +546,9 @@ def gh_reason(words, env, cwd, root):
         return "foreign-host", words
     if gate.origin_slugs(str(Path(os.path.realpath(cwd)))) != gate.origin_slugs(str(root)):
         return "outside-project", words
-    inlined = inline_gh_files(words, cwd, root)
+    if update_branch_unpinned(words, root):
+        return "head-branch-unproven", words
+    inlined =inline_gh_files(words, cwd, root)
     return ("file-arg", words) if inlined is None else (None, inlined)
 
 

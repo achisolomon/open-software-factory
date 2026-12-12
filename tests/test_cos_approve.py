@@ -126,8 +126,35 @@ class CosApproveTests(CosApproveBase):
                             "git clean -fd", "git remote add x y", "git config user.name x", "git -c core.x=1 status",
                             "git -C docs -c core.x=1 status", "git"), "not-in-class")
 
-    def test_m2_run_rerun_is_out_of_the_class(self):
-        self.assert_silent(("gh run rerun 12345", "gh run rerun 12345 --failed"), "not-in-class")
+    def test_t126_5_run_view_list_watch_and_rerun_are_allowed(self):
+        self.assert_allowed(("gh run view 12345", "gh run list", "gh run watch 12345", "gh run rerun 12345",
+                             "gh run rerun 12345 --failed", "gh run rerun 12345 -R acme/app"))
+
+    def test_t126_5_run_cancel_and_delete_and_workflow_run_still_ask(self):
+        self.assert_silent(("gh run cancel 12345", "gh run delete 12345", "gh workflow run deploy.yml"),
+                           "not-in-class")
+
+    def test_t126_5_run_rerun_chained_gets_silence(self):
+        self.assert_silent(("gh run rerun 1 && ls", "gh run rerun 1 | cat", "gh run rerun $(echo 1)"), "not-plain")
+
+    def test_t126_5_run_rerun_in_another_owners_repo_asks_through_the_real_gate(self):
+        self.pre.stop()
+        self.addCleanup(self.pre.start)
+        self.assertIsNone(self.decide("gh run rerun 1 -R otherorg/app"))
+        self.assertEqual(self.last_log()["reason"], "gate-ask")
+
+    def test_t126_5_update_branch_with_the_own_repo_pinned_is_allowed(self):
+        self.assert_allowed(("gh pr update-branch 7 -R acme/app", "gh -R acme/app pr update-branch 7",
+                             "gh pr update-branch 7 --repo github.com/acme/app"))
+
+    def test_t126_5_update_branch_without_a_provable_own_repo_asks(self):
+        self.assert_silent(("gh pr update-branch 7", "gh pr update-branch 7 -R otherorg/app",
+                            "gh pr update-branch 7 -R acme/app --rebase", "gh pr update-branch",
+                            "gh pr update-branch feature-x -R acme/app"), "head-branch-unproven")
+
+    def test_t126_5_update_branch_chained_gets_silence(self):
+        self.assert_silent(("gh pr update-branch 7 -R acme/app && ls", "gh pr update-branch 7 -R acme/app | cat"),
+                           "not-plain")
 
     def test_a_gate_or_approvals_ask_leaves_the_prompt_to_the_owner(self):
         for name, reason in (("gate.py", "gate-ask"), ("approvals.py", "approvals-ask")):
@@ -547,7 +574,7 @@ class LogTests(CosApproveBase):
     def test_m2_shape_words_outside_the_vocabulary_become_other(self):
         for command, shape in (("gh api -X SECRETNAME repos/a/b", "gh api other"),
                                ("gh release frobnicate-private", "gh release other"),
-                               ("/opt/private-tool/deploy-acme", "other"), ("gh run rerun 1", "gh run other"),
+                               ("/opt/private-tool/deploy-acme", "other"), ("gh run cancel 1", "gh run other"),
                                ("git worktree secret-name", "git worktree other")):
             with self.subTest(command=command):
                 self.decide(command)
