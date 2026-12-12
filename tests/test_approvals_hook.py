@@ -119,7 +119,8 @@ class FactsGrammarTests(unittest.TestCase):
 
     def test_a1_anything_else_after_prod_only_is_prod(self):
         for value in ("prod-only, mostly", "prod-only-ish", "prod-only(note)", "prod-only (a) (b)", "prod-only (a) b",
-                      "prod-only (open", "prod-only ((a))", "prod-only ()x", "all (prod-only)", "prod-only ("):
+                      "prod-only (open", "prod-only ((a))", "prod-only ()x", "all (prod-only)", "prod-only (",
+                      "prod-only (a b)", "prod-only (a\x0bb)", "prod-only (a\x00b)"):
             with self.subTest(value=value), self.assertRaises(approvals.Prod):
                 self.parse("branch:main", "branch:dev", value)
 
@@ -128,9 +129,13 @@ class FactsGrammarTests(unittest.TestCase):
         self.assertIn(("cmd", "./scripts/promote prod"), facts.prod)
 
     def test_a2_a_prod_cmd_with_a_stray_backtick_is_prod(self):
-        for prod in ("cmd:`./promote prod", "cmd:./promote` prod", "cmd:"):
+        for prod in ("cmd:`./promote prod", "cmd:./promote` prod", "cmd:", "cmd:a`b`c"):
             with self.subTest(prod=prod), self.assertRaises(approvals.Prod):
                 self.parse(prod, "branch:dev")
+
+    def test_m2_a_fully_backticked_prod_cmd_with_inner_backticks_keeps_every_prod_cmd(self):
+        facts = self.parse("cmd:`./p prod`, cmd:`x``y`", "branch:dev")
+        self.assertEqual([e for e in facts.prod if e[0] == "cmd"], [("cmd", "./p prod"), ("cmd", "x``y")])
 
     def test_a3_a_nonprod_cmd_is_ignored_and_other_nonprod_entries_still_parse(self):
         facts = self.parse("branch:main", "branch:dev, cmd:`./scripts/deploy dev`, cmd:./scripts/other, dir:infra/dev")
@@ -991,7 +996,8 @@ class OwnerNotesReplayTests(ProjectFixture):
     """T-125-1 A5: a facts file with the owner's notes (made-up project names) still gates a pinned merge."""
 
     NOTED = ("- Approvals: prod-only (owner, 2026-12-04, epic #295 session)\n"
-             "- Prod targets: branch:main, tag:*, dir:infra/prod, workspace:prod, cmd:gcloud run deploy web --project=acme-prod\n"
+             "- Prod targets: branch:main, tag:*, dir:infra/prod, workspace:prod, cmd:gcloud run deploy web --project=acme-prod, "
+             "cmd:./scripts/promote prod\n"
              "- Non-prod targets: branch:dev, branch:*, dir:infra/dev, workspace:dev, cmd:`gcloud run deploy web --project=acme-dev`\n")
 
     def test_a5_a_pinned_merge_into_dev_is_allowed_and_into_main_still_asks(self):
@@ -1004,7 +1010,8 @@ class OwnerNotesReplayTests(ProjectFixture):
 
     def test_a5_the_unquoted_prod_cmd_entry_still_asks(self):
         self.write_facts(self.NOTED)
-        self.assertEqual(self.gate_says("gcloud run deploy web --project=acme-prod"), "ask")
+        self.assertEqual(self.gate_says("./scripts/promote prod"), "ask")  # only the cmd entry gates this command
+        self.assertIsNone(self.gate_says("./scripts/promote dev"))
 
 
 class ExpansionAfterTheHookTests(ProjectFixture):

@@ -204,6 +204,7 @@ Binding constraints for every agent. Changed only with the user's agreement.
 - Approvals: prod-only | all   (default prod-only)
 - Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*   (init default; add dir:infra/prod, workspace:prod, cmd:`./scripts/promote prod`; kinds: branch, tag, dir, workspace, cmd; entries separated by commas; no prose)
 - Non-prod targets: branch:*   (init default; also dir:infra/dev, workspace:dev; a literal branch:<name> for a confirmed shared non-prod branch)
+A note in one pair of parentheses after `prod-only` is allowed and ignored; a Prod `cmd:` may be plain or backticked; a `cmd:` entry in Non-prod is ignored.
 - Business checks: (optional) one sub-bullet per check: `  - <name>: \`<command>\``
 - Other:
 ```

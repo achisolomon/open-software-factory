@@ -36,8 +36,8 @@ UNTRACKED_TF_FILES = ("*.auto.tfvars", "*.auto.tfvars.json", "*_override.tf", "*
 FACTS_PATH = "docs/architecture/project-facts.md"
 KINDS = {"branch", "tag", "dir", "workspace", "cmd"}
 FACT_LINE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?(Approvals|Prod targets|Non-prod targets):[ \t]*(.*?)[ \t]*$", re.M)
-APPROVALS_VALUE = re.compile(r"prod-only(?:[ \t]+\([^()]*\))?")  # one parenthetical note is the owner's, not a setting
-PR_URL =re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
+APPROVALS_VALUE = re.compile(r"prod-only(?:[ \t]+\(([^()]*)\))?")  # one parenthetical note is the owner's, not a setting
+PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 MERGE_VALUE_FLAGS = {"-b", "--body", "-t", "--subject", "-F", "--body-file", "-A", "--author-email",
                      "--match-head-commit", "-R", "--repo"}
 MERGE_BOOL_FLAGS = {"-m", "-s", "-r", "-d", "--merge", "--squash", "--rebase", "--delete-branch"}
@@ -115,9 +115,9 @@ def parse_entry(entry, allow_cmd):
     if kind == "cmd":
         if not allow_cmd:
             return None  # dropping a non-prod entry can only make a target more prod
-        backticked = value.startswith("`") and value.endswith("`") and len(value) > 1
-        text = value.strip("`").strip() if backticked else value
-        if not text or "`" in text:
+        backticked = value.startswith("`") and value.endswith("`")
+        text = value.strip("`").strip() if backticked else value  # as before: inner backticks of a ticked entry stay
+        if not text or (not backticked and "`" in text):
             raise Prod("a cmd: entry must be a command, in backticks or plain")
         return kind, text
     if re.search(r"\s|`", value):
@@ -125,9 +125,17 @@ def parse_entry(entry, allow_cmd):
     return kind, value
 
 
+def approvals_value_ok(value):
+    """True for `prod-only` alone or with one parenthetical note of printable characters, spaces and tabs.
+    retro-scan reuses this, so both read the line the same way."""
+    match = APPROVALS_VALUE.fullmatch(value)
+    return bool(match) and all(c.isprintable() or c == "\t" for c in match.group(1) or "")
+
+
 def parse_facts(text):
-    """Facts for `Approvals: prod-only`. Raises Prod for prose, an unknown kind, an empty value, a missing or
-    repeated line, or `Approvals: all`."""
+    """Facts for `Approvals: prod-only` (one parenthetical note allowed). Raises Prod for prose, an unknown kind, an
+    empty value, a missing or repeated line, or `Approvals: all`. A Prod `cmd:` entry may be plain or backticked; a
+    Non-prod `cmd:` entry is ignored."""
     lines = {}
     for key, value in FACT_LINE.findall(text):
         if key in lines:
@@ -135,7 +143,7 @@ def parse_facts(text):
         lines[key] = value
     if set(lines) != {"Approvals", "Prod targets", "Non-prod targets"}:
         raise Prod("the facts lack an Approvals, Prod targets or Non-prod targets line")
-    if not APPROVALS_VALUE.fullmatch(lines["Approvals"]):
+    if not approvals_value_ok(lines["Approvals"]):
         raise Prod(f"Approvals is `{lines['Approvals']}`, not prod-only")
     prod = [parse_entry(e, True) for e in split_entries(lines["Prod targets"])]
     nonprod = [parse_entry(e, False) for e in split_entries(lines["Non-prod targets"])]
