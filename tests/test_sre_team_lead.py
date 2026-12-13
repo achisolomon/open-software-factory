@@ -70,7 +70,7 @@ class SreTeamLeadTests(unittest.TestCase):
 
     def test_description_lists_the_sre(self):
         description = self.line_with(self.body.split("---", 2)[1], "description:")
-        self.assertIn("Exploratory QA and SRE agents", description)
+        self.assertIn("Exploratory QA, SRE and DBA agents", description)
 
     def test_dispatch_table_has_exactly_the_six_modes_each_with_trigger_and_model(self):
         rows = table_rows(self.sre)

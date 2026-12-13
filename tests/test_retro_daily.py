@@ -1440,13 +1440,13 @@ class MeetingLauncherTests(unittest.TestCase):
         overlay = mock.Mock()
         overlay.settings.return_value = {"meeting": {"role_model": "bad model!", "max_roles": 99, "lead_model": "opus"}}
         got = self.daily.meeting_settings(overlay)
-        self.assertEqual(got, {"role_model": "haiku", "lead_model": "opus", "max_roles": 12, "enabled": True})
+        self.assertEqual(got, {"role_model": "haiku", "lead_model": "opus", "max_roles": 13, "enabled": True})
         self.assertTrue(self.daily.meeting_settings(None)["enabled"])
 
-    def test_no_max_roles_setting_passes_twelve_to_prepare(self):
+    def test_no_max_roles_setting_passes_thirteen_to_prepare(self):
         overlay = mock.Mock()
         overlay.settings.return_value = {"meeting": {}}
-        self.assertEqual(self.daily.meeting_settings(overlay)["max_roles"], 12)
+        self.assertEqual(self.daily.meeting_settings(overlay)["max_roles"], 13)
 
     def test_the_role_calls_leave_the_lead_call_its_full_timeout(self):
         self.put_scan("alpha", self.factory)

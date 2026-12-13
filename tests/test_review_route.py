@@ -35,7 +35,8 @@ class ReviewRouteTests(unittest.TestCase):
         # The trigger-rule tests pin every soft role to per-task, so they test the rules and not the default roster.
         cls.tmp = tempfile.TemporaryDirectory()
         cls.per_task = str(Path(cls.tmp.name) / "project-facts.md")
-        Path(cls.per_task).write_text("- Team: security=per-epic, ux=per-task, finops=per-task, devops=per-task\n")
+        # dba=off keeps the older rule tests about their own role; DbaRouteTests covers the DBA.
+        Path(cls.per_task).write_text("- Team: security=per-epic, ux=per-task, finops=per-task, devops=per-task, dba=off\n")
 
     @classmethod
     def tearDownClass(cls):
@@ -172,7 +173,7 @@ class ReviewRouteTests(unittest.TestCase):
         out = route_json([{"path": "web/src/components/Card.tsx", "added": ["<div/>"]},
                           {"path": "infra/main.tf", "added": ["x = 1"]}])
         self.assertEqual(out["roster"], {"security": "per-epic", "ux": "per-epic", "finops": "off", "devops": "per-epic",
-                                         "sre": "per-task"})
+                                         "sre": "per-task", "dba": "per-task"})
         self.assertEqual(required(out), {"architect", "test"})
         self.assertEqual(out["reviewers"]["ux"], "epic-end")
         self.assertEqual(out["reviewers"]["devops"], "epic-end")
@@ -384,6 +385,47 @@ class ReviewRouteSreTests(unittest.TestCase):
             self.assertIn(f"security: {path}", out["reasons"])
         out = route_json([{"path": "tests/test_alert_lint.py", "added": ["x"]}], facts=facts)
         self.assertEqual(out["reviewers"]["security"], "optional")
+
+
+class DbaRouteTests(unittest.TestCase):
+    def dba(self, change, facts=os.devnull):
+        return route_json([change], facts=facts)["reviewers"]["dba"]
+
+    def test_schema_paths_and_sql_lines_need_the_dba(self):
+        for change in (
+            {"path": "db/migrations/001_init.sql", "added": ["create table t ();"]},
+            {"path": "prisma/schema.prisma", "added": ["model User {}"]},
+            {"path": "app/models/order.py", "added": ["x = 1"]},
+            {"path": "src/repo.ts", "added": ["await db.query('ALTER TABLE orders ADD COLUMN note TEXT')"]},
+            {"path": "wp-content/plugins/x/install.php", "added": ["dbDelta( $sql );"]},
+            {"path": "inc/report.php", "added": ["$wpdb->query( $sql );"]},
+            {"path": "jobs/cleanup.py", "added": ["cur.execute('DELETE FROM sessions WHERE expired')"]},
+        ):
+            self.assertEqual(self.dba(change), "required", change)
+
+    def test_plain_code_tests_and_docs_do_not_need_the_dba(self):
+        for change in (
+            {"path": "src/util.py", "added": ["def add(a, b):", "    return a + b"]},
+            {"path": "tests/test_db.py", "added": ["cur.execute('DROP TABLE t')"]},
+            {"path": "docs/schema.md", "added": ["create table t"]},
+            {"path": "src/ui.ts", "added": ["dropTableRow(row)"]},
+        ):
+            self.assertEqual(self.dba(change), "optional", change)
+
+    def test_roster_defers_soft_triggers_but_not_destructive_sql(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            off = Path(tmp) / "off.md"
+            off.write_text("- Team: dba=off\n")
+            epic = Path(tmp) / "epic.md"
+            epic.write_text("- Team: dba=per-epic\n")
+            soft = {"path": "db/migrations/002.sql", "added": ["create index i on t (a);"]}
+            self.assertEqual(self.dba(soft, str(off)), "off")
+            self.assertEqual(self.dba(soft, str(epic)), "epic-end")
+            for line in ("DROP TABLE orders;", "alter table t drop column note;", "TRUNCATE sessions;"):
+                hard = {"path": "db/migrations/003.sql", "added": [line]}
+                self.assertEqual(self.dba(hard, str(off)), "required", line)
+            restored = {"path": "db/migrations/004.sql", "removed": ["DROP TABLE orders;"], "added": []}
+            self.assertEqual(self.dba(restored, str(off)), "off")  # deleting a DROP is not destructive
 
 
 class ReviewRouteGitTests(unittest.TestCase):

@@ -136,13 +136,13 @@ class RosterTests(MeetingTestCase):
         self.assertIn("software-developer (over-cap)", minutes)
         self.assertIn("over-cap", minutes)
 
-    def test_prepare_clamps_max_roles_to_one_and_twelve(self):
+    def test_prepare_clamps_max_roles_to_one_and_thirteen(self):
         for index in range(15):
             (self.root / "agents" / f"role-{index:02d}.md").write_text("x")
         scan = self.scan_file(roles=("software-developer",))
         names = sorted(["software-architect", "software-developer"] + [f"role-{i:02d}" for i in range(15)])
         by_dispatch = ["software-developer"] + [n for n in names if n != "software-developer"]
-        for asked, invited in ((0, 1), (-4, 1), (99, 12)):
+        for asked, invited in ((0, 1), (-4, 1), (99, 13)):
             with self.subTest(asked=asked):
                 out = self.prepare_quiet([scan], self.root, max_roles=asked)
                 self.assertEqual(out["heard"], ["team-lead"] + by_dispatch[:invited])

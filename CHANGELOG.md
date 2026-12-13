@@ -2,6 +2,15 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.13.0 (2026-12-13)
+
+A DBA joins the team. Every task that changes a schema, a migration or SQL now gets a database review before it merges.
+
+**What to do:** nothing is required. To run the DBA once per epic instead of per task, add `dba=per-epic` to the `- Team:` line in your project facts; `dba=off` turns it off. A change that drops or truncates a table or column is reviewed either way.
+
+- **New DBA agent.** It checks lock risk at real table size (MySQL online DDL, gh-ost, `CREATE INDEX CONCURRENTLY`), data loss, rollback, batched backfills, indexes, `utf8mb4` and types, SQL injection and WordPress `$wpdb->prepare()`. It can also assess an existing database (grants, a public phpMyAdmin, backups) and write the backup and restore plan with RPO and RTO. It never runs DDL or DML on a shared database. Its checklists adapt MIT-licensed community skills, each read in full first (see [provenance](docs/provenance.md)).
+- **Review routing.** `review-route` adds a `dba` reviewer: migrations, `.sql` and `.prisma` files, schema and storage paths, and SQL that changes a schema or bulk data. An added DROP TABLE, DROP COLUMN or TRUNCATE makes it required whatever the roster says. Triage reports `dba=` too.
+
 ## 0.12.6 (2026-12-12)
 
 The daily retro meeting calls run again, and the Chief of Staff can rerun CI and update your PR branch. Update soon.

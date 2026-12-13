@@ -24,6 +24,7 @@ The team's goal is to excel on the factory KPIs and to improve them week over we
 | Performance Engineer | `software-factory:performance-engineer` | Performance assessment, sizing, load test plan, load/stress/soak tests and reports. Runs at release readiness and on request only, not per task | Yes — load test code |
 | Exploratory QA Engineer | `software-factory:exploratory-qa-engineer` | Black-box exploratory sessions against a running build: session reports and repro tests for confirmed defects. Runs at epic end and on request only, not per task | Yes (repro test code) |
 | SRE Engineer | `software-factory:sre-engineer` | Alert design and consolidation (`docs/operations/alerts/`), alert fire tests, weekly alert review, root-cause records, the SRE review of alert changes. Runs when the product runs somewhere and on request | No (the alert table and records are documents; DevOps implements) |
+| DBA | `software-factory:dba` | `docs/database/` (assessment, backup and restore plan), the DBA review of schema, migration and SQL changes (`T-NNN-dba.md`). Runs when `review-route` marks `dba`, in design review when the data model changes, and on request | No (findings carry the safe SQL; the Developer writes migrations) |
 
 The Team Lead runs as the main session (it is the only role that can talk to the user). Every other role runs as a subagent: it cannot ask the user questions directly. When a subagent needs a decision from the user, it stops and returns `Status: needs-input` with its questions (see section 10); the Team Lead asks the user and resumes the agent with the answers.
 
@@ -48,7 +49,7 @@ flowchart LR
 | 1. Discovery | Product Manager | UX/UI Designer (user flows) | Vision, PRD, backlog with stories and acceptance criteria, user flows | **Gate 1**: user approves PRD and MVP scope |
 | 2. Architecture | Software Architect | UX/UI Designer (screen specs, design system) | Architecture, ADRs, contracts, `tasks.md`, screen specs, design system | — |
 | 2b. Design reviews | Security, FinOps, DevOps, Test, UX/UI Designer, SRE when the product runs somewhere (in parallel) | Architect resolves findings | Threat model, cost model, deployment plan, test strategy, usability review | **Gate 2**: no open Blockers; user approves design and cost envelope |
-| 3. Build loop | Developer | Test, Architect (code review), UX/UI Designer (UI diffs), Security, FinOps, SRE (when the route marks it) | Code, tests, review reports per task | Task meets the Definition of Done (section 8) |
+| 3. Build loop | Developer | Test, Architect (code review), UX/UI Designer (UI diffs), Security, FinOps, SRE and DBA (when the route marks them) | Code, tests, review reports per task | Task meets the Definition of Done (section 8) |
 | 3b. Epic end | Team Lead | Epic-end reviewers from the Team roster (Security by default) on the epic's diff; Exploratory QA Engineer (also on request) | Epic review reports, session report, quarantined repro tests, findings routed per the Team Lead | None |
 | 4. Release readiness | DevOps | Security (final gate), FinOps (cost check), Test (regression), Performance (assessment, load tests, sizing), UX/UI Designer (UX gate), PM (acceptance) | Pipelines, IaC, runbook, load test report, release notes | **Gate 3**: user approves release |
 | 5. Deploy & operate | DevOps | FinOps (actual vs forecast), Security (post-deploy checks), SRE (alert fire test, weekly alert review) | Deployment, monitoring, cost tracking | None |
@@ -147,6 +148,9 @@ docs/
     assessment.md                 # Performance Engineer — findings and sizing
     load-test-plan.md             # Performance Engineer
     reports/<date>-<scope>.md     # Performance Engineer — load test results
+  database/
+    assessment.md                 # DBA: engine, schema, indexes, grants, exposure, backups
+    backup-restore.md             # DBA: RPO and RTO, method, restore test
   security/
     threat-model.md               # Security
     security-requirements.md      # Security
@@ -174,6 +178,7 @@ docs/
     T-NNN-performance.md          # Performance Engineer (on request only)
     T-NNN-ux.md                   # UX/UI Designer
     T-NNN-sre.md                  # SRE: alert changes of a task
+    T-NNN-dba.md                  # DBA: schema, migration and SQL changes of a task
     <YYYY-MM-DD>-<scope>-<role>.md   # reviews not tied to a task
   releases/
     <version>.md                  # PM — release notes and acceptance sign-off
@@ -275,11 +280,12 @@ A task is done when all of these hold:
 - [ ] For critical logic (new or changed tests covering Must acceptance criteria or money, auth or data-integrity code): a one-line mutation applied in a disposable worktree under `$FACTORY_TMP` makes a new test fail, the worktree is removed, and the shared tree's `git status` is unchanged. A surviving mutation is a finding (Major when it covers a Must criterion).
 - [ ] Architect review: no open Blocker or Major. Blockers and Majors raised by reviews have gone through the skeptic pass (section 2).
 - [ ] SRE review: no open Blocker or Major, when the route marks it (alert resources, alert attributes or paths under `docs/operations/alerts/` in the diff).
+- [ ] DBA review: no open Blocker or Major, when the route marks it (migrations, `.sql` files, schema or storage paths, or SQL that changes a schema or bulk data in the diff).
 - [ ] An incident issue closes only with a root-cause record.
 - [ ] UX/UI Designer review: no open Blocker or Major (only when the task has a UI diff, and when the Team roster runs UX per task; otherwise the Team Lead skips it or defers it to epic end).
 - [ ] Security review: no open Blocker or Major. **Per task** on a hard trigger: authN/authZ code, security rules, secrets, a new or changed dependency, payments, migrations, agent instruction files, a deleted guard, or a `deep` route. Other security-relevant changes (input handling, data storage, external calls) follow the Team roster, by default one Security review of the whole epic's diff at epic end. A role the roster turns `off` still runs on a hard trigger.
 - [ ] FinOps review: no open Blocker (only when the task adds or changes a paid resource, a third-party paid API, data retention, scaling settings, or a CI workflow, since CI changes move the GitHub Actions bill; per the Team roster).
-- [ ] The reviewer set comes from `${CLAUDE_PLUGIN_ROOT}/scripts/review-route`, which applies the rules above and the Team roster (`- Team:` under Preferences in `project-facts.md`: each of `security`, `ux`, `finops`, `devops` is `per-task`, `per-epic` or `off`; default `security=per-epic`, the rest `per-task`). Its `required` reviewers run on the task; its `epic-end` reviewers are queued in `status.md` and run once at epic end.
+- [ ] The reviewer set comes from `${CLAUDE_PLUGIN_ROOT}/scripts/review-route`, which applies the rules above and the Team roster (`- Team:` under Preferences in `project-facts.md`: each of `security`, `ux`, `finops`, `devops`, `sre`, `dba` is `per-task`, `per-epic` or `off`; default `security=per-epic`, `ux=per-epic`, `finops=off`, `devops=per-epic`, `sre=per-task`, `dba=per-task`). An added DROP TABLE, DROP COLUMN or TRUNCATE always runs the DBA. Its `required` reviewers run on the task; its `epic-end` reviewers are queued in `status.md` and run once at epic end.
 - [ ] Every Done means claim in the brief is answered `passed` in `Claims:` with its deciding check (an omitted claim counts as untested).
 - [ ] Docs updated where behavior, setup, configuration or operations changed.
 - [ ] Changes committed on the task branch with task-prefixed messages.

@@ -37,7 +37,7 @@ def missing_fragments(body, anchor, fragments):
 CONTRACT_PINS = {
     2: {
         "2b design review": ("| 2b. Design reviews", ["UX/UI Designer, SRE when the product runs somewhere"]),
-        "build loop": ("| 3. Build loop", ["Security, FinOps, SRE (when the route marks it) |"]),
+        "build loop": ("| 3. Build loop", ["Security, FinOps, SRE and DBA (when the route marks them) |"]),
         "deploy and operate": ("| 5. Deploy & operate", ["SRE (alert fire test, weekly alert review)"]),
     },
     1: {

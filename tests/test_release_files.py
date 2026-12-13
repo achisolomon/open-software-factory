@@ -26,6 +26,7 @@ AGENT_DISPLAY_NAMES = {
     "ux-ui-designer": "UX/UI Designer",
     "performance-engineer": "Performance Engineer",
     "sre-engineer": "SRE Engineer",
+    "dba": "DBA",
     "retro": "Retro",
 }
 
