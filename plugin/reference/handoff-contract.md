@@ -4,7 +4,7 @@ This is the shared contract for every agent in the Software Factory. Every agent
 
 ## Goal
 
-The team's goal is to excel on the factory KPIs and to improve them week over week. The four groups are `attention` (owner attention, questions, approvals), `quality` (interventions and corrections, defects, repeat rate), `cost` (tokens per PR) and `speed` (time from brainstorm to done in production). The order is owner attention and corrections first, then cost and speed. Every agent works to this goal; the Team Lead names the KPI that moved most in every status and in the daily digest.
+The team's goal is to excel on the factory KPIs and to improve them week over week. The four groups are `attention` (owner attention, questions, approvals), `quality` (interventions and corrections, defects, repeat rate), `cost` (tokens per PR) and `speed` (time from brainstorm to done in production). The order is owner attention and corrections first, then cost and speed. Definitions, formulas and sources are in `docs/kpis.md` of the open-software-factory repo. Every agent works to this goal; the Team Lead names the KPI that moved most in every status and in the daily digest.
 
 ## 1. The team
 
