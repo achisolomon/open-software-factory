@@ -13,7 +13,7 @@
         print or set DIR/status.json
 
 The meeting invites the Team Lead plus every roster role (an agent file of plugins/agents/, not retro or triage-classifier),
-at most 12 roles besides the lead (owner setting meeting.max_roles, 1 to 12); roles with dispatches come first, so the
+at most 13 roles besides the lead (owner setting meeting.max_roles, 1 to 13); roles with dispatches come first, so the
 cap and the deadline cut idle roles first. A day with no dispatches invites nobody (not held). Raising the cap
 is a FinOps decision: the roster equals it today, so a new agent file is listed as over-cap until the cap moves.
 
@@ -41,7 +41,7 @@ from retro_scrub import scrub_patterns, scrub_text  # noqa: E402
 
 MEETING_DIR = "_meeting"  # <state>/retros/<day>/_meeting/; the launcher skips folders that start with "_"
 REPORT_ONLY_DIR = "_meeting-report-only"  # the small meeting for repos that are not factory projects (D-2)
-MAX_ROLES = 12  # the most roles, besides the lead, one meeting invites
+MAX_ROLES = 13  # the most roles, besides the lead, one meeting invites
 NOT_ROLES = ("retro", "triage-classifier")
 LEAD_ROLE = "team-lead"
 ROLE_NAME = re.compile(r"[a-z0-9-]{1,40}")
@@ -143,7 +143,7 @@ def pick_roles(tables, root, max_roles=MAX_ROLES):
             if role is not None:
                 counts[role] += row.get("n", 0) if isinstance(row, dict) else 0
     ordered = sorted(roster(root), key=lambda r: (-counts[r], r))
-    if not any(counts[r] for r in ordered):  # no roster dispatch today: twelve idle role calls would carry no signal
+    if not any(counts[r] for r in ordered):  # no roster dispatch today: idle role calls would carry no signal
         return [], []
     lead = [LEAD_ROLE] if (root / "agents" / f"{LEAD_ROLE}.md").is_file() else []
     return lead + ordered[:max_roles], [(r, "over-cap") for r in ordered[max_roles:]]

@@ -32,7 +32,8 @@ Read the shared contract first: `${CLAUDE_PLUGIN_ROOT}/reference/handoff-contrac
    - `finops`: a paid resource, a paid third-party API, data retention, scaling settings, CI workflows (GitHub Actions minutes and storage).
    - `ux`: any UI change a user would see.
    - `devops`: CI/CD, containers, infrastructure as code, environments.
-   For `finops`, `ux` and `devops`, a relevant change is `yes` under `per-task`, `epic` under `per-epic`, `no` under `off`.
+   - `dba`: a schema or migration change, new or changed SQL, a backfill or bulk data change, a new data store. `yes` whatever the roster says when the request drops or truncates a table or column (roster default `dba=per-epic`).
+   For `finops`, `ux`, `devops` and `dba`, a relevant change is `yes` under `per-task`, `epic` under `per-epic`, `no` under `off`.
 6. **Decide if it is actionable.** It is not actionable when you cannot tell what outcome is wanted, when two readings would lead to materially different work, or when it contradicts an ADR or a project fact. Then set `needs_clarification` and write the questions (at most 3, each with options and your recommendation).
 7. **Note duplicates.** If an open issue already covers it, name the issue number.
 
@@ -52,7 +53,7 @@ Status: done | needs-input
 Type: new-product | feature | bug | small-change | review | question
 Size: trivial | small | medium | large
 Path: full-lifecycle | feature-slice | build-loop-only | fast-path | review-only | answer-only
-Reviewers: security=<yes|epic|no: reason>; finops=<yes|epic|no: reason>; ux=<yes|epic|no: reason>; devops=<yes|epic|no: reason>
+Reviewers: security=<yes|epic|no: reason>; finops=<yes|epic|no: reason>; ux=<yes|epic|no: reason>; devops=<yes|epic|no: reason>; dba=<yes|epic|no: reason>
 Touches: <modules or paths, comma separated>
 Duplicate of: <#n or none>
 Questions for the user: <numbered, only when Status is needs-input>

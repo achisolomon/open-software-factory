@@ -31,6 +31,9 @@ over 64 KB) makes SRE soft-required and is named in reasons. When the config is 
 its patterns come from the merge base (none in --changes-json mode), and the config path is a hard
 Security trigger. All config regexes share a 2 s budget; running out makes SRE soft-required
 ("alerts config regex timed out").
+DBA (default per-epic; a project opts in to `dba=per-task`) runs on migrations, .sql and .prisma files, schema and
+storage paths, and SQL lines that change a schema or bulk data. An added DROP TABLE, DROP DATABASE, DROP SCHEMA, DROP COLUMN or TRUNCATE
+makes the DBA `required`, whatever the roster says.
 """
 
 import json
@@ -41,10 +44,11 @@ import stat
 import subprocess
 import sys
 
-OPTIONAL = ("security", "ux", "finops", "devops", "sre")
+OPTIONAL = ("security", "ux", "finops", "devops", "sre", "dba")
 ROSTER_LEVELS = ("per-task", "per-epic", "off")
 # Security per epic by default: only its hard triggers interrupt a task. The others review each task they touch.
-DEFAULT_ROSTER = {"security": "per-epic", "ux": "per-epic", "finops": "off", "devops": "per-epic", "sre": "per-task"}
+DEFAULT_ROSTER = {"security": "per-epic", "ux": "per-epic", "finops": "off", "devops": "per-epic", "sre": "per-task",
+                  "dba": "per-epic"}
 MAX_UNTRACKED_BYTES = 1_000_000
 ALERTS_CONFIG = os.path.join("docs", "operations", "alerts", "config.json")
 MAX_PATTERN_CHARS = 200  # config regex cap (design 6)
@@ -80,6 +84,13 @@ RULES_FILE = re.compile(r"(^|/)(firestore|storage|database)\.rules(\.json)?$|\.r
 PAYMENT_PATH = re.compile(r"payment|billing|checkout|stripe|invoice|refund|payout")
 MIGRATION_PATH = re.compile(r"(^|/)(migrations?|migrate|prisma)(/|$)")
 SOFT_STORAGE_PATH = re.compile(r"(^|/)(schemas?|models?|entities|db|database|storage)(/|$)")
+# SQL that changes a schema or bulk data: the DBA reviews it. Destructive statements make the DBA required.
+DBA_LINE = re.compile(
+    r"\b(create|alter|drop|rename)\s+(table|index|unique\s+index|column|view|database|schema|trigger|procedure)\b"
+    r"|\btruncate\b|\bdelete\s+from\b|\bupdate\s+\S+\s+set\b|\bdbdelta\s*\(|\$wpdb\s*->|\bschema::|\bcreatetable\b",
+    re.I,
+)
+DBA_HARD_LINE = re.compile(r"\bdrop\s+(table|database|schema|column)\b|\btruncate\b", re.I)
 # Generated code-graph output (graphify) is rewritten whole on every build and holds every symbol name: no rules.
 GENERATED_PATH = re.compile(r"(^|/)graphify-out/")
 # Tests and docs never trigger Security or UX by their words; agent instruction files still do.
@@ -147,6 +158,9 @@ def path_rules(path):
         hits.append("security")
     elif not test_or_doc and (SOFT_STORAGE_PATH.search(low) or "schema" in base):
         hits.append("security-soft")
+    if not test_or_doc and (MIGRATION_PATH.search(low) or base.endswith((".sql", ".prisma"))
+                            or SOFT_STORAGE_PATH.search(low) or "schema" in base):
+        hits.append("dba")
     if not test_or_doc and (base.endswith(UX_EXT) or UX_PATH.search(low)
                             or (base.endswith(".xml") and re.search(r"(^|/)res/", low))):
         hits.append("ux")
@@ -172,6 +186,10 @@ def line_rules(path, added, removed):
             hits.append("security")
         elif SECURITY_WORDS.search(added_words) or HTTP_CLIENT.search(text):
             hits.append("security-soft")
+        if DBA_HARD_LINE.search("\n".join(added)):
+            hits.append("dba-hard")
+        elif DBA_LINE.search(text):
+            hits.append("dba")
     if low.endswith(".swift") and re.search(r"\bView\b", text):
         hits.append("ux")
     if FINOPS_KEYS.search(words(text)) or (
@@ -309,10 +327,12 @@ def route(changes, problems, roster=None, alert_routes=((), (), ()), config_rel=
         nonlocal deep
         if rule == "security-soft":
             soft.add("security")
-        elif rule in ("ux", "finops", "devops", "sre"):
+        elif rule in ("ux", "finops", "devops", "sre", "dba"):
             soft.add(rule)  # the roster decides when these run
         elif rule == "security":
             hard.add("security")
+        elif rule == "dba-hard":
+            hard.add("dba")  # a dropped table or truncate is reviewed whatever the roster says
         if rule in ("deep", "unresolved"):
             deep = True
         reason = f"{rule}: {path}"
