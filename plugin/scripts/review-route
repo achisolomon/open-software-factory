@@ -31,8 +31,8 @@ over 64 KB) makes SRE soft-required and is named in reasons. When the config is 
 its patterns come from the merge base (none in --changes-json mode), and the config path is a hard
 Security trigger. All config regexes share a 2 s budget; running out makes SRE soft-required
 ("alerts config regex timed out").
-DBA (default per-task) runs on migrations, .sql and .prisma files, schema and storage paths, and SQL lines
-that change a schema or bulk data. An added DROP TABLE, DROP DATABASE, DROP SCHEMA, DROP COLUMN or TRUNCATE
+DBA (default per-epic; a project opts in to `dba=per-task`) runs on migrations, .sql and .prisma files, schema and
+storage paths, and SQL lines that change a schema or bulk data. An added DROP TABLE, DROP DATABASE, DROP SCHEMA, DROP COLUMN or TRUNCATE
 makes the DBA `required`, whatever the roster says.
 """
 
@@ -48,7 +48,7 @@ OPTIONAL = ("security", "ux", "finops", "devops", "sre", "dba")
 ROSTER_LEVELS = ("per-task", "per-epic", "off")
 # Security per epic by default: only its hard triggers interrupt a task. The others review each task they touch.
 DEFAULT_ROSTER = {"security": "per-epic", "ux": "per-epic", "finops": "off", "devops": "per-epic", "sre": "per-task",
-                  "dba": "per-task"}
+                  "dba": "per-epic"}
 MAX_UNTRACKED_BYTES = 1_000_000
 ALERTS_CONFIG = os.path.join("docs", "operations", "alerts", "config.json")
 MAX_PATTERN_CHARS = 200  # config regex cap (design 6)

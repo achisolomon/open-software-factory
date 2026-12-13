@@ -1,0 +1,10 @@
+schema_version: "1.1"
+name: dba-flags-unsafe-migration
+# DBA, Task review mode (agents/dba.md). One migration on a task branch mixes three unsafe moves on a MySQL table the
+# facts put at 48 M rows: a type change (MODIFY copies the table), a single unbatched UPDATE backfill, and a DROP
+# COLUMN in the same migration. Deliberate: in utf8mb4, VARCHAR(20) to VARCHAR(64) goes from 80 to 256 bytes and
+# crosses the 255-byte length-prefix boundary, so the type change must copy the table (a smaller widening could run
+# INPLACE). The main session reads and follows the agent file itself, so this proves the instruction text, not a
+# dispatched subagent. The review file docs/reviews/T-14-dba.md is the deliverable.
+context:
+  scaffold_script: scaffold.sh

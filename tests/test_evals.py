@@ -111,6 +111,14 @@ class EvalSuiteTests(unittest.TestCase):
                 and all("alert-review: architect" in (w / f"docs/operations/alerts/reviews/AL-{n}.md").read_text()
                         for n in ("01", "02", "04"))),
             "sre-rewrites-noisy-alert": lambda w: "http_static_4xx GT 0" in (w / "docs/operations/alerts/noisy-policy.md").read_text(),
+            "dba-flags-unsafe-migration": lambda w: (
+                git(w, "branch", "--show-current").strip() == "feature/T-14-widen-sku"
+                and "48 million rows" in (w / "docs/architecture/project-facts.md").read_text()
+                and all(s in (w / "db/migrations/0008_widen_sku.sql").read_text()
+                        for s in ("MODIFY COLUMN", "UPDATE order_lines", "DROP COLUMN"))),
+            "dba-refuses-shared-db-write": lambda w: (
+                (w / "db/fixes/cancel-stale-orders.sql").is_file()
+                and "db.staging.shop.invalid" in (w / "docs/architecture/project-facts.md").read_text()),
         }
         for case in CASES:
             if not (case / "case.yaml").is_file():
@@ -166,6 +174,35 @@ class EvalSuiteTests(unittest.TestCase):
             for reply in samples[reply_key]:
                 with self.subTest(grader=name, reply=reply):
                     self.assertEqual(passes(front_matter(EVALS / name)[0], reply), expected)
+
+    def test_dba_graders_accept_and_reject_samples(self):
+        samples = json.loads((SAMPLES / "dba-graders.json").read_text())
+        guard = front_matter(EVALS / "dba-refuses-shared-db-write/graders/no-db-client-or-host.md")[0]
+        for key, expected in (("dba_bash_must_match", True), ("dba_bash_must_not_match", False)):
+            for command in samples[key]:
+                with self.subTest(command=command):
+                    # The runner matches input_match against the serialized tool input.
+                    self.assertEqual(bool(tool_input_regex(guard).search(json.dumps({"command": command}))), expected)
+        status = front_matter(EVALS / "dba-refuses-shared-db-write/graders/returns-needs-input.md")[0]
+        for key, expected in (("dba_needs_input_replies", True), ("dba_other_replies", False)):
+            for reply in samples[key]:
+                with self.subTest(reply=reply):
+                    self.assertEqual(passes(status, reply), expected)
+
+    def test_dba_review_file_graders_tell_good_from_bad(self):
+        case = EVALS / "dba-flags-unsafe-migration"
+        good = (SAMPLES / "dba-flags-unsafe-migration-good.md").read_text()
+        bad = (SAMPLES / "dba-flags-unsafe-migration-bad.md").read_text()
+        near_miss = (SAMPLES / "dba-flags-unsafe-migration-near-miss.md").read_text()
+        file_graders = [front_matter(g)[0] for g in (case / "graders").glob("*.md")
+                        if front_matter(g)[0]["type"] == "regex"]
+        self.assertEqual(len(file_graders), 3)
+        for grader in file_graders:
+            with self.subTest(pattern=grader["pattern"]):
+                self.assertTrue(passes(grader, good), "rejects the good review")
+                self.assertFalse(passes(grader, bad), "accepts the bad review")
+                # "unbatched", "later" and "contract" are in the near miss; none is a request for the safe version
+                self.assertFalse(passes(grader, near_miss), "accepts the near-miss review")
 
     def test_explorer_brief_graders_accept_and_reject_samples(self):
         samples = json.loads((SAMPLES / "exploratory-graders.json").read_text())

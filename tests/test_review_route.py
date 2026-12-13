@@ -173,7 +173,7 @@ class ReviewRouteTests(unittest.TestCase):
         out = route_json([{"path": "web/src/components/Card.tsx", "added": ["<div/>"]},
                           {"path": "infra/main.tf", "added": ["x = 1"]}])
         self.assertEqual(out["roster"], {"security": "per-epic", "ux": "per-epic", "finops": "off", "devops": "per-epic",
-                                         "sre": "per-task", "dba": "per-task"})
+                                         "sre": "per-task", "dba": "per-epic"})
         self.assertEqual(required(out), {"architect", "test"})
         self.assertEqual(out["reviewers"]["ux"], "epic-end")
         self.assertEqual(out["reviewers"]["devops"], "epic-end")
@@ -391,7 +391,23 @@ class DbaRouteTests(unittest.TestCase):
     def dba(self, change, facts=os.devnull):
         return route_json([change], facts=facts)["reviewers"]["dba"]
 
+    def test_default_runs_the_dba_at_epic_end_and_per_task_opts_in(self):
+        migration = {"path": "db/migrations/001_init.sql", "added": ["create index i on t (a);"]}
+        self.assertEqual(self.dba(migration), "epic-end")  # no Team line
+        with tempfile.TemporaryDirectory() as tmp:
+            facts = Path(tmp) / "facts.md"
+            facts.write_text("- Team: dba=per-task\n")
+            self.assertEqual(self.dba(migration, str(facts)), "required")
+            facts.write_text("- Team: dba=off\n")
+            drop = {"path": "db/migrations/002.sql", "added": ["ALTER TABLE t DROP COLUMN note;"]}
+            self.assertEqual(self.dba(drop, str(facts)), "required")  # a destructive DROP beats dba=off
+        self.assertEqual(self.dba({"path": "db/migrations/003.sql", "added": ["DROP TABLE t;"]}), "required")
+
     def test_schema_paths_and_sql_lines_need_the_dba(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        per_task = Path(tmp.name) / "facts.md"
+        per_task.write_text("- Team: dba=per-task\n")
         for change in (
             {"path": "db/migrations/001_init.sql", "added": ["create table t ();"]},
             {"path": "prisma/schema.prisma", "added": ["model User {}"]},
@@ -401,7 +417,7 @@ class DbaRouteTests(unittest.TestCase):
             {"path": "inc/report.php", "added": ["$wpdb->query( $sql );"]},
             {"path": "jobs/cleanup.py", "added": ["cur.execute('DELETE FROM sessions WHERE expired')"]},
         ):
-            self.assertEqual(self.dba(change), "required", change)
+            self.assertEqual(self.dba(change, str(per_task)), "required", change)
 
     def test_plain_code_tests_and_docs_do_not_need_the_dba(self):
         for change in (
