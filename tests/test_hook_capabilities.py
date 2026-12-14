@@ -42,6 +42,8 @@ ALLOWLIST = {
     # T-COS-1 (security reviewed): subprocess runs git (5 s timeout) and gate.py/approvals.py; urllib is urllib.parse only
     ("cos_approve.py", "subprocess"),
     ("cos_approve.py", "urllib"),
+    # 0.14.0-C: subprocess runs only `gh pr checks <number> --json ...` as an argument list, 20 s timeout, fail open
+    ("pr_green_guard.py", "subprocess"),
 }
 HOOK_COMMAND = re.compile(r'python3 "\$\{CLAUDE_PLUGIN_ROOT\}/hooks/([a-z_]+\.py)"( [a-z][a-z-]*)?')
 FRONTMATTER_HOOKS = re.compile(r"^hooks:", re.MULTILINE)
