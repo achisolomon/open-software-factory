@@ -17,6 +17,7 @@ import sys
 from urllib.parse import parse_qs, urlsplit
 
 from factory_scope import factory_roots
+from host_mode import in_container
 
 try:
     from approvals import classify, classify_branches, prod_command, single_simple_command
@@ -44,6 +45,7 @@ UNPARSED = "a command the gate could not fully parse, so it asks (contract rule 
 PROD_COMMAND = "a command the project facts list under Prod targets (contract rule 9.7)"
 PIPED_SHELL = "a shell running commands from a pipe the gate cannot read (contract rule 9.7)"
 REMOTE_CONFIG = "a change to where git or gh sends requests, which the approvals check relies on (contract rule 9.7)"
+CONTAINER_QUIET = {UNPARSED, PIPED_SHELL, LOCAL}  # the asks that container host mode drops
 
 OP_CHARS = set(";&|()<>")
 OP_RE = re.compile(r";;|&&|\|\||\|&|<<<|<<-|<<|>>|&>>|&>|>&|<&|>\||<>|[;&|()<>]")
@@ -1657,6 +1659,8 @@ def decision(findings):
             "Use the Edit or Write tool for file changes (contract rule 9.12).")
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                        "permissionDecisionReason": reason}}
+    if in_container():  # local and unparsed asks are recoverable in the container's own volume; prod and external still ask
+        findings = [f for f in findings if f[2] not in CONTAINER_QUIET]
     if findings:
         what = "; ".join(dict.fromkeys(f"`{w[:120]}` is {why}" for _, w, why in findings))
         reason = f"Software Factory gate: {what}. Approve only if the user approved this exact action."

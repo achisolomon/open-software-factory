@@ -16,6 +16,8 @@ import re
 import shlex
 import sys
 
+from host_mode import in_container
+
 FACTORY_AGENTS = {path.stem for path in (Path(__file__).resolve().parents[1] / "agents").glob("*.md")}
 
 SEPARATORS = ("&&", "||", ";", "\n")
@@ -218,6 +220,8 @@ def corrected(command):
 
 
 def main():
+    if in_container():
+        return 0  # the container's sessions run with no permission rules, so no command shape needs to match one
     try:
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict) or not payload.get("agent_id"):
