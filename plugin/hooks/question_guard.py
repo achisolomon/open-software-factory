@@ -11,6 +11,7 @@ import sys
 
 from ask_guard import ACCEPTED_TAGS_TEXT, OWNER_TAGS
 from factory_scope import factory_roots
+from prior_answer import deny_reason, find_prior_answer
 
 REASON = (
     "Blocked: your last message ends with a question that has no owner tag. "
@@ -47,14 +48,20 @@ def final_message(payload):
     return last_assistant_text(str(payload.get("transcript_path") or ""))
 
 
-def is_untagged_question(text):
+def final_question(text):
+    """The final paragraph when it ends with "?", else None."""
     paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
     if not paragraphs:
-        return False
+        return None
     final = paragraphs[-1]
     if final.endswith("```"):
-        return False  # a closed code block is not a question to the owner
-    return final.rstrip("*_`\"') \t").endswith("?") and not any(tag in final.lower() for tag in OWNER_TAGS)
+        return None  # a closed code block is not a question to the owner
+    return final if final.rstrip("*_`\"') \t").endswith("?") else None
+
+
+def is_untagged_question(text):
+    final = final_question(text)
+    return final is not None and not any(tag in final.lower() for tag in OWNER_TAGS)
 
 
 def main():
@@ -62,13 +69,21 @@ def main():
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict) or payload.get("agent_id") or payload.get("stop_hook_active"):
             return 0
-        if not factory_roots(str(payload.get("cwd") or os.getcwd())):
+        roots = factory_roots(str(payload.get("cwd") or os.getcwd()))
+        if not roots:
             return 0
-        if not is_untagged_question(final_message(payload)):
-            return 0
+        message = final_message(payload)
+        if is_untagged_question(message):
+            reason = REASON
+        else:
+            question = final_question(message)
+            hit = find_prior_answer(question, roots) if question else None
+            if hit is None:
+                return 0
+            reason = deny_reason(hit)
     except (ValueError, AttributeError, TypeError, RecursionError, OSError):
         return 0  # fail open: an unreadable transcript is not ours to judge
-    print(json.dumps({"decision": "block", "reason": REASON}))
+    print(json.dumps({"decision": "block", "reason": reason}))
     return 0
 
 

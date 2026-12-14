@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Owner inbox: every open question for the owner, across projects. Stdlib only, Python 3.9+.
+
+Usage:
+  owner-inbox add --project ROOT --tag TAG --text TEXT [--session ID]   file a question (the ask hook does this)
+  owner-inbox list [--all] [--project ROOT]                             open items, oldest first, one line each
+  owner-inbox answer ID --text TEXT                                     mark answered, append it to decisions.md
+  owner-inbox clear ID                                                  drop an item without an answer
+
+Items live in <state>/inbox/<project-slug>.jsonl, where <state> is $SOFTWARE_FACTORY_HOME or ~/.software-factory.
+Without --all, list shows the project that holds the current folder. The first line of list is
+"Owner inbox: N open, oldest Xh" (used by the status skill).
+
+Exit codes: 0 ok, 1 unknown id, 2 usage error.
+"""
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+import overlay  # noqa: E402
+
+DECISIONS = Path("docs") / "factory" / "decisions.md"
+LINE_LIMIT = 160
+
+
+def inbox_dir():
+    return overlay.state_dir() / "inbox"
+
+
+def slug(root):
+    real = os.path.realpath(root)
+    return f"{re.sub(r'[^A-Za-z0-9]+', '-', Path(real).name).strip('-') or 'project'}-{hashlib.sha1(real.encode()).hexdigest()[:6]}"
+
+
+def now():
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def one_line(text):
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def all_files():
+    return sorted(inbox_dir().glob("*.jsonl"))
+
+
+def find(item_id):
+    """(file, rows, row) of the item with this id, or (None, None, None)."""
+    for path in all_files():
+        rows = overlay.read_jsonl(path)
+        for row in rows:
+            if row.get("id") == item_id:
+                return path, rows, row
+    return None, None, None
+
+
+def age(created):
+    seconds = int((now() - datetime.fromisoformat(created)).total_seconds())
+    if seconds >= 86400:
+        return f"{seconds // 86400}d"
+    return f"{seconds // 3600}h" if seconds >= 3600 else f"{max(seconds // 60, 0)}m"
+
+
+def add(args):
+    root = os.path.realpath(args.project)
+    row = {"id": uuid.uuid4().hex[:6], "project": root, "tag": args.tag, "text": one_line(args.text),
+           "session": args.session or "", "created": now().isoformat(), "status": "open", "answer": ""}
+    overlay.append_text_safe(inbox_dir() / f"{slug(root)}.jsonl", json.dumps(row, ensure_ascii=False) + "\n")
+    print(row["id"])
+    return 0
+
+
+def open_rows(args):
+    here = os.path.realpath(args.project or os.getcwd())
+    rows = [r for path in all_files() for r in overlay.read_jsonl(path) if r.get("status") == "open"]
+    if not args.all:
+        rows = [r for r in rows if here == r["project"] or here.startswith(r["project"] + os.sep)]
+    return sorted(rows, key=lambda r: r["created"])
+
+
+def list_items(args):
+    rows = open_rows(args)
+    oldest = f", oldest {age(rows[0]['created'])}" if rows else ""
+    print(f"Owner inbox: {len(rows)} open{oldest}")
+    last = None
+    for row in rows:
+        if row["project"] != last:
+            last = row["project"]
+            print(row["project"])
+        print(f"  {row['id']} {age(row['created'])} {row['tag']} {row['text'][:LINE_LIMIT]}")
+    return 0
+
+
+def answer(args):
+    path, rows, row = find(args.id)
+    if row is None:
+        print(f"owner-inbox: no item {args.id}", file=sys.stderr)
+        return 1
+    reply = one_line(args.text)
+    decisions = Path(row["project"]) / DECISIONS
+    decisions.parent.mkdir(parents=True, exist_ok=True)
+    with open(decisions, "a", encoding="utf-8") as out:
+        out.write(f"- {now().date()} {row['text']} -> {reply} (by: owner)\n")
+    row.update(status="answered", answer=reply, answered=now().isoformat())
+    overlay.write_jsonl(path, rows)
+    return 0
+
+
+def clear(args):
+    path, rows, row = find(args.id)
+    if row is None:
+        print(f"owner-inbox: no item {args.id}", file=sys.stderr)
+        return 1
+    overlay.write_jsonl(path, [r for r in rows if r is not row])
+    return 0
+
+
+def parser():
+    top = argparse.ArgumentParser(prog="owner-inbox", description=__doc__.splitlines()[0])
+    sub = top.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("add")
+    p.add_argument("--project", required=True)
+    p.add_argument("--tag", required=True)
+    p.add_argument("--text", required=True)
+    p.add_argument("--session")
+    p.set_defaults(run=add)
+    p = sub.add_parser("list")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--project")
+    p.set_defaults(run=list_items)
+    p = sub.add_parser("answer")
+    p.add_argument("id")
+    p.add_argument("--text", required=True)
+    p.set_defaults(run=answer)
+    p = sub.add_parser("clear")
+    p.add_argument("id")
+    p.set_defaults(run=clear)
+    return top
+
+
+def main():
+    args = parser().parse_args()
+    try:
+        return args.run(args)
+    except OSError as err:
+        print(f"owner-inbox: {err}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -8,10 +8,15 @@ unexpected passes with no output.
 
 import json
 import os
+from pathlib import Path
 import re
+import subprocess
 import sys
 
 from factory_scope import factory_roots
+from prior_answer import deny_reason, find_prior_answer
+
+INBOX_TIMEOUT = 5  # seconds; the inbox is a convenience and must never hold up a question
 
 OWNER_TAGS = ("[requirement]", "[prod]", "[gate]", "[cost]", "[contact]", "[delete]")
 _STEMS = ("gate", "approve", "prod", "production", "deploy", "release", "publish", "merge", "delete", "drop",
@@ -56,6 +61,43 @@ def is_decidable(question):
     return not any(OWNER_WORDS.search(text) for text in question_texts(question))
 
 
+def owner_tag(question):
+    """The owner tag the question text starts with, or None."""
+    text = str(question.get("question") or "").lstrip(TAG_PADDING).lower()
+    return next((tag for tag in OWNER_TAGS if text.startswith(tag)), None)
+
+
+def prior_answer(questions, roots):
+    """The first record line that already answers one of the questions, or None."""
+    for q in questions:
+        if isinstance(q, dict):
+            hit = find_prior_answer(f"{q.get('question') or ''} {q.get('header') or ''}", roots)
+            if hit:
+                return hit
+    return None
+
+
+def record_in_inbox(questions, root, session):
+    """Best effort: file each tagged question in the owner inbox. Never blocks, never prints."""
+    script = Path(__file__).resolve().parents[1] / "scripts" / "owner-inbox"
+    for q in questions:
+        tag = owner_tag(q) if isinstance(q, dict) else None
+        if not tag:
+            continue
+        command = [sys.executable, str(script), "add", "--project", str(root), "--tag", tag,
+                   "--text", str(q.get("question"))]
+        try:
+            subprocess.run(command + (["--session", session] if session else []),
+                           capture_output=True, timeout=INBOX_TIMEOUT, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return
+
+
+def deny(reason):
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}))
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
@@ -64,18 +106,19 @@ def main():
         questions = (payload.get("tool_input") or {}).get("questions")
         if not isinstance(questions, list):
             return 0
-        if not factory_roots(str(payload.get("cwd") or os.getcwd())):
+        roots = factory_roots(str(payload.get("cwd") or os.getcwd()))
+        if not roots:
             return 0
+        hit = prior_answer(questions, roots)
         triggering = next((q for q in questions if is_decidable(q)), None)
     except (ValueError, AttributeError, TypeError, RecursionError, OSError):
         return 0  # fail open: a malformed question is not ours to judge
-    if triggering is None:
-        return 0
-    print(json.dumps({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse", "permissionDecision": "deny",
-        "permissionDecisionReason": REASON.format(
-            header=str(triggering.get("header") or triggering.get("question"))[:HEADER_LIMIT]),
-    }}))
+    if hit:
+        deny(deny_reason(hit))
+    elif triggering is not None:
+        deny(REASON.format(header=str(triggering.get("header") or triggering.get("question"))[:HEADER_LIMIT]))
+    else:
+        record_in_inbox(questions, roots[0], str(payload.get("session_id") or ""))
     return 0
 
 
