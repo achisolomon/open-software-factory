@@ -7,13 +7,14 @@ under the state dir), only in a factory project's main session. Any error passes
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
 from factory_scope import factory_roots
 
 DEFAULT_THRESHOLD = 200_000  # 20% of a 1M window
-TAIL_BYTES = 512 * 1024  # shortcut: reads only the end of the transcript; a single entry larger than this is skipped
+TAIL_STEPS = (512 * 1024, 2 * 1024 * 1024, 4 * 1024 * 1024)  # shortcut: only the end is read; nothing in 4 MB means skip
 USAGE_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 TEMPLATE = Path(__file__).resolve().parents[1] / "reference" / "handover-template.md"
 MESSAGE = (
@@ -32,17 +33,25 @@ def threshold():
         return DEFAULT_THRESHOLD
 
 
-def tail_lines(path):
+def tail_lines(path, tail_bytes):
     with open(path, "rb") as handle:
         size = handle.seek(0, os.SEEK_END)
-        handle.seek(max(0, size - TAIL_BYTES))
+        handle.seek(max(0, size - tail_bytes))
         data = handle.read()
     return data.decode("utf-8", errors="replace").splitlines()
 
 
 def context_used(path):
-    """Tokens in context at the last main-thread assistant entry, or None when there is none."""
-    for line in reversed(tail_lines(path)):
+    """Tokens at the last main-thread assistant entry; the tail grows when a long tool result hides it."""
+    for tail_bytes in TAIL_STEPS:
+        used = context_in_tail(tail_lines(path, tail_bytes))
+        if used is not None:
+            return used
+    return None
+
+
+def context_in_tail(lines):
+    for line in reversed(lines):
         try:
             entry = json.loads(line)
         except ValueError:
@@ -60,7 +69,7 @@ def claim_marker(session_id):
     from overlay import make_dir, state_dir  # imported late: only needed once the threshold is crossed
     folder = state_dir() / "handover-due"
     make_dir(folder)
-    safe_id = "".join(ch for ch in session_id if ch.isalnum() or ch in "-_") or "unknown"
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", session_id) or "unknown"
     try:
         os.close(os.open(folder / safe_id, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     except FileExistsError:

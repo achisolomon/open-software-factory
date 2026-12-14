@@ -11,11 +11,13 @@ Items live in <state>/inbox/<project-slug>.jsonl, where <state> is $SOFTWARE_FAC
 Without --all, list shows the project that holds the current folder. The first line of list is
 "Owner inbox: N open, oldest Xh" (used by the status skill).
 
-Exit codes: 0 ok, 1 unknown id, 2 usage error.
+Exit codes: 0 ok, 1 unknown id, 2 usage error or a project path that is not a factory folder.
 """
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -26,6 +28,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
 import overlay  # noqa: E402
+from factory_scope import factory_roots  # noqa: E402
 
 DECISIONS = Path("docs") / "factory" / "decisions.md"
 LINE_LIMIT = 160
@@ -33,6 +36,15 @@ LINE_LIMIT = 160
 
 def inbox_dir():
     return overlay.state_dir() / "inbox"
+
+
+@contextlib.contextmanager
+def locked_inbox():
+    """Hold an exclusive lock on <inbox dir>/.lock so read-modify-write cycles do not interleave."""
+    overlay.make_dir(inbox_dir())
+    with open(inbox_dir() / ".lock", "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
 def slug(root):
@@ -69,11 +81,27 @@ def age(created):
     return f"{seconds // 3600}h" if seconds >= 3600 else f"{max(seconds // 60, 0)}m"
 
 
+def text_digest(text):
+    return hashlib.sha1(text.encode()).hexdigest()
+
+
+def is_factory_root(path):
+    return os.path.isdir(path) and any(os.path.realpath(r) == os.path.realpath(path) for r in factory_roots(path))
+
+
 def add(args):
     root = os.path.realpath(args.project)
-    row = {"id": uuid.uuid4().hex[:6], "project": root, "tag": args.tag, "text": one_line(args.text),
-           "session": args.session or "", "created": now().isoformat(), "status": "open", "answer": ""}
-    overlay.append_text_safe(inbox_dir() / f"{slug(root)}.jsonl", json.dumps(row, ensure_ascii=False) + "\n")
+    text = one_line(args.text)
+    target = inbox_dir() / f"{slug(root)}.jsonl"
+    with locked_inbox():
+        same = [r for r in overlay.read_jsonl(target)
+                if r.get("status") == "open" and text_digest(r.get("text", "")) == text_digest(text)]
+        if same:
+            print(same[0]["id"])
+            return 0
+        row = {"id": uuid.uuid4().hex[:6], "project": root, "tag": args.tag, "text": text,
+               "session": args.session or "", "created": now().isoformat(), "status": "open", "answer": ""}
+        overlay.append_text_safe(target, json.dumps(row, ensure_ascii=False) + "\n")
     print(row["id"])
     return 0
 
@@ -99,27 +127,37 @@ def list_items(args):
     return 0
 
 
+def quoted(text):
+    return one_line(text).replace('"', '\\"')
+
+
 def answer(args):
-    path, rows, row = find(args.id)
-    if row is None:
-        print(f"owner-inbox: no item {args.id}", file=sys.stderr)
-        return 1
-    reply = one_line(args.text)
-    decisions = Path(row["project"]) / DECISIONS
-    decisions.parent.mkdir(parents=True, exist_ok=True)
-    with open(decisions, "a", encoding="utf-8") as out:
-        out.write(f"- {now().date()} {row['text']} -> {reply} (by: owner)\n")
-    row.update(status="answered", answer=reply, answered=now().isoformat())
-    overlay.write_jsonl(path, rows)
+    with locked_inbox():
+        path, rows, row = find(args.id)
+        if row is None:
+            print(f"owner-inbox: no item {args.id}", file=sys.stderr)
+            return 1
+        # The stored path is agent-writable: only append to a real factory project's decisions.md.
+        if not is_factory_root(row["project"]):
+            print(f"owner-inbox: {row['project']} is not a factory project folder", file=sys.stderr)
+            return 2
+        reply = one_line(args.text)
+        decisions = Path(row["project"]) / DECISIONS
+        decisions.parent.mkdir(parents=True, exist_ok=True)
+        with open(decisions, "a", encoding="utf-8") as out:
+            out.write(f'- {now().date()} [inbox {row["id"]}] Q: "{quoted(row["text"])}" A: "{quoted(reply)}" (by: owner)\n')
+        row.update(status="answered", answer=reply, answered=now().isoformat())
+        overlay.write_jsonl(path, rows)
     return 0
 
 
 def clear(args):
-    path, rows, row = find(args.id)
-    if row is None:
-        print(f"owner-inbox: no item {args.id}", file=sys.stderr)
-        return 1
-    overlay.write_jsonl(path, [r for r in rows if r is not row])
+    with locked_inbox():
+        path, rows, row = find(args.id)
+        if row is None:
+            print(f"owner-inbox: no item {args.id}", file=sys.stderr)
+            return 1
+        overlay.write_jsonl(path, [r for r in rows if r is not row])
     return 0
 
 

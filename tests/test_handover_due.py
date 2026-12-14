@@ -88,6 +88,15 @@ class HandoverDueTests(unittest.TestCase):
         filler = [{"type": "user", "message": "x" * 1000}] * 2000
         self.assertIn("additionalContext", self.run_hook(filler + [assistant(300_000)]).stdout)
 
+    def test_widens_the_tail_when_a_long_tool_result_hides_the_last_assistant_entry(self):
+        filler = [{"type": "user", "message": "x" * 1000}] * 1000  # about 1 MB after the entry, more than 512 KB
+        self.assertIn("additionalContext", self.run_hook([assistant(300_000)] + filler).stdout)
+
+    def test_marker_filename_cannot_escape_the_marker_folder(self):
+        self.assertIn("additionalContext", self.run_hook([assistant(300_000)], session_id="../x").stdout)
+        self.assertTrue((self.state / "handover-due" / "x").is_file())
+        self.assertFalse((self.state / "x").exists())
+
     def test_template_has_every_required_section(self):
         text = TEMPLATE.read_text()
         for heading in ("Goal issue", "Done", "Next step", "Worktrees to take over",
