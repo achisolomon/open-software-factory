@@ -5,9 +5,12 @@
 FROM node:22-bookworm-slim
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG TOOLS=""
+# Pin these for a reproducible image: CLAUDE_CODE_VERSION=2.x.y, PLAYWRIGHT_VERSION=1.x.y.
+ARG CLAUDE_CODE_VERSION=latest
+ARG PLAYWRIGHT_VERSION=latest
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      git python3 python3-venv jq curl ca-certificates gnupg iptables ipset dnsutils less procps util-linux unzip \
+      git python3 python3-venv jq curl ca-certificates gnupg iptables ipset dnsutils dnsmasq-base less procps util-linux unzip \
   && install -d -m 0755 /etc/apt/keyrings \
   && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli.gpg \
   && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli.gpg] https://cli.github.com/packages stable main" \
@@ -28,12 +31,12 @@ RUN if [[ " $TOOLS " == *" terraform "* ]]; then \
 # Browsers go to a shared path so `node` finds them; the firewall would block a download at run time.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 RUN if [[ " $TOOLS " == *" playwright "* ]]; then \
-      npx -y playwright@latest install --with-deps chromium && chmod -R a+rX /opt/playwright; fi
+      npx -y playwright@${PLAYWRIGHT_VERSION} install --with-deps chromium && chmod -R a+rX /opt/playwright; fi
 
 # In the image (not the home volume), so a rebuild updates it; the auto-updater is off at run time.
-RUN npm install -g @anthropic-ai/claude-code && claude --version
+RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} && claude --version
 
 COPY init-firewall.sh entrypoint.sh /usr/local/bin/
-RUN chmod 755 /usr/local/bin/init-firewall.sh /usr/local/bin/entrypoint.sh
+RUN chmod 755 /usr/local/bin/init-firewall.sh /usr/local/bin/entrypoint.sh && mkdir -p /etc/dnsmasq.d
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
