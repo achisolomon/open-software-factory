@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
+sys.path.insert(0, str(PLUGIN / "hooks"))
 ASK = PLUGIN / "hooks" / "ask_guard.py"
 STOP = PLUGIN / "hooks" / "question_guard.py"
 INBOX = PLUGIN / "scripts" / "owner-inbox"
@@ -63,14 +64,51 @@ class PriorAnswerTests(Base):
     def test_ask_passes_without_decisions_file(self):
         self.assertEqual(self.ask(TAGGED).stdout, "")
 
-    def test_same_task_id_plus_one_word_matches(self):
+    def test_same_task_id_plus_two_words_matches(self):
         self.decisions("- 2026-12-01 T-012 uses the sandbox runner (by: owner)\n")
-        self.assertIn("deny", self.ask("[gate] Should T-012 keep the sandbox?").stdout)
-        self.assertEqual(self.ask("[gate] Should T-013 keep the sandbox?").stdout, "")
+        self.assertIn("deny", self.ask("[requirement] Should T-012 keep the sandbox runner?").stdout)
+        self.assertEqual(self.ask("[requirement] Should T-013 keep the sandbox runner?").stdout, "")
+        self.assertEqual(self.ask("[requirement] Should T-012 keep the sandbox?").stdout, "")
 
-    def test_two_shared_words_are_not_enough(self):
-        self.decisions("- 2026-12-01 Postgres engine chosen (by: owner)\n")
-        self.assertEqual(self.ask("[cost] Which database engine, Postgres?").stdout, "")
+    def test_three_shared_words_are_not_enough(self):
+        self.decisions("- 2026-12-01 Postgres engine chosen for checkout (by: owner)\n")
+        self.assertEqual(self.ask("[requirement] Which database engine, Postgres checkout?").stdout, "")
+
+    def test_four_shared_words_below_sixty_percent_coverage_do_not_match(self):
+        self.decisions(DECISION)
+        long_question = ("[requirement] Should shop checkout storage database engine support invoices, refunds, "
+                         "shipping labels, warehouse picking and analytics exports?")
+        self.assertEqual(self.ask(long_question).stdout, "")
+
+    def test_suffixes_are_ignored_when_comparing(self):
+        self.decisions("- 2026-12-01 Engine, database, checkout, storage chosen: Postgres (by: owner)\n")
+        self.assertIn("deny", self.ask("[requirement] Engines? databases? checkouts? storages?").stdout)
+
+    def test_prod_gate_cost_delete_questions_are_never_answered_by_a_record(self):
+        self.decisions(DECISION)
+        for tag in ("[prod]", "[gate]", "[cost]", "[delete]"):
+            with self.subTest(tag=tag):
+                self.assertEqual(self.ask(TAGGED.replace("[requirement]", tag)).stdout, "")
+        self.assertEqual(self.run_hook(STOP, {"last_assistant_message": TAGGED.replace("[requirement]", "[prod]")}
+                                       ).stdout, "")
+
+    def test_untagged_and_contact_questions_can_match(self):
+        self.decisions()
+        self.assertIn("deny", self.ask(TAGGED.replace("[requirement] ", "")).stdout)
+        self.assertIn("deny", self.ask(TAGGED.replace("[requirement]", "[contact]")).stdout)
+
+    def test_checked_needs_a_word_boundary_and_may_sit_in_an_option(self):
+        self.decisions()
+        self.assertIn("deny", self.ask(TAGGED + " Rechecked: nothing").stdout)
+        self.assertEqual(self.ask(TAGGED + " CHECKED: other shop").stdout, "")
+        q = {"question": TAGGED, "header": "Q", "options": [{"label": "a", "description": "Checked: not it"}]}
+        self.assertEqual(self.run_hook(ASK, {"tool_input": {"questions": [q]}}).stdout, "")
+
+    def test_non_utf8_decisions_file_does_not_break_the_hook(self):
+        (self.project / "docs" / "factory" / "decisions.md").write_bytes(b"\xff\xfe junk\n" + DECISION.encode())
+        result = self.ask(TAGGED)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("decisions.md:2:", json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_stop_hook_blocks_tagged_final_question_matching_a_decision(self):
         self.decisions()
@@ -124,8 +162,43 @@ class OwnerInboxTests(Base):
         item = self.add("Which runner?")
         self.assertEqual(self.inbox("answer", item, "--text", "pytest").returncode, 0)
         record = (self.project / "docs" / "factory" / "decisions.md").read_text()
-        self.assertRegex(record, r"^- \d{4}-\d{2}-\d{2} Which runner\? -> pytest \(by: owner\)\n$")
+        self.assertRegex(record, r'^- \d{4}-\d{2}-\d{2} \[inbox %s\] Q: "Which runner\?" A: "pytest" \(by: owner\)\n$' % item)
         self.assertIn("0 open", self.inbox("list", "--all").stdout)
+
+    def test_answer_escapes_double_quotes_and_deny_text_quotes_the_answer_part(self):
+        item = self.add('Use "strict" mode? ' + "padding " * 30)
+        self.inbox("answer", item, "--text", 'yes, "strict"')
+        record = (self.project / "docs" / "factory" / "decisions.md").read_text()
+        self.assertIn('Q: "Use \\"strict\\" mode?', record)
+        self.assertIn('A: "yes, \\"strict\\""', record)
+        import prior_answer
+        reason = prior_answer.deny_reason((Path("decisions.md"), 1, record.strip()))
+        self.assertIn('A: "yes, \\"strict\\""', reason)
+
+    def test_answer_refuses_a_project_that_is_not_a_factory_folder(self):
+        elsewhere = Path(self.project.parent) / "plain"
+        elsewhere.mkdir()
+        item = self.add("Which runner?", elsewhere)
+        result = self.inbox("answer", item, "--text", "pytest")
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse((elsewhere / "docs" / "factory" / "decisions.md").exists())
+        gone = Path(self.project.parent) / "gone"
+        gone.mkdir()
+        item = self.add("Which linter?", gone)
+        gone.rmdir()
+        self.assertEqual(self.inbox("answer", item, "--text", "ruff").returncode, 2)
+
+    def test_add_does_not_duplicate_an_open_item_with_the_same_text(self):
+        first, second = self.add("Merge now?"), self.add("Merge  now?")
+        self.assertEqual(first, second)
+        self.assertIn("1 open", self.inbox("list", "--all").stdout)
+        other = Path(self.project.parent) / "blog"
+        other.mkdir()
+        self.assertNotEqual(first, self.add("Merge now?", other))
+
+    def test_hook_files_the_question_with_text_equals_form(self):
+        self.ask("[requirement] --weird starts with dashes?")
+        self.assertIn("--weird starts", self.inbox("list", "--all").stdout)
 
     def test_clear_removes_item_without_touching_decisions(self):
         item = self.add()

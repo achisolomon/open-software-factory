@@ -12,11 +12,12 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 from factory_scope import factory_roots
 from prior_answer import deny_reason, find_prior_answer
 
-INBOX_TIMEOUT = 5  # seconds; the inbox is a convenience and must never hold up a question
+INBOX_TIMEOUT = 6  # seconds in total across all questions; the inbox is a convenience and must never hold up a question
 
 OWNER_TAGS = ("[requirement]", "[prod]", "[gate]", "[cost]", "[contact]", "[delete]")
 _STEMS = ("gate", "approve", "prod", "production", "deploy", "release", "publish", "merge", "delete", "drop",
@@ -67,11 +68,12 @@ def owner_tag(question):
     return next((tag for tag in OWNER_TAGS if text.startswith(tag)), None)
 
 
-def prior_answer(questions, roots):
+def find_hit(questions, roots):
     """The first record line that already answers one of the questions, or None."""
     for q in questions:
         if isinstance(q, dict):
-            hit = find_prior_answer(f"{q.get('question') or ''} {q.get('header') or ''}", roots)
+            options = " ".join(list(question_texts(q))[2:])  # option labels and descriptions
+            hit = find_prior_answer(f"{q.get('question') or ''} {q.get('header') or ''}", roots, options)
             if hit:
                 return hit
     return None
@@ -80,15 +82,17 @@ def prior_answer(questions, roots):
 def record_in_inbox(questions, root, session):
     """Best effort: file each tagged question in the owner inbox. Never blocks, never prints."""
     script = Path(__file__).resolve().parents[1] / "scripts" / "owner-inbox"
+    deadline = time.monotonic() + INBOX_TIMEOUT
     for q in questions:
         tag = owner_tag(q) if isinstance(q, dict) else None
-        if not tag:
+        remaining = deadline - time.monotonic()
+        if not tag or remaining <= 0:
             continue
         command = [sys.executable, str(script), "add", "--project", str(root), "--tag", tag,
-                   "--text", str(q.get("question"))]
+                   f"--text={q.get('question')}"]
         try:
             subprocess.run(command + (["--session", session] if session else []),
-                           capture_output=True, timeout=INBOX_TIMEOUT, check=False)
+                           capture_output=True, timeout=remaining, check=False)
         except (OSError, subprocess.SubprocessError):
             return
 
@@ -109,7 +113,7 @@ def main():
         roots = factory_roots(str(payload.get("cwd") or os.getcwd()))
         if not roots:
             return 0
-        hit = prior_answer(questions, roots)
+        hit = find_hit(questions, roots)
         triggering = next((q for q in questions if is_decidable(q)), None)
     except (ValueError, AttributeError, TypeError, RecursionError, OSError):
         return 0  # fail open: a malformed question is not ours to judge

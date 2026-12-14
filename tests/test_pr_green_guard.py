@@ -44,25 +44,39 @@ class PrGreenGuardTests(unittest.TestCase):
         return out.getvalue(), run
 
     def test_mention_forms_are_parsed(self):
-        for text in ("Merge #42?", "merge PR 42?", "Release PR #42 now", "approve https://github.com/o/r/pull/42"):
-            self.assertEqual(pr_green_guard.mentioned_prs([question(text)]), ["42"], text)
+        for text in ("Merge PR #42 and #42?", "merge PR 42?", "Release PR #42 now", "merge pull request #42"):
+            self.assertEqual(pr_green_guard.mentioned_prs([question(text)]), [(None, "42")], text)
+        self.assertEqual(pr_green_guard.mentioned_prs([question("approve https://github.com/o/r/pull/42")]),
+                         [("o/r", "42")])
 
     def test_pr_without_action_word_or_action_without_pr_is_ignored(self):
         self.assertEqual(pr_green_guard.mentioned_prs([question("Status of PR 42?", options=("Yes", "No"))
                                                       | {"header": "Status"}]), [])
         self.assertEqual(pr_green_guard.mentioned_prs([question("Merge the branch?")]), [])
 
+    def test_bare_issue_number_with_release_is_not_a_pr(self):
+        self.assertEqual(pr_green_guard.mentioned_prs([question("Release for #42 today?")]), [])
+
+    def test_at_most_two_prs_per_run(self):
+        found = pr_green_guard.mentioned_prs([question("Merge PR 1, PR 2, PR 3?")])
+        self.assertEqual(found, [(None, "1"), (None, "2")])
+
     def test_option_text_counts(self):
-        q = question("Ready?", options=("Merge #7", "Wait"))
-        self.assertEqual(pr_green_guard.mentioned_prs([q]), ["7"])
+        q = question("Ready?", options=("Merge PR #7", "Wait"))
+        self.assertEqual(pr_green_guard.mentioned_prs([q]), [(None, "7")])
+
+    def test_url_passes_repo_and_number_follows_double_dash(self):
+        _, run = self.run_hook(question("Merge https://github.com/acme/shop/pull/9?"), gh=gh_result([]))
+        self.assertEqual(run.call_args[0][0],
+                         ["gh", "pr", "checks", "--repo", "acme/shop", "--json", "name,state,bucket", "--", "9"])
 
     def test_green_checks_pass_and_gh_runs_with_an_argument_list(self):
         out, run = self.run_hook(question(), gh=gh_result([{"name": "unit", "state": "SUCCESS", "bucket": "pass"},
                                                            {"name": "lint", "state": "SKIPPED", "bucket": "skipping"}]))
         self.assertEqual(out, "")
         args, kwargs = run.call_args
-        self.assertEqual(args[0], ["gh", "pr", "checks", "42", "--json", "name,state,bucket"])
-        self.assertEqual(kwargs["timeout"], 20)
+        self.assertEqual(args[0], ["gh", "pr", "checks", "--json", "name,state,bucket", "--", "42"])
+        self.assertEqual(kwargs["timeout"], 8)
         self.assertNotIn("shell", kwargs)
 
     def test_failing_and_pending_checks_deny_naming_them(self):

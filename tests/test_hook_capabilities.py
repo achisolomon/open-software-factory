@@ -42,8 +42,10 @@ ALLOWLIST = {
     # T-COS-1 (security reviewed): subprocess runs git (5 s timeout) and gate.py/approvals.py; urllib is urllib.parse only
     ("cos_approve.py", "subprocess"),
     ("cos_approve.py", "urllib"),
-    # 0.14.0-C: subprocess runs only `gh pr checks <number> --json ...` as an argument list, 20 s timeout, fail open
+    # 0.14.0-C: subprocess runs only `gh pr checks [--repo o/r] --json ... -- <number>` as an argument list, 8 s timeout per call, fail open
     ("pr_green_guard.py", "subprocess"),
+    # 0.14.0: subprocess runs only the plugin's own scripts/owner-inbox via sys.executable, 6 s total, no shell
+    ("ask_guard.py", "subprocess"),
 }
 HOOK_COMMAND = re.compile(r'python3 "\$\{CLAUDE_PLUGIN_ROOT\}/hooks/([a-z_]+\.py)"( [a-z][a-z-]*)?')
 FRONTMATTER_HOOKS = re.compile(r"^hooks:", re.MULTILINE)
@@ -119,6 +121,39 @@ class HookCapabilityTests(unittest.TestCase):
     def test_every_allowlist_entry_is_still_needed(self):
         stale = ALLOWLIST - set(violations(HOOKS, set()))
         self.assertEqual(set(), stale, f"Stale ALLOWLIST entries are pre-approved holes; remove them: {sorted(stale)}")
+
+
+def subprocess_calls(source):
+    """The `subprocess.*(...)` Call nodes in a hook's source."""
+    return [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "subprocess"]
+
+
+class SubprocessShapeTests(unittest.TestCase):
+    def calls(self, name):
+        calls = subprocess_calls((HOOKS / name).read_text(encoding="utf-8"))
+        self.assertTrue(calls, f"{name} no longer calls subprocess; drop this check")
+        return calls
+
+    def test_hooks_never_pass_shell_true(self):
+        for name in ("pr_green_guard.py", "ask_guard.py"):
+            for call in self.calls(name):
+                with self.subTest(hook=name, line=call.lineno):
+                    self.assertFalse([k for k in call.keywords if k.arg == "shell"], f"{name} passes shell=")
+
+    def test_pr_green_guard_argv_starts_with_literal_gh(self):
+        for call in self.calls("pr_green_guard.py"):
+            argv = call.args[0]
+            self.assertIsInstance(argv, ast.List)
+            self.assertEqual("gh", getattr(argv.elts[0], "value", None))
+
+    def test_ask_guard_runs_only_the_owner_inbox_script(self):
+        source = (HOOKS / "ask_guard.py").read_text(encoding="utf-8")
+        self.assertIn('"scripts" / "owner-inbox"', source)
+        self.assertIn("command = [sys.executable, str(script),", source)  # the argv is built from the script path only
+        for call in self.calls("ask_guard.py"):
+            self.assertEqual("BinOp", type(call.args[0]).__name__)  # command + optional --session, no free-form argv
 
 
 class HookRegistrationTests(unittest.TestCase):
