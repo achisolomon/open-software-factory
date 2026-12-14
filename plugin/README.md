@@ -22,6 +22,24 @@ This folder is the plugin itself: `agents/`, `skills/`, `hooks/`, `reference/` a
 
 ## Container host
 
-When a session runs inside the factory's Docker container, the hooks switch to container mode. Two things must both be true: the environment variable `SOFTWARE_FACTORY_HOST` is `container`, and the file `/.dockerenv` exists, so setting the variable on a laptop changes nothing. In container mode the gate stops asking about commands it cannot parse, shells fed from a pipe, and local destructive actions, because the container's own volume is recoverable. It still asks for production commands, irreversible or external actions and changes to where git or gh send requests, and every deny stays a deny. The shell-shape hook, which only exists to keep commands matchable by permission rules, stays silent there.
+When a session runs inside the factory's Docker container, the hooks switch to container mode. Two things must both be true: the environment variable `SOFTWARE_FACTORY_HOST` is `container`, and the marker file `/run/factory-host-container` is a regular file (not a symlink) owned by root that group and others cannot write. The container entrypoint creates it with mode 0444. A repository's `.claude/settings.json` can set the variable, but it cannot create that file, so setting the variable on a laptop or in a repo changes nothing.
+
+In container mode the gate stops asking only about a command it cannot fully parse, and only when the raw text holds none of the risky words (`push`, `reset`, `clean`, `delete`, `deploy`, `apply`, `destroy`, `publish`, `merge`, `rm`, `gh`, `terraform`, `gcloud`, `kubectl`, `firebase`, `aws`, `az`, `curl`, `wget`, `ssh`, `scp`, `eval`). It still asks for:
+
+- production targets
+- external or irreversible actions
+- changes to where git or gh send requests (remote config)
+- local destructive actions (`rm -rf`, `git reset --hard`, `git clean`, `git stash drop`), because the container volume holds the only copy of sign-ins and unpushed work
+- shells fed from a pipe
+- unparsed commands that contain a risky word
+
+Every deny stays a deny. The shell-shape hook, which only exists to keep commands matchable by permission rules, stays silent there.
+
+Residual risks in container mode:
+
+- The firewall allows IP addresses that shared CDNs also serve, and DNS to the allowed resolver only. Another site on the same CDN is reachable.
+- GitHub can be an exfiltration channel with the scoped token. Keep the token's scope and lifetime small.
+- Branch protection must be enforced for administrators too (leave "Do not allow bypassing the above settings" on), or the token can push to protected branches.
+- Keep production secrets in GitHub Environments with required reviewers, never in the container.
 
 License: AGPL-3.0-only (see `LICENSE`).

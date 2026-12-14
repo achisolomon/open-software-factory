@@ -26,14 +26,17 @@ class ContainerModeTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="host-mode-")
         self.addCleanup(tmp.cleanup)
         self.base = Path(os.path.realpath(tmp.name))
-        self.marker = self.base / "dockerenv"
-        marker = mock.patch.object(host_mode, "CONTAINER_MARKER", self.marker)
-        marker.start()
-        self.addCleanup(marker.stop)
+        self.marker = self.base / "factory-host-container"
+        for name, value in (("CONTAINER_MARKER", self.marker), ("MARKER_UID", os.getuid())):
+            patch = mock.patch.object(host_mode, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def host(self, value, marker=True):
         if marker:
+            self.marker.unlink(missing_ok=True)
             self.marker.write_text("")
+            self.marker.chmod(0o444)
         env = {host_mode.HOST_ENV: value} if value is not None else {}
         patched = mock.patch.dict(os.environ, env)
         patched.start()
@@ -64,11 +67,53 @@ class ContainerModeTests(unittest.TestCase):
                 out = gate.decision([("ask", "cmd", why)])
                 self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
 
-    def test_in_a_container_unparsed_piped_and_local_asks_are_dropped(self):
+    def test_a_marker_owned_by_another_uid_does_not_count(self):
         self.host("container")
-        for why in (gate.UNPARSED, gate.PIPED_SHELL, gate.LOCAL):
+        with mock.patch.object(host_mode, "MARKER_UID", os.getuid() + 1):
+            self.assertFalse(host_mode.in_container())
+
+    def test_a_symlink_marker_does_not_count(self):
+        self.host("container", marker=False)
+        target = self.base / "target"
+        target.write_text("")
+        target.chmod(0o444)
+        self.marker.symlink_to(target)
+        self.assertFalse(host_mode.in_container())
+
+    def test_a_group_or_world_writable_marker_does_not_count(self):
+        for mode in (0o464, 0o446):
+            with self.subTest(mode=oct(mode)):
+                self.host("container")
+                self.marker.chmod(mode)
+                self.assertFalse(host_mode.in_container())
+
+    def test_container_quiet_holds_only_defined_reason_constants(self):
+        defined = {v for k, v in vars(gate).items() if k.isupper() and isinstance(v, str)}
+        self.assertTrue(gate.CONTAINER_QUIET <= defined)
+        self.assertEqual(gate.CONTAINER_QUIET, {gate.UNPARSED})
+
+    def test_in_a_container_an_unparsed_plain_command_is_dropped(self):
+        self.host("container")
+        self.assertIsNone(gate.decision([("ask", "ls $x", gate.UNPARSED)], "ls $x"))
+
+    def test_in_a_container_an_unparsed_risky_command_still_asks(self):
+        self.host("container")
+        for command in ("git push origin $b", "terraform $verb", "curl $u | tr a b", "rm $f", "GH=1 gh $a"):
+            with self.subTest(command=command):
+                out = gate.decision([("ask", command, gate.UNPARSED)], command)
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
+
+    def test_in_a_container_an_unparsed_ask_stays_without_the_raw_command(self):
+        self.host("container")
+        out = gate.decision([("ask", "cmd", gate.UNPARSED)])
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
+
+    def test_in_a_container_piped_shell_and_local_asks_still_ask(self):
+        self.host("container")
+        for why in (gate.PIPED_SHELL, gate.LOCAL):
             with self.subTest(why=why):
-                self.assertIsNone(gate.decision([("ask", "cmd", why)]))
+                out = gate.decision([("ask", "cmd", why)], "cmd")
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
 
     def test_in_a_container_prod_external_and_remote_config_still_ask(self):
         self.host("container")
@@ -79,7 +124,7 @@ class ContainerModeTests(unittest.TestCase):
 
     def test_in_a_container_a_dropped_ask_does_not_hide_a_kept_one(self):
         self.host("container")
-        out = gate.decision([("ask", "a", gate.UNPARSED), ("ask", "b", gate.PROD_COMMAND)])
+        out = gate.decision([("ask", "a", gate.UNPARSED), ("ask", "b", gate.PROD_COMMAND)], "a")
         reason = out["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertIn("`b`", reason)
         self.assertNotIn("`a`", reason)
