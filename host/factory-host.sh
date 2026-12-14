@@ -38,7 +38,7 @@ EOF
     need_name
     docker run -d -t --name "factory-$name" --restart unless-stopped \
       "${CAPS[@]}" --pids-limit 2048 --memory "${MEMORY:-2500m}" --cpus "${CPUS:-3}" \
-      -e FACTORY_NAME="$name" -e CAPACITY="${CAPACITY:-1}" -e REPOS="${REPOS:-}" -e EXTRA_DOMAINS="${EXTRA_DOMAINS:-}" \
+      -e FACTORY_NAME="$name" -e CAPACITY="${CAPACITY:-1}" -e REPOS="${REPOS:-}" -e SESSION_PREFIX="${SESSION_PREFIX:-factory}" -e EXTRA_DOMAINS="${EXTRA_DOMAINS:-}" \
       -e DISABLE_AUTOUPDATER=1 -e DISABLE_TELEMETRY=1 -e DISABLE_ERROR_REPORTING=1 \
       -v "factory-$name:/home/node" "$(image)"
     echo "started factory-$name; open claude.ai/code (web, desktop or phone) and pick a \"factory <repo>\" environment" ;;

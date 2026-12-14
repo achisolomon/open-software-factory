@@ -26,8 +26,8 @@ started=0
 for r in $repos; do
   [ -d "/home/node/repos/$r/.git" ] || { echo "skip $r: not a git clone" >&2; continue; }
   ( cd "/home/node/repos/$r" && exec "${AS_NODE[@]}" SOFTWARE_FACTORY_HOST=container claude remote-control \
-      --spawn worktree --capacity "${CAPACITY:-1}" --permission-mode bypassPermissions --name "factory $r" ) &
-  echo "remote-control: factory $r"
+      --spawn worktree --capacity "${CAPACITY:-1}" --permission-mode bypassPermissions --name "${SESSION_PREFIX:-factory} $r" ) &
+  echo "remote-control: ${SESSION_PREFIX:-factory} $r"
   started=$((started + 1))
 done
 [ "$started" -gt 0 ] || { echo "no git clones in /home/node/repos; run setup first" >&2; exit 1; }

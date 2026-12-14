@@ -47,4 +47,6 @@ Each busy session needs about 1 to 1.5 GB with builds and browser tests. An 8 GB
 
 ## Laptop
 
+The same kit runs on a laptop (Apple silicon or Intel). Run it there exactly as on a spare machine, with `SESSION_PREFIX` set so the two machines' sessions have different names, for example `SESSION_PREFIX=laptop ./factory-host.sh up personal`. The sessions then show as `laptop <repo>`. Only sessions started inside a container lose the asks; a Claude session you start in a laptop terminal or editor still asks as before.
+
 On the laptop you steer from, set `SOFTWARE_FACTORY_REMOTE_ONLY=1` in the `env` block of `~/.claude/settings.json`. The laptop then refuses factory work and points you to the host. Status, health and retro still run there.
