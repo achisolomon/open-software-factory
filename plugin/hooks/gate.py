@@ -17,6 +17,11 @@ import sys
 from urllib.parse import parse_qs, urlsplit
 
 from factory_scope import factory_roots
+try:
+    from host_mode import in_container
+except BaseException:  # a missing or broken host_mode.py means laptop mode: every ask stays
+    def in_container():
+        return False
 
 try:
     from approvals import classify, classify_branches, prod_command, single_simple_command
@@ -44,6 +49,7 @@ UNPARSED = "a command the gate could not fully parse, so it asks (contract rule 
 PROD_COMMAND = "a command the project facts list under Prod targets (contract rule 9.7)"
 PIPED_SHELL = "a shell running commands from a pipe the gate cannot read (contract rule 9.7)"
 REMOTE_CONFIG = "a change to where git or gh sends requests, which the approvals check relies on (contract rule 9.7)"
+CONTAINER_QUIET = {UNPARSED}  # the asks that container host mode drops
 
 OP_CHARS = set(";&|()<>")
 OP_RE = re.compile(r";;|&&|\|\||\|&|<<<|<<-|<<|>>|&>>|&>|>&|<&|>\||<>|[;&|()<>]")
@@ -92,6 +98,9 @@ FALLBACK = re.compile(
 )
 
 RISKY = re.compile(r"\b(push|reset|clean|delete|deploy|apply|destroy|publish|merge|rm)\b")
+# container mode keeps asking when the raw text holds RISKY or any of these words
+CONTAINER_RISKY = re.compile(
+    RISKY.pattern + r"|\b(gh|git\s+push|terraform|gcloud|kubectl|firebase|aws|az|curl|wget|ssh|scp|eval)\b")
 
 # Wrappers that run the rest of the line as a command, with the options that take a separate value.
 WRAPPERS = {
@@ -1645,8 +1654,8 @@ def in_factory_project(cwd):
     return bool(factory_roots(cwd))
 
 
-def decision(findings):
-    """The hook output for these findings, or None."""
+def decision(findings, command=None):
+    """The hook output for these findings, or None. `command` is the raw text, used only by container mode."""
     # Literal "deny" / "ask" only, never a variable: the plugin directory review must see this hook cannot approve.
     denies = [f for f in findings if f[0] == "deny"]
     if denies:
@@ -1657,6 +1666,10 @@ def decision(findings):
             "Use the Edit or Write tool for file changes (contract rule 9.12).")
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                        "permissionDecisionReason": reason}}
+    if in_container() and command is not None and not CONTAINER_RISKY.search(command):
+        # an unparsed plain command only touches the container's own volume; local and piped-shell asks stay (the volume
+        # holds the only copy of sign-ins and unpushed work)
+        findings = [f for f in findings if f[2] not in CONTAINER_QUIET]
     if findings:
         what = "; ".join(dict.fromkeys(f"`{w[:120]}` is {why}" for _, w, why in findings))
         reason = f"Software Factory gate: {what}. Approve only if the user approved this exact action."
@@ -1688,7 +1701,7 @@ def main():
                                                      "payload": payload}))
     except Exception:  # in scope, so an internal error fails toward asking
         findings = [("ask", command.strip()[:120], UNPARSED)]
-    out = decision(findings)
+    out = decision(findings, command)
     if out:
         print(json.dumps(out))
     return 0

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 
 HOOK = Path(__file__).resolve().parents[1] / "plugin" / "hooks" / "ask_guard.py"
@@ -20,6 +21,10 @@ class AskGuardTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.project = Path(self.tmp.name)
+        # A tagged question that passes is filed in the owner inbox; keep that out of the real state folder.
+        patch = unittest.mock.patch.dict("os.environ", {"SOFTWARE_FACTORY_HOME": str(self.project / "state")})
+        patch.start()
+        self.addCleanup(patch.stop)
         (self.project / "docs" / "factory").mkdir(parents=True)
         (self.project / "docs" / "factory" / "status.md").write_text("# Status\n")
 

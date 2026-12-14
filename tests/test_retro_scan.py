@@ -745,6 +745,10 @@ HOOK_MESSAGES = {  # one real message form per row of HOOK_SLUGS, made-up names
     "reply-check": "Stop hook error: Software Factory reply check:\n- Status line missing.\nFix your reply.",
     "ask-no-owner-tag": "PreToolUse:AskUserQuestion hook error: Blocked: the question 'Pick a db' has a recommended "
                         "option and no owner tag.",
+    "prior-answer": "PreToolUse:AskUserQuestion hook error: Blocked: a record may already answer this question: "
+                    "docs/factory/decisions.md:4: \"use postgres\".",
+    "pr-not-green": "PreToolUse:AskUserQuestion hook error: PR #12 has 1 checks not green (lint). "
+                    "Fix or quarantine the failing part, wait for green, then ask.",
     "question-no-owner-tag": "Stop hook error: Blocked: your last message ends with a question that has no owner tag. "
                              "Otherwise decide it yourself.",
     "no-wait": "PreToolUse:Bash hook error: Software Factory: this command blocks your turn (sleep 90). "

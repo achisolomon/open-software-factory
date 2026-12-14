@@ -2,6 +2,20 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.14.0 (2026-12-14)
+
+Run the factory in containers on a spare machine, with approvals off, and steer every session from claude.ai/code, the Claude desktop app or the phone app. Fewer questions reach you, and none that a record already answers.
+
+**What to do:** nothing is required on a laptop. To use a container host, follow [host/README.md](host/README.md), and read its "Before you turn approvals off" section first: branch protection must bind admins, and prod secrets must sit in GitHub Environments with reviewers.
+
+- **Container host kit (`host/`).** One container per GitHub owner, one `claude remote-control` per repo. A default-deny firewall allows only the Claude, GitHub, npm and PyPI hosts, with DNS answered only for those names. `factory-host.sh` builds, sets up, starts, stops and imports your retro history. The image can add Java, PHP, Playwright or Terraform for a project's tests.
+- **Container mode in the gates.** When the host sets `SOFTWARE_FACTORY_HOST=container` and a root-owned marker exists, the gate stops asking about plain commands it cannot parse. Prod promotion, prod applies, pushes, cloud CLIs, network tools, local and piped shells still ask.
+- **Owner inbox.** `owner-inbox add|list|answer|clear` keeps one queue of tagged questions for all sessions, so they reach you once per wave.
+- **Prior-answer check.** A question that `docs/factory/decisions.md` or the project facts already answer is sent back to the agent with the line that answers it. Questions tagged `[prod]`, `[gate]`, `[cost]` or `[delete]` always reach you.
+- **Handover at 200K tokens.** A hook tells the Team Lead to write a handover (goal issue, worktrees, what is safe to clear) when the session passes 200K tokens; `SOFTWARE_FACTORY_HANDOVER_TOKENS` changes the limit.
+- **No merge question over red CI.** A question about a PR is refused while any check on it is failing or pending.
+- **Retro in the container.** The daily retro runs on Linux inside each container; import your laptop history once with `factory-host.sh import-state`.
+
 ## 0.13.0 (2026-12-13)
 
 A DBA joins the team. Changes to a schema, a migration or SQL get a database review once per epic, and a change that drops or truncates a table or column gets one on that task.
