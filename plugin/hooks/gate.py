@@ -17,7 +17,11 @@ import sys
 from urllib.parse import parse_qs, urlsplit
 
 from factory_scope import factory_roots
-from host_mode import in_container
+try:
+    from host_mode import in_container
+except BaseException:  # a missing or broken host_mode.py means laptop mode: every ask stays
+    def in_container():
+        return False
 
 try:
     from approvals import classify, classify_branches, prod_command, single_simple_command
