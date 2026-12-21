@@ -103,6 +103,31 @@ class ContainerModeTests(unittest.TestCase):
                 out = gate.decision([("ask", command, gate.UNPARSED)], command)
                 self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
 
+    def test_in_a_container_an_unparsed_gh_read_or_pr_command_is_dropped(self):
+        self.host("container")
+        for command in ("until s=$(gh run view 12 --json status -q .status); [ \"$s\" = completed ]; do sleep 30; done",
+                        "n=$(gh pr list --json number -q length); echo $n",
+                        "gh pr view 7 --json body | grep -c x",
+                        "gh issue comment 5 --body-file $f"):
+            with self.subTest(command=command):
+                self.assertIsNone(gate.decision([("ask", command, gate.UNPARSED)], command))
+
+    def test_in_a_container_an_unparsed_gh_write_or_runtime_form_still_asks(self):
+        self.host("container")
+        for command in ("gh api -X DELETE repos/o/r/git/refs/heads/$b", "gh api --method=post $u",
+                        "gh api -X $m repos/o/r", "gh $sub list", "gh secret set K < $f", "gh repo edit $r",
+                        "gh auth token | tr a b", "gh release create $t", "gh pr merge $n",
+                        "gh variable set K --body $v", "gh workflow disable $w", "x=$(gh alias list)"):
+            with self.subTest(command=command):
+                out = gate.decision([("ask", command, gate.UNPARSED)], command)
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
+
+    def test_outside_a_container_an_unparsed_gh_command_still_asks(self):
+        self.host(None)
+        command = "n=$(gh pr list --json number -q length); echo $n"
+        out = gate.decision([("ask", command, gate.UNPARSED)], command)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
+
     def test_in_a_container_an_unparsed_ask_stays_without_the_raw_command(self):
         self.host("container")
         out = gate.decision([("ask", "cmd", gate.UNPARSED)])
