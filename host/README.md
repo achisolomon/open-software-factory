@@ -36,7 +36,7 @@ Make the token fine-grained: only the repos the factory works on, with Contents,
 
 ## What stays protected, and what does not
 
-- Still asks inside the container: prod targets from the project facts, irreversible or external actions, changes to git or gh remotes, local destructive commands (`rm -rf`, `git reset --hard`, `git clean`), piped shells, and unparsed commands that name a risky tool. The prompt reaches your phone.
+- Still asks inside the container: prod targets from the project facts, irreversible or external actions, changes to git or gh remotes, local destructive commands (`rm -rf`, `git reset --hard`, `git clean`), piped shells, and unparsed commands that name a risky tool. A compound `gh` command for pull request, issue or run work no longer asks, since `gh` there uses a token scoped to the factory repos. The prompt reaches your phone.
 - Container mode is on only when `SOFTWARE_FACTORY_HOST=container` is set and the root-owned marker `/run/factory-host-container` exists. The entrypoint creates it, and a repo setting cannot.
 - DNS goes through a local dnsmasq that answers only allowlisted names. Only dnsmasq can reach the upstream resolver, if the kernel supports the owner match. The log says when it does not.
 - Residual risk: the allowlisted names sit on shared CDN addresses, so another site on the same address is reachable by name in the TLS handshake. GitHub itself can carry data out to another account. A hostname-checking proxy would close the first gap. Nothing closes the second except keeping secrets out of the container.

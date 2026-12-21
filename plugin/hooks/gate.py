@@ -100,7 +100,14 @@ FALLBACK = re.compile(
 RISKY = re.compile(r"\b(push|reset|clean|delete|deploy|apply|destroy|publish|merge|rm)\b")
 # container mode keeps asking when the raw text holds RISKY or any of these words
 CONTAINER_RISKY = re.compile(
-    RISKY.pattern + r"|\b(gh|git\s+push|terraform|gcloud|kubectl|firebase|aws|az|curl|wget|ssh|scp|eval)\b")
+    RISKY.pattern + r"|\b(git\s+push|terraform|gcloud|kubectl|firebase|aws|az|curl|wget|ssh|scp|eval)\b")
+# gh in a container runs on the owner's token scoped to the factory repos (contents, PRs, issues), so a compound
+# command with gh in it no longer asks. These gh forms still ask: a write method on gh api, a method, subcommand or
+# alias built at run time, and the subcommands that reach past PR and issue work.
+CONTAINER_GH_RISKY = re.compile(
+    r"\b(post|put|patch|delete)\b|(-X|--method)[\s=]*[$`\"']|\bgh\s+[$`\"'{]"
+    r"|\bgh\s+(secret|auth|repo|release|ruleset|ssh-key|gpg-key|extension|alias|config|codespace|attestation"
+    r"|cache\s+delete|variable\s+(set|delete)|workflow\s+(enable|disable))\b", re.I)
 
 # Wrappers that run the rest of the line as a command, with the options that take a separate value.
 WRAPPERS = {
@@ -1666,7 +1673,8 @@ def decision(findings, command=None):
             "Use the Edit or Write tool for file changes (contract rule 9.12).")
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                        "permissionDecisionReason": reason}}
-    if in_container() and command is not None and not CONTAINER_RISKY.search(command):
+    if in_container() and command is not None and not CONTAINER_RISKY.search(command) \
+            and not CONTAINER_GH_RISKY.search(command):
         # an unparsed plain command only touches the container's own volume; local and piped-shell asks stay (the volume
         # holds the only copy of sign-ins and unpushed work)
         findings = [f for f in findings if f[2] not in CONTAINER_QUIET]
