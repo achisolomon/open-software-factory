@@ -1,0 +1,8 @@
+date,version,headline,notes
+2026-12-05,0.11.2,Retro covers all projects; prod-only approvals,Retro reads every project with lessons and action items; prod-only approvals default (merge to main and non-prod applies need no yes); daily KPI email and KPI history store; daily retro meeting with all agents
+2026-12-06,0.11.3 to 0.12.1,SRE agent; safer cleanup; retro fixes,New SRE Engineer agent and alert-lint; cleanup never removes uncommitted work; retro writes one KPI row per project per run; tokens per PR now excludes cache reads
+2026-12-11,0.12.2,Only production changes ask,Issue work never asks; PR create/edit/close and non-prod merges pass; tags and releases pass; approval matrix test (47 no-ask and 34 ask)
+2026-12-12,0.12.3 to 0.12.6,Chief of Staff answers dialogs,CoS PermissionRequest hook approves plain gh and git when every gate passes; Team Lead decides more itself and a Stop hook refuses untagged questions; real dialogs are counted; CoS reruns CI and updates PR branches
+2026-12-13,0.13.0,DBA agent,DBA reviews schema and SQL changes once per epic; DROP or TRUNCATE always reviewed
+2026-12-14,0.14.0,Container host; owner inbox; prior-answer check,Containers with approvals off and a default-deny firewall; one owner inbox for tagged questions; questions already answered in decisions.md go back to the agent; handover at 200K tokens; no merge question over red CI
+2026-12-21,PR 759 (unreleased),Container gh gate; 7 retro rules,Compound gh pr/issue/run commands pass the gate in containers; 7 retro overlay rules went live (issue work never asks; green CI before merge hand-off; plain commands)
