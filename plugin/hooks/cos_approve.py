@@ -19,6 +19,19 @@ They are allowlists where they can be:
   approvals.py proves it: the PR head, or the run (a pull_request or merge_group CI run), is non-prod;
 - gh never names a host other than github.com, and never reads a local file: a body or notes file in the project is
   read here and passed inline (updatedInput); any other file argument gets no answer.
+- gh workflow and gh variable answer only list and view, list and get; enable, disable, set and delete ask;
+- gh workflow run only as `<workflow> --ref <branch> -R <origin>` with no input flag, and only when approvals.py
+  proves the ref is a branch listed non-prod, the workflow sits in an explicit non-prod `dir:` entry and no prod one,
+  and its file on the ref is the same blob as on the default branch (a dev deploy; prod still asks);
+- mkdir [-p] <path>... answers only when every path (no "..") resolves, links followed, inside the factory root (also
+  with the sandbox off: it only creates folders in the root);
+- npm answers only as `npm --prefix <dir> ci|install|test|run|run-script`, dir inside the factory root with no .npmrc
+  up to the root, sandbox known on (the user or a managed settings file sets sandbox.enabled true; project and local
+  files can only turn it off; no excludedCommands entry covers it), no registry, config, prefix, global,
+  location, workspace, install-strategy or script-shell option, and --ignore-scripts on ci and install;
+- a plugin script run by absolute path answers only for the read-only calls `retro-check check|now|trend|scrub` and
+  `owner-rules check`, resolved to a file directly in this plugin's scripts folder, sandbox known on, and the other
+  PreToolUse Bash hooks that judge it (retro_approve_guard, no_wait, shell_shape) stay silent or allow.
 Then gate.py and approvals.py, run on the command that will run, must both stay silent (or allow). Everything else
 prints nothing, so the owner's normal prompt opens. Any fault prints nothing. Kill switch: <state home>/cos-approve-off.
 
@@ -39,7 +52,7 @@ import time
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from approval_ledger import allow, home_dir  # noqa: E402
+from approval_ledger import MANAGED_DIRS, allow, bash_rule_matches, home_dir  # noqa: E402
 from approvals import single_simple_command  # noqa: E402
 from factory_scope import MARKER  # noqa: E402
 import gate  # noqa: E402
@@ -52,15 +65,27 @@ GIT_SUBS = {"add", "commit", "fetch", "pull", "switch", "checkout", "branch", "t
             "restore", "rm", "mv", "status", "log", "diff", "show", "rev-parse"}
 GIT_SUB_SUBS = {"worktree": {"add", "remove", "prune", "list"}, "stash": {"push", "apply", "list", "show"}}
 GH_SUBS = {"issue", "pr", "label", "project", "api", "search"}
-GH_SUB_SUBS = {"release": {"create", "edit", "view", "list"}, "run": {"view", "list", "watch", "rerun"}, "repo": {"view"}}
+GH_SUB_SUBS = {"release": {"create", "edit", "view", "list"}, "run": {"view", "list", "watch", "rerun"},
+               "repo": {"view"}, "workflow": {"list", "view", "run"}, "variable": {"list", "get"}}
+NPM_SUBS = {"ci", "install", "test", "run", "run-script"}
+# npm options that move the config, the registry or the install location (npm accepts unambiguous prefixes)
+NPM_REFUSED_LONG = ("--registry", "--userconfig", "--globalconfig", "--prefix", "--global", "--location",
+                    "--install-strategy", "--workspace", "--workspaces", "--script-shell")
+SCRIPTS = HOOKS.parent / "scripts"
+# The only plugin scripts and first words answered: read-only checks. Every other script or verb (retro-schedule,
+# retro-daily, retro-digest, scratch-clean, retro-check apply|publish|approve and kin) asks.
+SCRIPT_VERBS = {"retro-check": {"check", "now", "trend", "scrub"}, "owner-rules": {"check"}}
+# Other PreToolUse Bash hooks that judge a plugin script command; each must stay silent or allow
+SCRIPT_HOOKS = ("retro_approve_guard.py", "no_wait.py", "shell_shape.py")
 GH_REPO_FLAGS = ("-R", "--repo")
 # gh commands that need `<number> -R <origin>` and an approvals.py allow (it reads the PR head or the run); the value is
 # the bool flags they may carry
-PINNED_GH = {("pr", "update-branch"): (), ("run", "rerun"): ("--failed",)}
+PINNED_GH = {("pr", "update-branch"): (), ("run", "rerun"): ("--failed",), ("workflow", "run"): ()}
 GH_FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
 API_METHODS = {"GET", "POST", "PATCH", "PUT", "DELETE"}
-SHAPE_WORDS = ({"git", "gh", "bash", "complex", "unknown", "other"} | GIT_SUBS | set(GIT_SUB_SUBS) | GH_SUBS
-               | set(GH_SUB_SUBS) | API_METHODS | set().union(*GIT_SUB_SUBS.values(), *GH_SUB_SUBS.values()))
+SHAPE_WORDS = ({"git", "gh", "bash", "complex", "unknown", "other", "mkdir", "npm", "plugin-script"} | GIT_SUBS
+               | set(GIT_SUB_SUBS) | GH_SUBS | NPM_SUBS | set(GH_SUB_SUBS) | API_METHODS
+               | set().union(*GIT_SUB_SUBS.values(), *GH_SUB_SUBS.values()))
 
 # git options that run another program or read a template. git accepts any unambiguous prefix of a long option, so a
 # word that is a prefix of one of these counts as it.
@@ -146,7 +171,121 @@ def program_shape(words):
             second = rest[1] if len(rest) > 1 else ""
             return second in GH_SUB_SUBS[sub], f"gh {sub} {second}".strip()
         return sub in GH_SUBS, f"gh {sub}"
-    return False, program
+    return local_shape(words)
+
+
+def local_shape(words):
+    """(in class, shape) for the local classes: mkdir [-p], npm --prefix <dir> <sub>, and a plugin script run by its
+    absolute path. Every other program is outside the class."""
+    name = words[0]
+    if name == "mkdir":
+        paths = words[1:]
+        return bool(paths) and all(w == "-p" or not w.startswith("-") for w in paths) \
+            and any(w != "-p" for w in paths), "mkdir"
+    if name == "npm":
+        in_class = words[1:2] == ["--prefix"] and len(words) > 3 and words[3] in NPM_SUBS
+        return in_class, f"npm {words[3]}" if in_class else "npm"
+    if name.startswith("/") and is_read_only_script_call(words):
+        return True, "plugin-script"
+    return False, "other"
+
+
+def is_read_only_script_call(words):
+    """True when words[0] resolves, links followed, to a regular file directly inside this plugin's scripts folder and
+    the script and its first word are on the read-only allowlist (SCRIPT_VERBS)."""
+    real = Path(os.path.realpath(words[0]))
+    allowed = SCRIPT_VERBS.get(real.name, ())
+    return real.parent == SCRIPTS and real.is_file() and words[1:2] != [] and words[1] in allowed
+
+
+def mkdir_inside(path, cwd, root):
+    """True when mkdir -p of path stays inside root: no ".." part, no dangling link, and the nearest existing ancestor
+    resolves (links followed) inside root."""
+    if ".." in Path(path).parts:
+        return False
+    probe = os.path.join(cwd, path)
+    while not os.path.lexists(probe):
+        probe = os.path.dirname(probe)
+    return os.path.exists(probe) and inside(Path(os.path.realpath(probe)), root)
+
+
+def local_reason(words, payload, cwd, root, env):
+    """Why a mkdir, npm or plugin-script command gets no answer, or None."""
+    if words[0] == "mkdir":
+        # Answered even with the sandbox off, on purpose: mkdir only creates folders inside the factory root.
+        return None if all(mkdir_inside(w, cwd, root) for w in words[1:] if w != "-p") else "outside-root"
+    sandbox_off = (payload.get("tool_input") or {}).get("dangerouslyDisableSandbox") is True
+    if sandbox_off or not sandbox_known_on(words, cwd, env, root):
+        return "unsandboxed"
+    if words[0] == "npm":
+        return npm_reason(words, cwd, root)
+    if any(pre_hook_says_no(hook, payload, env) for hook in SCRIPT_HOOKS):
+        return "script-hook-ask"
+    return None
+
+
+def trusted_settings():
+    """The settings files an agent cannot write: the user's and the managed ones."""
+    files = [user_settings()]
+    for base in MANAGED_DIRS:
+        files += [base / "managed-settings.json", *sorted((base / "managed-settings.d").glob("*.json"))]
+    return files
+
+
+def excluded_from_sandbox(patterns, command):
+    """True when a sandbox.excludedCommands list is malformed or one of its patterns covers the command."""
+    if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
+        return True
+    return any(bash_rule_matches(spec, [command])
+               or bash_rule_matches(spec.removesuffix("*").removesuffix(":").rstrip() + ":*", [command])
+               for spec in patterns)
+
+
+def sandbox_known_on(words, cwd, env, root):
+    """True when the user or a managed settings file sets sandbox.enabled to true, no settings file (project and local
+    ones included, which an agent can write and which can only turn it off) sets anything else, and no
+    excludedCommands entry covers the command. A missing key counts as unknown; an unreadable file raises, so the
+    request falls to the owner."""
+    trusted = trusted_settings()
+    command, on = " ".join(words), False
+    for path in [*trusted, *(p for p in ask_rule_files(cwd, env, root) if p not in trusted)]:
+        try:
+            data = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        sandbox = data.get("sandbox") if isinstance(data, dict) else None
+        if not isinstance(sandbox, dict):
+            continue
+        if "enabled" in sandbox:
+            if sandbox["enabled"] is not True:
+                return False
+            on = on or path in trusted
+        if "excludedCommands" in sandbox and excluded_from_sandbox(sandbox["excludedCommands"], command):
+            return False
+    return on
+
+
+def has_npmrc(target, root):
+    """True when target or a folder above it, up to root, holds a .npmrc (it can set a registry or a script shell)."""
+    return any(os.path.lexists(folder / ".npmrc") for folder in (target, *target.parents) if inside(folder, root))
+
+
+def npm_reason(words, cwd, root):
+    """Why `npm --prefix <dir> <sub> ...` gets no answer, or None: dir inside root with no .npmrc up to the root, no
+    option that moves the config, registry, workspace or install location, and --ignore-scripts on ci and install."""
+    rest = words[1:]
+    target = Path(os.path.realpath(os.path.join(cwd, rest[1])))
+    if not (target.is_dir() and inside(target, root)):
+        return "outside-root"
+    if has_npmrc(target, root):
+        return "npmrc"
+    for word in rest[2:]:
+        short_letters = word.startswith("-") and not word.startswith("--") and set(word[1:]) & {"g", "w"}
+        if short_letters or long_prefix_of(word, NPM_REFUSED_LONG) or word.startswith(("--no-", "--ignore-scripts=")):
+            return "npm-flag"
+    if rest[2] in ("ci", "install") and "--ignore-scripts" not in rest[3:]:
+        return "npm-scripts"
+    return None
 
 
 def gh_args(words):
@@ -542,8 +681,10 @@ def pin_unproven(words, root):
         return False
     extras = [w for w in without_repo_option(words[1:])[2:] if w not in flags]
     repos = gate.gh_repo_option(words[1:])
-    return not (len(extras) == 1 and re.fullmatch(r"[0-9]+", extras[0]) and len(repos) == 1
-                and not gate.other_repo(repos[0], str(root)))
+    own_repo_pinned = len(repos) == 1 and not gate.other_repo(repos[0], str(root))
+    if without_repo_option(words[1:])[:2] == ["workflow", "run"]:
+        return not own_repo_pinned  # approvals.py parses the workflow, --ref and every refused input flag
+    return not (len(extras) == 1 and re.fullmatch(r"[0-9]+", extras[0]) and own_repo_pinned)
 
 
 def gh_reason(words, env, cwd, root):
@@ -617,8 +758,10 @@ def judge_request(payload, env):
     final = words
     if words[0] == "git":
         reason = git_reason(words, payload, cwd, root)
-    else:
+    elif words[0] == "gh":
         reason, final = gh_reason(words, env, cwd, root)
+    else:
+        reason = local_reason(words, payload, cwd, root, env)
     if reason:
         return "owner", reason, shape, None
     run = payload if final == words else with_command(payload, final)
