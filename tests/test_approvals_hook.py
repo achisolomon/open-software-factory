@@ -30,7 +30,7 @@ BLANK_ENV = dict.fromkeys(("PGHOST", "PGHOSTADDR", "PGSERVICE", "MYSQL_HOST", "D
                            "TF_WORKSPACE", "CLAUDE_PROJECT_DIR", "TMPDIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME",
                            "FAKE_GH_SLEEP", "FAKE_GH_FAIL", "FAKE_GH_CONTENTS_FAIL", "FAKE_GH_CONTENTS_SLEEP",
                            "FAKE_GH_DEFAULT_FAIL", "FAKE_GH_SOCKET", "FAKE_GH_SOCKET_FAIL", "FAKE_GH_LOG",
-                           "FAKE_TF_LOG"), "")
+                           "FAKE_TF_LOG", "FAKE_GH_NOREF", "FAKE_GH_SHA_REF", "FAKE_GH_SHA_DEFAULT"), "")
 DEFAULT_PROD = "branch:main, tag:*, dir:infra/prod, workspace:prod"
 DEFAULT_NONPROD = "branch:dev, branch:*, dir:infra/dev, workspace:dev"
 MERGE = "gh pr merge 12 --squash --match-head-commit abc123"
@@ -53,6 +53,13 @@ if [ "$1" = "api" ]; then
       [ -n "$FAKE_GH_CONTENTS_SLEEP" ] && exec sleep "$FAKE_GH_CONTENTS_SLEEP"
       cat "$FAKE_GH_FACTS"; exit 0;;
     *actions/runs/*|*actions/workflows/*) cat "$FAKE_GH_RUN"; exit 0;;
+    *git/ref/heads/*) [ -n "$FAKE_GH_NOREF" ] && exit 1; echo '{}'; exit 0;;
+    *contents/.github/*)
+      case "$*" in
+        *"heads%2F$(cat "$FAKE_GH_DEFAULT") --jq"*) echo "${FAKE_GH_SHA_DEFAULT:-aaa}";;
+        *) echo "${FAKE_GH_SHA_REF:-aaa}";;
+      esac
+      exit 0;;
     *)
       [ -n "$FAKE_GH_DEFAULT_FAIL" ] && exit 1
       cat "$FAKE_GH_DEFAULT"; exit 0;;
@@ -609,6 +616,19 @@ class WorkflowRunTests(ProjectFixture):
     def setUp(self):
         super().setUp()
         (self.base / "run.json").write_text(json.dumps(run_info(path=".github/workflows/deploy-dev.yml")))
+        self.write_facts(self.facts_text(DEFAULT_PROD, f"{DEFAULT_NONPROD}, dir:.github/workflows/deploy-dev.yml"))
+
+    def test_a_workflow_changed_on_the_ref_is_prod(self):
+        self.assertIn("differs", self.assert_prod(self.RUN, env={"FAKE_GH_SHA_REF": "bbb"}))
+
+    def test_a_workflow_no_non_prod_dir_lists_is_prod(self):
+        self.write_facts(self.facts_text(DEFAULT_PROD, DEFAULT_NONPROD))
+        self.assertIn("not listed", self.assert_prod(self.RUN))
+        self.write_facts(self.facts_text(DEFAULT_PROD, f"{DEFAULT_NONPROD}, dir:.github/workflows/*"))
+        self.assertIn("not listed", self.assert_prod(self.RUN))
+
+    def test_a_tag_named_ref_is_prod(self):
+        self.assert_prod("gh workflow run deploy.yml --ref v1 -R o/r", env={"FAKE_GH_NOREF": "1"})
 
     def test_a_run_on_a_non_prod_branch_is_non_prod_and_gate_stays_silent(self):
         self.assert_non_prod(self.RUN)

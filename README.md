@@ -16,7 +16,7 @@ A real run on [aitoolreview.ai](https://aitoolreview.ai): the Team Lead dispatch
 
 https://github.com/user-attachments/assets/8dabfe4a-e521-4b5e-9639-d8af3ca6259e
 
-The agents are checked too: 36 behavior evals and 2505 offline tests guard their rules and approval gates.
+The agents are checked too: 36 behavior evals and 2511 offline tests guard their rules and approval gates.
 
 ## What you get
 

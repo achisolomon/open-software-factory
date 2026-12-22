@@ -524,9 +524,10 @@ def parse_workflow_run(args):
 
 
 def workflow_run_verdict(args, tool, cwd, env, working, root, deadline):
-    """`gh workflow run <id or file> --ref <branch> -R <origin>`: a dev deploy. The ref must be a non-prod branch, the
-    workflow file (read from GitHub by id or file name) must sit outside every prod `dir:` entry, and no input can be
-    given."""
+    """`gh workflow run <id or file> --ref <branch> -R <origin>`: a dev deploy. The ref must be a real branch listed
+    non-prod; the workflow file (read from GitHub by id or file name) must sit outside every prod `dir:` entry and
+    inside an explicit non-prod `dir:` entry (the owner lists the dev deploy workflow once); the file on the ref must be
+    the same blob as on the default branch, so a branch cannot run a workflow it changed; and no input can be given."""
     workflow, ref, repo = parse_workflow_run(args)
     origin = origin_slug(root, env, deadline)
     if gate_module().repo_slug(repo) != origin:
@@ -537,7 +538,16 @@ def workflow_run_verdict(args, tool, cwd, env, working, root, deadline):
     default, facts = all_facts(tool, origin, working, cwd, env, deadline)
     if not branch_non_prod(ref, default, facts):
         raise Prod(f"the ref `{ref}` is not listed as a non-prod branch (or is also prod)")
-    refuse_prod_workflow(str(info.get("path") or ""), facts)
+    path = str(info.get("path") or "")
+    refuse_prod_workflow(path, facts)
+    if not all(any(k == "dir" and not is_glob(v) and entry_matches(k, v, path) for k, v in f.nonprod) for f in facts):
+        raise Prod(f"the workflow `{path}` is not listed as a non-prod dir")
+    github_api(tool, [f"repos/{origin}/git/ref/heads/{quote(ref, safe='/')}"], cwd, env, deadline)  # a branch, no tag
+    file_url = f"repos/{origin}/contents/{quote(path, safe='/')}?ref="
+    shas = [github_api(tool, [file_url + quote("refs/heads/" + name, safe=""), "--jq", ".sha"], cwd, env,
+                       deadline).strip() for name in (ref, default)]
+    if not shas[0] or shas[0] != shas[1]:
+        raise Prod(f"the workflow file on `{ref}` differs from the default branch")
     return f"workflow run on the non-prod ref `{ref}`"
 
 
@@ -725,7 +735,8 @@ def apply_check(words, args, tool, cwd, env, working, root, deadline):
 
 
 GH_VERDICTS = {("gh", "pr", "close"): close_verdict, ("gh", "pr", "update-branch"): update_branch_verdict,
-               ("gh", "run", "rerun"): rerun_verdict, ("gh", "workflow", "run"): workflow_run_verdict}  # `gh pr merge` is the default verdict
+               ("gh", "run", "rerun"): rerun_verdict,
+               ("gh", "workflow", "run"): workflow_run_verdict}  # `gh pr merge` is the default verdict
 
 
 def prove_non_prod(words, cwd, env, payload):

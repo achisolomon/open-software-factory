@@ -670,10 +670,14 @@ class LocalClassTests(CosApproveBase):
         super().setUp()
         self.scripts = self.base / "plugin-scripts"
         self.scripts.mkdir()
-        self.tool = self.scripts / "scratch-clean"
+        self.tool = self.scripts / "owner-rules"
         self.tool.write_text("#!/bin/sh\n")
         self.retro_check = self.scripts / "retro-check"
         self.retro_check.write_text("#!/bin/sh\n")
+        for name in ("retro-schedule", "scratch-clean"):
+            (self.scripts / name).write_text("#!/bin/sh\n")
+        self.settings = self.home / "settings.json"
+        self.settings.write_text(json.dumps({"sandbox": {"enabled": True}}))
         patcher = mock.patch.object(cos_approve, "SCRIPTS", self.scripts)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -723,51 +727,82 @@ class LocalClassTests(CosApproveBase):
         self.assert_silent(("npm --prefix web ci", "npm --prefix web install left-pad"), "npm-scripts")
 
     def test_npm_flags_that_move_config_or_location_ask(self):
-        self.assert_silent(("npm --prefix web test -g", "npm --prefix web test --global", "npm --prefix web test --glob",
-                            "npm --prefix web test --registry=https://x.example", "npm --prefix web test --registry x",
+        self.assert_silent(("npm --prefix web test -g", "npm --prefix web test --global",
+                            "npm --prefix web test --glob", "npm --prefix web test --registry=https://x.example", "npm --prefix web test --registry x",
                             "npm --prefix web test --userconfig x", "npm --prefix web test --globalconfig x",
                             "npm --prefix web test --prefix=/", "npm --prefix web test --prefix /x",
                             "npm --prefix web test --location=global", "npm --prefix web test -gf",
+                            "npm --prefix web test -w pkg", "npm --prefix web test --workspace=pkg",
+                            "npm --prefix web test --workspaces", "npm --prefix web test --install-strategy=nested",
+                            "npm --prefix web test --script-shell=/bin/sh",
                             "npm --prefix web ci --ignore-scripts --no-ignore-scripts",
                             "npm --prefix web ci --ignore-scripts --ignore-scripts=false"), "npm-flag")
 
     def test_npm_prefix_outside_the_root_or_missing_asks(self):
         (self.project / "web-link").symlink_to(self.outside)
-        self.assert_silent((f"npm --prefix {self.outside} test", "npm --prefix ../.. test", "npm --prefix web-link test",
-                            "npm --prefix nope test"), "outside-root")
+        self.assert_silent((f"npm --prefix {self.outside} test", "npm --prefix ../.. test",
+                            "npm --prefix web-link test", "npm --prefix nope test"), "outside-root")
 
     def test_bare_npm_and_other_npm_subcommands_ask(self):
         self.assert_silent(("npm test", "npm install", "npm --prefix web publish", "npm --prefix web exec x",
                             "npm --prefix=web test", "npm --prefix web"), "not-in-class")
 
-    def test_plugin_script_by_absolute_path_is_allowed(self):
-        self.assert_allowed((f"{self.tool} --dry-run x", f"{self.retro_check} list"))
+    def test_read_only_plugin_script_calls_by_absolute_path_are_allowed(self):
+        self.assert_allowed((f"{self.tool} check x", f"{self.retro_check} check x",
+                             f"{self.retro_check} now --project p", f"{self.retro_check} trend --project p",
+                             f"{self.retro_check} scrub f.md"))
         self.assertEqual(self.last_log()["shape"], "plugin-script")
 
     def test_plugin_script_with_sandbox_off_asks(self):
-        self.assert_silent((str(self.tool),), "unsandboxed", sandbox_off=True)
+        self.assert_silent((f"{self.tool} check x",), "unsandboxed", sandbox_off=True)
+
+    def test_plugin_script_asks_unless_a_settings_file_says_sandbox_enabled(self):
+        for label, text in (("off", {"sandbox": {"enabled": False}}), ("no key", {}),
+                            ("string", {"sandbox": {"enabled": "true"}})):
+            with self.subTest(label=label):
+                self.settings.write_text(json.dumps(text))
+                self.assert_silent((f"{self.tool} check x", "npm --prefix web test"), "unsandboxed")
+        self.settings.write_text(json.dumps({"sandbox": {"enabled": True}}))
+        (self.project / ".claude").mkdir(exist_ok=True)
+        (self.project / ".claude" / "settings.local.json").write_text(json.dumps({"sandbox": {"enabled": False}}))
+        self.assert_silent((f"{self.tool} check x",), "unsandboxed")
+
+    def test_other_plugin_scripts_and_verbs_ask(self):
+        scratch_clean, check = self.scripts / "scratch-clean", self.retro_check
+        self.assert_silent((f"{self.scripts}/retro-schedule install", f"{scratch_clean} --discard-changes x",
+                            f"{check} apply cands.json", f"{check} publish r.md", f"{check} approve x",
+                            f"{check} drop x", f"{check} repair x", f"{self.tool} affected x", str(self.tool),
+                            f"{check} --help"), "not-in-class")
 
     def test_a_path_outside_the_scripts_folder_or_relative_asks(self):
         other = self.base / "tools"
         other.mkdir()
-        (other / "scratch-clean").write_text("")
-        self.assert_silent((f"{other}/scratch-clean", "scripts/scratch-clean", "scratch-clean",
-                            f"{self.scripts}/missing", str(self.scripts)), "not-in-class")
+        (other / "retro-check").write_text("")
+        self.assert_silent((f"{other}/retro-check check x", "scripts/retro-check check x", "retro-check check x",
+                            f"{self.scripts}/missing check", str(self.scripts)), "not-in-class")
 
     def test_a_project_link_named_like_a_plugin_script_but_pointing_elsewhere_asks(self):
         elsewhere = self.base / "evil"
         elsewhere.write_text("")
-        (self.project / "scratch-clean").symlink_to(elsewhere)
-        self.assert_silent((f"{self.project}/scratch-clean",), "not-in-class")
-
-    def test_retro_check_owner_verbs_still_reach_the_owner(self):
-        self.assert_silent([f"{self.retro_check} {verb} x" for verb in ("approve", "drop", "retire", "keep", "repair")],
-                           "user-only-script")
+        (self.project / "retro-check").symlink_to(elsewhere)
+        self.assert_silent((f"{self.project}/retro-check check x",), "not-in-class")
 
     def test_a_script_hook_that_asks_leaves_the_prompt_to_the_owner(self):
         self.pre_mock.side_effect = lambda hook, payload, env: hook == "no_wait.py"
-        self.assert_silent((str(self.tool),), "script-hook-ask")
+        self.assert_silent((f"{self.tool} check x",), "script-hook-ask")
         self.assertEqual(self.pre_mock.call_args_list[0].args[0], "retro_approve_guard.py")
+
+    def test_mkdir_inside_the_root_is_answered_with_the_sandbox_off(self):
+        self.assert_allowed(("mkdir -p docs/new",), sandbox_off=True)
+
+    def test_npm_asks_when_an_npmrc_sits_in_the_prefix_dir_or_a_parent_up_to_the_root(self):
+        for folder in (self.project / "web", self.project):
+            with self.subTest(folder=str(folder)):
+                (folder / ".npmrc").write_text("registry=https://x.example\n")
+                self.assert_silent(("npm --prefix web test",), "npmrc")
+                (folder / ".npmrc").unlink()
+        (self.base / ".npmrc").write_text("")  # above the root: not judged here
+        self.assert_allowed(("npm --prefix web test",))
 
     def test_shapes_stay_free_of_private_names(self):
         self.decide("npm --prefix web ci --ignore-scripts")

@@ -21,13 +21,16 @@ They are allowlists where they can be:
   read here and passed inline (updatedInput); any other file argument gets no answer.
 - gh workflow and gh variable answer only list and view, list and get; enable, disable, set and delete ask;
 - gh workflow run only as `<workflow> --ref <branch> -R <origin>` with no input flag, and only when approvals.py
-  proves the ref non-prod and the workflow outside every prod `dir:` entry (a dev deploy; prod still asks);
-- mkdir [-p] <path>... answers only when every path (no "..") resolves, links followed, inside the factory root;
-- npm answers only as `npm --prefix <dir> ci|install|test|run|run-script`, dir inside the factory root, sandbox on, no
-  registry, config, prefix, global or location option, and --ignore-scripts on ci and install;
-- a plugin script run by absolute path answers only when it resolves to a file directly in this plugin's scripts
-  folder, sandbox on, it is not a retro-check owner verb (approve, drop, retire, keep, repair), and the other PreToolUse
-  Bash hooks that judge it (retro_approve_guard, no_wait, shell_shape) stay silent or allow.
+  proves the ref is a branch listed non-prod, the workflow sits in an explicit non-prod `dir:` entry and no prod one,
+  and its file on the ref is the same blob as on the default branch (a dev deploy; prod still asks);
+- mkdir [-p] <path>... answers only when every path (no "..") resolves, links followed, inside the factory root (also
+  with the sandbox off: it only creates folders in the root);
+- npm answers only as `npm --prefix <dir> ci|install|test|run|run-script`, dir inside the factory root with no .npmrc
+  up to the root, sandbox known on (a settings file sets sandbox.enabled true), no registry, config, prefix, global,
+  location, workspace, install-strategy or script-shell option, and --ignore-scripts on ci and install;
+- a plugin script run by absolute path answers only for the read-only calls `retro-check check|now|trend|scrub` and
+  `owner-rules check`, resolved to a file directly in this plugin's scripts folder, sandbox known on, and the other
+  PreToolUse Bash hooks that judge it (retro_approve_guard, no_wait, shell_shape) stay silent or allow.
 Then gate.py and approvals.py, run on the command that will run, must both stay silent (or allow). Everything else
 prints nothing, so the owner's normal prompt opens. Any fault prints nothing. Kill switch: <state home>/cos-approve-off.
 
@@ -52,7 +55,6 @@ from approval_ledger import allow, home_dir  # noqa: E402
 from approvals import single_simple_command  # noqa: E402
 from factory_scope import MARKER  # noqa: E402
 import gate  # noqa: E402
-from retro_approve_guard import USER_ONLY  # noqa: E402
 
 HOOKS = Path(__file__).resolve().parent
 HOOK_TIMEOUT = 5
@@ -62,12 +64,16 @@ GIT_SUBS = {"add", "commit", "fetch", "pull", "switch", "checkout", "branch", "t
             "restore", "rm", "mv", "status", "log", "diff", "show", "rev-parse"}
 GIT_SUB_SUBS = {"worktree": {"add", "remove", "prune", "list"}, "stash": {"push", "apply", "list", "show"}}
 GH_SUBS = {"issue", "pr", "label", "project", "api", "search"}
-GH_SUB_SUBS = {"release": {"create", "edit", "view", "list"}, "run": {"view", "list", "watch", "rerun"}, "repo": {"view"},
-               "workflow": {"list", "view", "run"}, "variable": {"list", "get"}}
+GH_SUB_SUBS = {"release": {"create", "edit", "view", "list"}, "run": {"view", "list", "watch", "rerun"},
+               "repo": {"view"}, "workflow": {"list", "view", "run"}, "variable": {"list", "get"}}
 NPM_SUBS = {"ci", "install", "test", "run", "run-script"}
 # npm options that move the config, the registry or the install location (npm accepts unambiguous prefixes)
-NPM_REFUSED_LONG = ("--registry", "--userconfig", "--globalconfig", "--prefix", "--global", "--location")
+NPM_REFUSED_LONG = ("--registry", "--userconfig", "--globalconfig", "--prefix", "--global", "--location",
+                    "--install-strategy", "--workspace", "--workspaces", "--script-shell")
 SCRIPTS = HOOKS.parent / "scripts"
+# The only plugin scripts and first words answered: read-only checks. Every other script or verb (retro-schedule,
+# retro-daily, retro-digest, scratch-clean, retro-check apply|publish|approve and kin) asks.
+SCRIPT_VERBS = {"retro-check": {"check", "now", "trend", "scrub"}, "owner-rules": {"check"}}
 # Other PreToolUse Bash hooks that judge a plugin script command; each must stay silent or allow
 SCRIPT_HOOKS = ("retro_approve_guard.py", "no_wait.py", "shell_shape.py")
 GH_REPO_FLAGS = ("-R", "--repo")
@@ -77,7 +83,8 @@ PINNED_GH = {("pr", "update-branch"): (), ("run", "rerun"): ("--failed",), ("wor
 GH_FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
 API_METHODS = {"GET", "POST", "PATCH", "PUT", "DELETE"}
 SHAPE_WORDS = ({"git", "gh", "bash", "complex", "unknown", "other", "mkdir", "npm", "plugin-script"} | GIT_SUBS
-               | set(GIT_SUB_SUBS) | GH_SUBS | NPM_SUBS | set(GH_SUB_SUBS) | API_METHODS | set().union(*GIT_SUB_SUBS.values(), *GH_SUB_SUBS.values()))
+               | set(GIT_SUB_SUBS) | GH_SUBS | NPM_SUBS | set(GH_SUB_SUBS) | API_METHODS
+               | set().union(*GIT_SUB_SUBS.values(), *GH_SUB_SUBS.values()))
 
 # git options that run another program or read a template. git accepts any unambiguous prefix of a long option, so a
 # word that is a prefix of one of these counts as it.
@@ -177,15 +184,17 @@ def local_shape(words):
     if name == "npm":
         in_class = words[1:2] == ["--prefix"] and len(words) > 3 and words[3] in NPM_SUBS
         return in_class, f"npm {words[3]}" if in_class else "npm"
-    if name.startswith("/") and is_plugin_script(name):
+    if name.startswith("/") and is_read_only_script_call(words):
         return True, "plugin-script"
     return False, "other"
 
 
-def is_plugin_script(name):
-    """True when name resolves, links followed, to a regular file directly inside this plugin's scripts folder."""
-    real = Path(os.path.realpath(name))
-    return real.parent == SCRIPTS and real.is_file()
+def is_read_only_script_call(words):
+    """True when words[0] resolves, links followed, to a regular file directly inside this plugin's scripts folder and
+    the script and its first word are on the read-only allowlist (SCRIPT_VERBS)."""
+    real = Path(os.path.realpath(words[0]))
+    allowed = SCRIPT_VERBS.get(real.name, ())
+    return real.parent == SCRIPTS and real.is_file() and words[1:2] != [] and words[1] in allowed
 
 
 def mkdir_inside(path, cwd, root):
@@ -201,30 +210,53 @@ def mkdir_inside(path, cwd, root):
 
 def local_reason(words, payload, cwd, root, env):
     """Why a mkdir, npm or plugin-script command gets no answer, or None."""
-    sandbox_off = (payload.get("tool_input") or {}).get("dangerouslyDisableSandbox") is True
     if words[0] == "mkdir":
+        # Answered even with the sandbox off, on purpose: mkdir only creates folders inside the factory root.
         return None if all(mkdir_inside(w, cwd, root) for w in words[1:] if w != "-p") else "outside-root"
-    if sandbox_off:
+    sandbox_off = (payload.get("tool_input") or {}).get("dangerouslyDisableSandbox") is True
+    if sandbox_off or not sandbox_known_on(cwd, env, root):
         return "unsandboxed"
     if words[0] == "npm":
         return npm_reason(words, cwd, root)
-    if USER_ONLY.search(" ".join(words)):
-        return "user-only-script"  # retro-check approve and its kin need the owner's yes
     if any(pre_hook_says_no(hook, payload, env) for hook in SCRIPT_HOOKS):
         return "script-hook-ask"
     return None
 
 
+def sandbox_known_on(cwd, env, root):
+    """True when a settings file (user, project or local) sets sandbox.enabled to true and none sets anything else. A
+    missing key counts as unknown; an unreadable file raises, so the request falls to the owner."""
+    on = False
+    for path in ask_rule_files(cwd, env, root):
+        try:
+            data = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        sandbox = data.get("sandbox") if isinstance(data, dict) else None
+        if isinstance(sandbox, dict) and "enabled" in sandbox:
+            if sandbox["enabled"] is not True:
+                return False
+            on = True
+    return on
+
+
+def has_npmrc(target, root):
+    """True when target or a folder above it, up to root, holds a .npmrc (it can set a registry or a script shell)."""
+    return any(os.path.lexists(folder / ".npmrc") for folder in (target, *target.parents) if inside(folder, root))
+
+
 def npm_reason(words, cwd, root):
-    """Why `npm --prefix <dir> <sub> ...` gets no answer, or None: dir inside root, no option that moves the config,
-    registry or install location, and --ignore-scripts on ci and install."""
+    """Why `npm --prefix <dir> <sub> ...` gets no answer, or None: dir inside root with no .npmrc up to the root, no
+    option that moves the config, registry, workspace or install location, and --ignore-scripts on ci and install."""
     rest = words[1:]
     target = Path(os.path.realpath(os.path.join(cwd, rest[1])))
     if not (target.is_dir() and inside(target, root)):
         return "outside-root"
+    if has_npmrc(target, root):
+        return "npmrc"
     for word in rest[2:]:
-        letters_g = word.startswith("-") and not word.startswith("--") and "g" in word
-        if letters_g or long_prefix_of(word, NPM_REFUSED_LONG) or word.startswith(("--no-", "--ignore-scripts=")):
+        short_letters = word.startswith("-") and not word.startswith("--") and set(word[1:]) & {"g", "w"}
+        if short_letters or long_prefix_of(word, NPM_REFUSED_LONG) or word.startswith(("--no-", "--ignore-scripts=")):
             return "npm-flag"
     if rest[2] in ("ci", "install") and "--ignore-scripts" not in rest[3:]:
         return "npm-scripts"
