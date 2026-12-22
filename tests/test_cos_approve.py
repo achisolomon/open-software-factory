@@ -123,7 +123,7 @@ class CosApproveTests(CosApproveBase):
 
     def test_command_outside_the_class_gets_silence(self):
         self.assert_silent(("python3 x.py", "bash -c 'git status'", "curl https://example.com", "rm f", "npm test",
-                            "terraform apply", "gcloud run deploy", "gh workflow run deploy.yml", "gh secret set X",
+                            "terraform apply", "gcloud run deploy", "gh workflow enable deploy.yml", "gh secret set X",
                             "gh repo delete a/b", "gh auth login", "gh release delete v1", "gh run delete 1",
                             "git stash", "git stash drop", "git worktree move a b", "git reset --hard",
                             "git clean -fd", "git remote add x y", "git config user.name x", "git -c core.x=1 status",
@@ -167,9 +167,8 @@ class CosApproveTests(CosApproveBase):
                            "head-branch-unproven")
         self.allows_mock.assert_not_called()
 
-    def test_t126_5_run_cancel_and_delete_and_workflow_run_still_ask(self):
-        self.assert_silent(("gh run cancel 12345", "gh run delete 12345", "gh workflow run deploy.yml"),
-                           "not-in-class")
+    def test_t126_5_run_cancel_and_delete_still_ask(self):
+        self.assert_silent(("gh run cancel 12345", "gh run delete 12345"), "not-in-class")
 
     def test_t126_5_run_rerun_chained_gets_silence(self):
         self.assert_silent(("gh run rerun 1 && ls", "gh run rerun 1 | cat", "gh run rerun $(echo 1)"), "not-plain")
@@ -662,6 +661,119 @@ class LogTests(CosApproveBase):
         self.assertEqual(stat.S_IMODE(self.log_path().stat().st_mode), 0o600)
         with mock.patch.object(cos_approve.os, "open", side_effect=OSError("full")):
             self.assertEqual(self.decide("git status"), ALLOW)
+
+
+class LocalClassTests(CosApproveBase):
+    """0.14.1: gh workflow and variable reads, mkdir, npm --prefix and plugin scripts, each a tight allowlist."""
+
+    def setUp(self):
+        super().setUp()
+        self.scripts = self.base / "plugin-scripts"
+        self.scripts.mkdir()
+        self.tool = self.scripts / "scratch-clean"
+        self.tool.write_text("#!/bin/sh\n")
+        self.retro_check = self.scripts / "retro-check"
+        self.retro_check.write_text("#!/bin/sh\n")
+        patcher = mock.patch.object(cos_approve, "SCRIPTS", self.scripts)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        (self.project / "web").mkdir()
+        (self.project / "web" / "package.json").write_text("{}\n")
+
+    def test_gh_workflow_and_variable_reads_are_allowed(self):
+        self.assert_allowed(("gh workflow list", "gh workflow view ci.yml", "gh variable list", "gh variable get X",
+                             "gh -R acme/app variable get X"))
+
+    def test_gh_workflow_and_variable_changes_still_ask(self):
+        self.assert_silent(("gh workflow enable ci.yml", "gh workflow disable ci.yml",
+                            "gh variable set X --body 1", "gh variable delete X"), "not-in-class")
+
+    def test_gh_workflow_run_is_allowed_only_pinned_to_the_own_repo_and_proven_by_approvals(self):
+        self.assert_allowed(("gh workflow run deploy-dev.yml --ref dev -R acme/app",
+                             "gh workflow run 123 --ref=feature/x --repo=acme/app"))
+        self.assert_silent(("gh workflow run deploy-dev.yml --ref dev", "gh workflow run d.yml --ref dev -R other/app",
+                            "gh workflow run d.yml --ref dev -R acme/app -R acme/app"), "head-branch-unproven")
+        self.allows_mock.return_value = False  # approvals.py refuses main, a prod dir, an input flag, a missing ref
+        self.assert_silent(("gh workflow run d.yml --ref main -R acme/app", "gh workflow run d.yml -R acme/app",
+                            "gh workflow run d.yml --ref dev -f environment=prod -R acme/app"), "approvals-unproven")
+
+    def test_mkdir_inside_the_root_is_allowed_with_or_without_p(self):
+        self.assert_allowed(("mkdir -p docs/new/deep", "mkdir newdir", f"mkdir -p {self.project}/a b"))
+        self.assert_allowed(("mkdir -p new-in-docs",), cwd=self.project / "docs")
+
+    def test_mkdir_outside_the_root_or_with_other_flags_asks(self):
+        self.assert_silent((f"mkdir -p {self.outside}/x", "mkdir -p ../outside-root", "mkdir -p docs/../../x",
+                            f"mkdir ok {self.outside}/x"), "outside-root")
+        self.assert_silent(("mkdir -m 777 x", "mkdir", "mkdir -p"), "not-in-class")
+
+    def test_mkdir_through_a_symlink_out_or_a_dangling_one_asks(self):
+        (self.project / "escape").symlink_to(self.outside)
+        (self.project / "dangling").symlink_to(self.outside / "missing")
+        self.assert_silent(("mkdir -p escape/new", "mkdir escape", "mkdir dangling"), "outside-root")
+
+    def test_npm_prefix_inside_the_root_is_allowed(self):
+        self.assert_allowed(("npm --prefix web ci --ignore-scripts", "npm --prefix web install --ignore-scripts",
+                             "npm --prefix web test", "npm --prefix web run build", "npm --prefix web run-script lint",
+                             f"npm --prefix {self.project}/web test -- --watch=false"))
+
+    def test_npm_with_the_sandbox_off_asks(self):
+        self.assert_silent(("npm --prefix web test",), "unsandboxed", sandbox_off=True)
+
+    def test_npm_ci_and_install_need_ignore_scripts(self):
+        self.assert_silent(("npm --prefix web ci", "npm --prefix web install left-pad"), "npm-scripts")
+
+    def test_npm_flags_that_move_config_or_location_ask(self):
+        self.assert_silent(("npm --prefix web test -g", "npm --prefix web test --global", "npm --prefix web test --glob",
+                            "npm --prefix web test --registry=https://x.example", "npm --prefix web test --registry x",
+                            "npm --prefix web test --userconfig x", "npm --prefix web test --globalconfig x",
+                            "npm --prefix web test --prefix=/", "npm --prefix web test --prefix /x",
+                            "npm --prefix web test --location=global", "npm --prefix web test -gf",
+                            "npm --prefix web ci --ignore-scripts --no-ignore-scripts",
+                            "npm --prefix web ci --ignore-scripts --ignore-scripts=false"), "npm-flag")
+
+    def test_npm_prefix_outside_the_root_or_missing_asks(self):
+        (self.project / "web-link").symlink_to(self.outside)
+        self.assert_silent((f"npm --prefix {self.outside} test", "npm --prefix ../.. test", "npm --prefix web-link test",
+                            "npm --prefix nope test"), "outside-root")
+
+    def test_bare_npm_and_other_npm_subcommands_ask(self):
+        self.assert_silent(("npm test", "npm install", "npm --prefix web publish", "npm --prefix web exec x",
+                            "npm --prefix=web test", "npm --prefix web"), "not-in-class")
+
+    def test_plugin_script_by_absolute_path_is_allowed(self):
+        self.assert_allowed((f"{self.tool} --dry-run x", f"{self.retro_check} list"))
+        self.assertEqual(self.last_log()["shape"], "plugin-script")
+
+    def test_plugin_script_with_sandbox_off_asks(self):
+        self.assert_silent((str(self.tool),), "unsandboxed", sandbox_off=True)
+
+    def test_a_path_outside_the_scripts_folder_or_relative_asks(self):
+        other = self.base / "tools"
+        other.mkdir()
+        (other / "scratch-clean").write_text("")
+        self.assert_silent((f"{other}/scratch-clean", "scripts/scratch-clean", "scratch-clean",
+                            f"{self.scripts}/missing", str(self.scripts)), "not-in-class")
+
+    def test_a_project_link_named_like_a_plugin_script_but_pointing_elsewhere_asks(self):
+        elsewhere = self.base / "evil"
+        elsewhere.write_text("")
+        (self.project / "scratch-clean").symlink_to(elsewhere)
+        self.assert_silent((f"{self.project}/scratch-clean",), "not-in-class")
+
+    def test_retro_check_owner_verbs_still_reach_the_owner(self):
+        self.assert_silent([f"{self.retro_check} {verb} x" for verb in ("approve", "drop", "retire", "keep", "repair")],
+                           "user-only-script")
+
+    def test_a_script_hook_that_asks_leaves_the_prompt_to_the_owner(self):
+        self.pre_mock.side_effect = lambda hook, payload, env: hook == "no_wait.py"
+        self.assert_silent((str(self.tool),), "script-hook-ask")
+        self.assertEqual(self.pre_mock.call_args_list[0].args[0], "retro_approve_guard.py")
+
+    def test_shapes_stay_free_of_private_names(self):
+        self.decide("npm --prefix web ci --ignore-scripts")
+        self.assertEqual(self.last_log()["shape"], "npm ci")
+        self.decide("mkdir -p docs/private-name")
+        self.assertEqual(self.last_log()["shape"], "mkdir")
 
 
 if __name__ == "__main__":

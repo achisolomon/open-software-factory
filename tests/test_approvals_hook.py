@@ -52,7 +52,7 @@ if [ "$1" = "api" ]; then
       [ -n "$FAKE_GH_CONTENTS_FAIL" ] && exit 1
       [ -n "$FAKE_GH_CONTENTS_SLEEP" ] && exec sleep "$FAKE_GH_CONTENTS_SLEEP"
       cat "$FAKE_GH_FACTS"; exit 0;;
-    *actions/runs/*) cat "$FAKE_GH_RUN"; exit 0;;
+    *actions/runs/*|*actions/workflows/*) cat "$FAKE_GH_RUN"; exit 0;;
     *)
       [ -n "$FAKE_GH_DEFAULT_FAIL" ] && exit 1
       cat "$FAKE_GH_DEFAULT"; exit 0;;
@@ -600,6 +600,50 @@ class PinnedGhTests(ProjectFixture):  # T-126-5: `gh pr update-branch` and `gh r
         self.assertEqual(self.approvals_says(self.UPDATE), "allow")
         self.set_run(event="push")
         self.assertIsNone(self.approvals_says(self.RERUN))
+
+
+class WorkflowRunTests(ProjectFixture):
+    """0.14.1: a dev deploy, `gh workflow run <file> --ref <branch> -R <origin>`, no longer asks; prod still does."""
+    RUN = "gh workflow run deploy.yml --ref dev -R o/r"
+
+    def setUp(self):
+        super().setUp()
+        (self.base / "run.json").write_text(json.dumps(run_info(path=".github/workflows/deploy-dev.yml")))
+
+    def test_a_run_on_a_non_prod_branch_is_non_prod_and_gate_stays_silent(self):
+        self.assert_non_prod(self.RUN)
+        self.assert_non_prod("gh workflow run 123 --ref=feature/x --repo=o/r")
+        self.assertEqual(self.approvals_says(self.RUN), "allow")
+        self.assertIsNone(self.gate_says(self.RUN))
+
+    def test_a_run_on_main_a_prod_branch_or_with_no_ref_is_prod(self):
+        for command in ("gh workflow run deploy.yml --ref main -R o/r", "gh workflow run deploy.yml -R o/r"):
+            with self.subTest(command=command):
+                self.assert_prod(command)
+                self.assertEqual(self.gate_says(command), "ask")
+        self.write_facts(f"- Approvals: prod-only\n- Prod targets: {DEFAULT_PROD}, branch:release/*\n"
+                         f"- Non-prod targets: {DEFAULT_NONPROD}\n")
+        self.assert_prod("gh workflow run deploy.yml --ref release/1 -R o/r")
+
+    def test_any_input_flag_or_extra_flag_is_prod(self):
+        for flag in ("-f environment=prod", "-F environment=prod", "--raw-field environment=prod",
+                     "--field environment=prod", "--json", "-r main"):
+            with self.subTest(flag=flag):
+                self.assert_prod(f"{self.RUN} {flag}")
+
+    def test_a_workflow_under_a_prod_dir_is_prod(self):
+        self.write_facts(f"- Approvals: prod-only\n- Prod targets: {DEFAULT_PROD}, dir:.github/workflows/deploy\n"
+                         f"- Non-prod targets: {DEFAULT_NONPROD}\n")
+        (self.base / "run.json").write_text(json.dumps(run_info(path=".github/workflows/deploy/prod.yml")))
+        self.assertIn("prod dir", self.assert_prod(self.RUN))
+
+    def test_another_repo_a_missing_repo_two_workflows_or_a_failed_lookup_is_prod(self):
+        for command in ("gh workflow run deploy.yml --ref dev -R o/other", "gh workflow run deploy.yml --ref dev",
+                        "gh workflow run a.yml b.yml --ref dev -R o/r", "gh workflow run --ref dev -R o/r"):
+            with self.subTest(command=command):
+                self.assert_prod(command)
+        self.assert_prod(self.RUN, env={"FAKE_GH_FAIL": "1"})
+        self.assert_prod(self.RUN, payload={"agent_id": "a1"})
 
 
 class FactsTrustTests(ProjectFixture):

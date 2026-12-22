@@ -487,9 +487,58 @@ def rerun_verdict(args, tool, cwd, env, working, root, deadline):
     if not branch or not branch_non_prod(branch, default, facts):
         raise Prod(f"the run branch `{branch}` is not listed as a non-prod branch (or is also prod)")
     path = str(run_info.get("path") or "").partition("@")[0]  # a PR run may carry an @ref suffix
+    refuse_prod_workflow(path, facts)
+    return f"rerun of a non-prod CI run on `{branch}`"
+
+
+def refuse_prod_workflow(path, facts):
     if not path or any(entry_matches("dir", d, path) for f in facts for k, d in f.prod if k == "dir"):
         raise Prod(f"the workflow `{path}` is unknown or covered by a prod dir")
-    return f"rerun of a non-prod CI run on `{branch}`"
+
+
+def parse_workflow_run(args):
+    """(workflow, --ref value, -R value) from the words after `gh workflow run`: one workflow, exactly one --ref and one
+    -R (or --repo). Any other flag (every input flag included, an input could pick prod) fails closed."""
+    workflow, found, i = None, {}, 0
+    while i < len(args):
+        arg = args[i]
+        name, equals, inline = arg.partition("=") if arg.startswith("--") else (arg, "", "")
+        if name in ("-R", "--repo", "--ref"):
+            key = "ref" if name == "--ref" else "repo"
+            if not equals:
+                i += 1
+                inline = args[i] if i < len(args) else ""
+            if key in found or not inline:
+                raise Prod(f"{name} is repeated or empty")
+            found[key] = inline
+        elif arg.startswith("-"):
+            raise Prod(f"the flag `{arg}` is not on the allowed list")
+        elif workflow is not None:
+            raise Prod("more than one workflow")
+        else:
+            workflow = arg
+        i += 1
+    if not (workflow and found.get("ref") and found.get("repo")):
+        raise Prod("`gh workflow run` needs a workflow, --ref and -R <origin>")
+    return workflow, found["ref"], found["repo"]
+
+
+def workflow_run_verdict(args, tool, cwd, env, working, root, deadline):
+    """`gh workflow run <id or file> --ref <branch> -R <origin>`: a dev deploy. The ref must be a non-prod branch, the
+    workflow file (read from GitHub by id or file name) must sit outside every prod `dir:` entry, and no input can be
+    given."""
+    workflow, ref, repo = parse_workflow_run(args)
+    origin = origin_slug(root, env, deadline)
+    if gate_module().repo_slug(repo) != origin:
+        raise Prod("the workflow is in another repo")
+    check_gh_transport(tool, root, cwd, env, deadline)
+    info = json.loads(github_api(tool, [f"repos/{origin}/actions/workflows/{quote(workflow, safe='')}"], cwd, env,
+                                 deadline))
+    default, facts = all_facts(tool, origin, working, cwd, env, deadline)
+    if not branch_non_prod(ref, default, facts):
+        raise Prod(f"the ref `{ref}` is not listed as a non-prod branch (or is also prod)")
+    refuse_prod_workflow(str(info.get("path") or ""), facts)
+    return f"workflow run on the non-prod ref `{ref}`"
 
 
 def merge_verdict(args, tool, cwd, env, working, root, deadline):
@@ -676,7 +725,7 @@ def apply_check(words, args, tool, cwd, env, working, root, deadline):
 
 
 GH_VERDICTS = {("gh", "pr", "close"): close_verdict, ("gh", "pr", "update-branch"): update_branch_verdict,
-               ("gh", "run", "rerun"): rerun_verdict}  # `gh pr merge` is the default verdict
+               ("gh", "run", "rerun"): rerun_verdict, ("gh", "workflow", "run"): workflow_run_verdict}  # `gh pr merge` is the default verdict
 
 
 def prove_non_prod(words, cwd, env, payload):
@@ -685,8 +734,8 @@ def prove_non_prod(words, cwd, env, payload):
     args = apply_args(words)
     shape = tuple(words[:3])
     if args is None and shape not in GH_VERDICTS and shape != ("gh", "pr", "merge"):
-        raise Prod("only `gh pr merge`, `gh pr close -d`, a pinned `gh pr update-branch` or `gh run rerun` and a "
-                   "non-prod `terraform apply` get an allow in this version")
+        raise Prod("only `gh pr merge`, `gh pr close -d`, a pinned `gh pr update-branch` or `gh run rerun`, a pinned "
+                   "dev `gh workflow run` and a non-prod `terraform apply` get an allow in this version")
     if env.get("GH_REPO") or env.get("GH_HOST"):
         raise Prod("the environment redirects gh")
     if args is not None and any(k.startswith("TF_") and v for k, v in env.items()):

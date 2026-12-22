@@ -19,6 +19,15 @@ They are allowlists where they can be:
   approvals.py proves it: the PR head, or the run (a pull_request or merge_group CI run), is non-prod;
 - gh never names a host other than github.com, and never reads a local file: a body or notes file in the project is
   read here and passed inline (updatedInput); any other file argument gets no answer.
+- gh workflow and gh variable answer only list and view, list and get; enable, disable, set and delete ask;
+- gh workflow run only as `<workflow> --ref <branch> -R <origin>` with no input flag, and only when approvals.py
+  proves the ref non-prod and the workflow outside every prod `dir:` entry (a dev deploy; prod still asks);
+- mkdir [-p] <path>... answers only when every path (no "..") resolves, links followed, inside the factory root;
+- npm answers only as `npm --prefix <dir> ci|install|test|run|run-script`, dir inside the factory root, sandbox on, no
+  registry, config, prefix, global or location option, and --ignore-scripts on ci and install;
+- a plugin script run by absolute path answers only when it resolves to a file directly in this plugin's scripts
+  folder, sandbox on, it is not a retro-check owner verb (approve, drop, retire, keep, repair), and the other PreToolUse
+  Bash hooks that judge it (retro_approve_guard, no_wait, shell_shape) stay silent or allow.
 Then gate.py and approvals.py, run on the command that will run, must both stay silent (or allow). Everything else
 prints nothing, so the owner's normal prompt opens. Any fault prints nothing. Kill switch: <state home>/cos-approve-off.
 
@@ -43,6 +52,7 @@ from approval_ledger import allow, home_dir  # noqa: E402
 from approvals import single_simple_command  # noqa: E402
 from factory_scope import MARKER  # noqa: E402
 import gate  # noqa: E402
+from retro_approve_guard import USER_ONLY  # noqa: E402
 
 HOOKS = Path(__file__).resolve().parent
 HOOK_TIMEOUT = 5
@@ -52,15 +62,22 @@ GIT_SUBS = {"add", "commit", "fetch", "pull", "switch", "checkout", "branch", "t
             "restore", "rm", "mv", "status", "log", "diff", "show", "rev-parse"}
 GIT_SUB_SUBS = {"worktree": {"add", "remove", "prune", "list"}, "stash": {"push", "apply", "list", "show"}}
 GH_SUBS = {"issue", "pr", "label", "project", "api", "search"}
-GH_SUB_SUBS = {"release": {"create", "edit", "view", "list"}, "run": {"view", "list", "watch", "rerun"}, "repo": {"view"}}
+GH_SUB_SUBS = {"release": {"create", "edit", "view", "list"}, "run": {"view", "list", "watch", "rerun"}, "repo": {"view"},
+               "workflow": {"list", "view", "run"}, "variable": {"list", "get"}}
+NPM_SUBS = {"ci", "install", "test", "run", "run-script"}
+# npm options that move the config, the registry or the install location (npm accepts unambiguous prefixes)
+NPM_REFUSED_LONG = ("--registry", "--userconfig", "--globalconfig", "--prefix", "--global", "--location")
+SCRIPTS = HOOKS.parent / "scripts"
+# Other PreToolUse Bash hooks that judge a plugin script command; each must stay silent or allow
+SCRIPT_HOOKS = ("retro_approve_guard.py", "no_wait.py", "shell_shape.py")
 GH_REPO_FLAGS = ("-R", "--repo")
 # gh commands that need `<number> -R <origin>` and an approvals.py allow (it reads the PR head or the run); the value is
 # the bool flags they may carry
-PINNED_GH = {("pr", "update-branch"): (), ("run", "rerun"): ("--failed",)}
+PINNED_GH = {("pr", "update-branch"): (), ("run", "rerun"): ("--failed",), ("workflow", "run"): ()}
 GH_FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
 API_METHODS = {"GET", "POST", "PATCH", "PUT", "DELETE"}
-SHAPE_WORDS = ({"git", "gh", "bash", "complex", "unknown", "other"} | GIT_SUBS | set(GIT_SUB_SUBS) | GH_SUBS
-               | set(GH_SUB_SUBS) | API_METHODS | set().union(*GIT_SUB_SUBS.values(), *GH_SUB_SUBS.values()))
+SHAPE_WORDS = ({"git", "gh", "bash", "complex", "unknown", "other", "mkdir", "npm", "plugin-script"} | GIT_SUBS
+               | set(GIT_SUB_SUBS) | GH_SUBS | NPM_SUBS | set(GH_SUB_SUBS) | API_METHODS | set().union(*GIT_SUB_SUBS.values(), *GH_SUB_SUBS.values()))
 
 # git options that run another program or read a template. git accepts any unambiguous prefix of a long option, so a
 # word that is a prefix of one of these counts as it.
@@ -146,7 +163,72 @@ def program_shape(words):
             second = rest[1] if len(rest) > 1 else ""
             return second in GH_SUB_SUBS[sub], f"gh {sub} {second}".strip()
         return sub in GH_SUBS, f"gh {sub}"
-    return False, program
+    return local_shape(words)
+
+
+def local_shape(words):
+    """(in class, shape) for the local classes: mkdir [-p], npm --prefix <dir> <sub>, and a plugin script run by its
+    absolute path. Every other program is outside the class."""
+    name = words[0]
+    if name == "mkdir":
+        paths = words[1:]
+        return bool(paths) and all(w == "-p" or not w.startswith("-") for w in paths) \
+            and any(w != "-p" for w in paths), "mkdir"
+    if name == "npm":
+        in_class = words[1:2] == ["--prefix"] and len(words) > 3 and words[3] in NPM_SUBS
+        return in_class, f"npm {words[3]}" if in_class else "npm"
+    if name.startswith("/") and is_plugin_script(name):
+        return True, "plugin-script"
+    return False, "other"
+
+
+def is_plugin_script(name):
+    """True when name resolves, links followed, to a regular file directly inside this plugin's scripts folder."""
+    real = Path(os.path.realpath(name))
+    return real.parent == SCRIPTS and real.is_file()
+
+
+def mkdir_inside(path, cwd, root):
+    """True when mkdir -p of path stays inside root: no ".." part, no dangling link, and the nearest existing ancestor
+    resolves (links followed) inside root."""
+    if ".." in Path(path).parts:
+        return False
+    probe = os.path.join(cwd, path)
+    while not os.path.lexists(probe):
+        probe = os.path.dirname(probe)
+    return os.path.exists(probe) and inside(Path(os.path.realpath(probe)), root)
+
+
+def local_reason(words, payload, cwd, root, env):
+    """Why a mkdir, npm or plugin-script command gets no answer, or None."""
+    sandbox_off = (payload.get("tool_input") or {}).get("dangerouslyDisableSandbox") is True
+    if words[0] == "mkdir":
+        return None if all(mkdir_inside(w, cwd, root) for w in words[1:] if w != "-p") else "outside-root"
+    if sandbox_off:
+        return "unsandboxed"
+    if words[0] == "npm":
+        return npm_reason(words, cwd, root)
+    if USER_ONLY.search(" ".join(words)):
+        return "user-only-script"  # retro-check approve and its kin need the owner's yes
+    if any(pre_hook_says_no(hook, payload, env) for hook in SCRIPT_HOOKS):
+        return "script-hook-ask"
+    return None
+
+
+def npm_reason(words, cwd, root):
+    """Why `npm --prefix <dir> <sub> ...` gets no answer, or None: dir inside root, no option that moves the config,
+    registry or install location, and --ignore-scripts on ci and install."""
+    rest = words[1:]
+    target = Path(os.path.realpath(os.path.join(cwd, rest[1])))
+    if not (target.is_dir() and inside(target, root)):
+        return "outside-root"
+    for word in rest[2:]:
+        letters_g = word.startswith("-") and not word.startswith("--") and "g" in word
+        if letters_g or long_prefix_of(word, NPM_REFUSED_LONG) or word.startswith(("--no-", "--ignore-scripts=")):
+            return "npm-flag"
+    if rest[2] in ("ci", "install") and "--ignore-scripts" not in rest[3:]:
+        return "npm-scripts"
+    return None
 
 
 def gh_args(words):
@@ -542,8 +624,10 @@ def pin_unproven(words, root):
         return False
     extras = [w for w in without_repo_option(words[1:])[2:] if w not in flags]
     repos = gate.gh_repo_option(words[1:])
-    return not (len(extras) == 1 and re.fullmatch(r"[0-9]+", extras[0]) and len(repos) == 1
-                and not gate.other_repo(repos[0], str(root)))
+    own_repo_pinned = len(repos) == 1 and not gate.other_repo(repos[0], str(root))
+    if without_repo_option(words[1:])[:2] == ["workflow", "run"]:
+        return not own_repo_pinned  # approvals.py parses the workflow, --ref and every refused input flag
+    return not (len(extras) == 1 and re.fullmatch(r"[0-9]+", extras[0]) and own_repo_pinned)
 
 
 def gh_reason(words, env, cwd, root):
@@ -617,8 +701,10 @@ def judge_request(payload, env):
     final = words
     if words[0] == "git":
         reason = git_reason(words, payload, cwd, root)
-    else:
+    elif words[0] == "gh":
         reason, final = gh_reason(words, env, cwd, root)
+    else:
+        reason = local_reason(words, payload, cwd, root, env)
     if reason:
         return "owner", reason, shape, None
     run = payload if final == words else with_command(payload, final)

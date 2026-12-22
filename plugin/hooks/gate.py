@@ -1156,6 +1156,9 @@ def gh_rule(args, env, cwd, state=None):
     if pos[:2] == ["pr", "merge"]:
         why = ask_unless_non_prod("gh", args, cwd, state or {})
         return why or gh_repo_rule(args, pos, env, cwd)
+    if pos[:2] == ["workflow", "run"]:
+        # a dev deploy goes when approvals.py proves the ref and the workflow non-prod
+        return ask_unless_non_prod("gh", args, cwd, state or {}) or gh_repo_rule(args, pos, env, cwd)
     if len(pos) >= 2 and pos[1] in GH_ASK.get(pos[0], ()):
         return EXTERNAL
     if pos[:2] == ["pr", "close"] and ("d" in short_flags(args) or any(a.startswith("--delete-branch") for a in args)):
