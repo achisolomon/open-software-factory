@@ -26,7 +26,8 @@ They are allowlists where they can be:
 - mkdir [-p] <path>... answers only when every path (no "..") resolves, links followed, inside the factory root (also
   with the sandbox off: it only creates folders in the root);
 - npm answers only as `npm --prefix <dir> ci|install|test|run|run-script`, dir inside the factory root with no .npmrc
-  up to the root, sandbox known on (a settings file sets sandbox.enabled true), no registry, config, prefix, global,
+  up to the root, sandbox known on (the user or a managed settings file sets sandbox.enabled true; project and local
+  files can only turn it off; no excludedCommands entry covers it), no registry, config, prefix, global,
   location, workspace, install-strategy or script-shell option, and --ignore-scripts on ci and install;
 - a plugin script run by absolute path answers only for the read-only calls `retro-check check|now|trend|scrub` and
   `owner-rules check`, resolved to a file directly in this plugin's scripts folder, sandbox known on, and the other
@@ -51,7 +52,7 @@ import time
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from approval_ledger import allow, home_dir  # noqa: E402
+from approval_ledger import MANAGED_DIRS, allow, bash_rule_matches, home_dir  # noqa: E402
 from approvals import single_simple_command  # noqa: E402
 from factory_scope import MARKER  # noqa: E402
 import gate  # noqa: E402
@@ -214,7 +215,7 @@ def local_reason(words, payload, cwd, root, env):
         # Answered even with the sandbox off, on purpose: mkdir only creates folders inside the factory root.
         return None if all(mkdir_inside(w, cwd, root) for w in words[1:] if w != "-p") else "outside-root"
     sandbox_off = (payload.get("tool_input") or {}).get("dangerouslyDisableSandbox") is True
-    if sandbox_off or not sandbox_known_on(cwd, env, root):
+    if sandbox_off or not sandbox_known_on(words, cwd, env, root):
         return "unsandboxed"
     if words[0] == "npm":
         return npm_reason(words, cwd, root)
@@ -223,20 +224,44 @@ def local_reason(words, payload, cwd, root, env):
     return None
 
 
-def sandbox_known_on(cwd, env, root):
-    """True when a settings file (user, project or local) sets sandbox.enabled to true and none sets anything else. A
-    missing key counts as unknown; an unreadable file raises, so the request falls to the owner."""
-    on = False
-    for path in ask_rule_files(cwd, env, root):
+def trusted_settings():
+    """The settings files an agent cannot write: the user's and the managed ones."""
+    files = [user_settings()]
+    for base in MANAGED_DIRS:
+        files += [base / "managed-settings.json", *sorted((base / "managed-settings.d").glob("*.json"))]
+    return files
+
+
+def excluded_from_sandbox(patterns, command):
+    """True when a sandbox.excludedCommands list is malformed or one of its patterns covers the command."""
+    if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
+        return True
+    return any(bash_rule_matches(spec, [command])
+               or bash_rule_matches(spec.removesuffix("*").removesuffix(":").rstrip() + ":*", [command])
+               for spec in patterns)
+
+
+def sandbox_known_on(words, cwd, env, root):
+    """True when the user or a managed settings file sets sandbox.enabled to true, no settings file (project and local
+    ones included, which an agent can write and which can only turn it off) sets anything else, and no
+    excludedCommands entry covers the command. A missing key counts as unknown; an unreadable file raises, so the
+    request falls to the owner."""
+    trusted = trusted_settings()
+    command, on = " ".join(words), False
+    for path in [*trusted, *(p for p in ask_rule_files(cwd, env, root) if p not in trusted)]:
         try:
             data = json.loads(path.read_text())
         except FileNotFoundError:
             continue
         sandbox = data.get("sandbox") if isinstance(data, dict) else None
-        if isinstance(sandbox, dict) and "enabled" in sandbox:
+        if not isinstance(sandbox, dict):
+            continue
+        if "enabled" in sandbox:
             if sandbox["enabled"] is not True:
                 return False
-            on = True
+            on = on or path in trusted
+        if "excludedCommands" in sandbox and excluded_from_sandbox(sandbox["excludedCommands"], command):
+            return False
     return on
 
 

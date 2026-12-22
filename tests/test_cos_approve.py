@@ -678,9 +678,12 @@ class LocalClassTests(CosApproveBase):
             (self.scripts / name).write_text("#!/bin/sh\n")
         self.settings = self.home / "settings.json"
         self.settings.write_text(json.dumps({"sandbox": {"enabled": True}}))
-        patcher = mock.patch.object(cos_approve, "SCRIPTS", self.scripts)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.managed = self.base / "managed"
+        (self.managed / "managed-settings.d").mkdir(parents=True)
+        for name, value in (("SCRIPTS", self.scripts), ("MANAGED_DIRS", [self.managed])):
+            patcher = mock.patch.object(cos_approve, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         (self.project / "web").mkdir()
         (self.project / "web" / "package.json").write_text("{}\n")
 
@@ -766,6 +769,36 @@ class LocalClassTests(CosApproveBase):
         (self.project / ".claude").mkdir(exist_ok=True)
         (self.project / ".claude" / "settings.local.json").write_text(json.dumps({"sandbox": {"enabled": False}}))
         self.assert_silent((f"{self.tool} check x",), "unsandboxed")
+
+    def write_local_settings(self, data):
+        (self.project / ".claude").mkdir(exist_ok=True)
+        (self.project / ".claude" / "settings.local.json").write_text(json.dumps(data))
+
+    def test_f1_a_project_or_local_file_cannot_turn_the_sandbox_on(self):
+        self.settings.unlink()
+        self.write_local_settings({"sandbox": {"enabled": True}})
+        self.assert_silent(("npm --prefix web test", f"{self.tool} check x"), "unsandboxed")
+
+    def test_f1_a_local_false_beats_a_user_true(self):
+        self.write_local_settings({"sandbox": {"enabled": False}})
+        self.assert_silent(("npm --prefix web test",), "unsandboxed")
+
+    def test_f1_a_managed_file_can_turn_it_on_or_off(self):
+        self.settings.unlink()
+        (self.managed / "managed-settings.d" / "10-sandbox.json").write_text(json.dumps({"sandbox": {"enabled": True}}))
+        self.assert_allowed(("npm --prefix web test",))
+        (self.managed / "managed-settings.json").write_text(json.dumps({"sandbox": {"enabled": False}}))
+        self.assert_silent(("npm --prefix web test",), "unsandboxed")
+
+    def test_f1_an_excluded_commands_entry_covering_the_command_asks(self):
+        for patterns, command in ((["npm:*"], "npm --prefix web test"), (["npm --prefix web test"], "npm --prefix web test"),
+                                  (["npm *"], "npm --prefix web test"), ([f"{self.tool}:*"], f"{self.tool} check x"),
+                                  ("npm", "npm --prefix web test")):
+            with self.subTest(patterns=patterns):
+                self.settings.write_text(json.dumps({"sandbox": {"enabled": True, "excludedCommands": patterns}}))
+                self.assert_silent((command,), "unsandboxed")
+        self.settings.write_text(json.dumps({"sandbox": {"enabled": True, "excludedCommands": ["docker:*"]}}))
+        self.assert_allowed(("npm --prefix web test",))
 
     def test_other_plugin_scripts_and_verbs_ask(self):
         scratch_clean, check = self.scripts / "scratch-clean", self.retro_check

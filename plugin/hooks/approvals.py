@@ -523,6 +523,21 @@ def parse_workflow_run(args):
     return workflow, found["ref"], found["repo"]
 
 
+def ref_is_tag(tool, origin, ref, cwd, env, deadline):
+    """True when `ref` also exists as a tag. A 404 means no tag; any other failure counts as prod."""
+    argv = [tool, "api", f"repos/{origin}/git/ref/tags/{quote(ref, safe='/')}"]
+    try:
+        done = subprocess.run(argv, cwd=cwd, env={**env, "GH_PROMPT_DISABLED": "1"}, capture_output=True, text=True,
+                              timeout=deadline.left())
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Prod(f"`gh` failed ({type(error).__name__})")
+    if done.returncode == 0:
+        return True
+    if "404" in done.stderr or "Not Found" in done.stderr:
+        return False
+    raise Prod(f"`gh` exited {done.returncode} on the tag lookup")
+
+
 def workflow_run_verdict(args, tool, cwd, env, working, root, deadline):
     """`gh workflow run <id or file> --ref <branch> -R <origin>`: a dev deploy. The ref must be a real branch listed
     non-prod; the workflow file (read from GitHub by id or file name) must sit outside every prod `dir:` entry and
@@ -543,6 +558,8 @@ def workflow_run_verdict(args, tool, cwd, env, working, root, deadline):
     if not all(any(k == "dir" and not is_glob(v) and entry_matches(k, v, path) for k, v in f.nonprod) for f in facts):
         raise Prod(f"the workflow `{path}` is not listed as a non-prod dir")
     github_api(tool, [f"repos/{origin}/git/ref/heads/{quote(ref, safe='/')}"], cwd, env, deadline)  # a branch, no tag
+    if ref_is_tag(tool, origin, ref, cwd, env, deadline):
+        raise Prod(f"`{ref}` is also a tag, so gh may run the tag")
     file_url = f"repos/{origin}/contents/{quote(path, safe='/')}?ref="
     shas = [github_api(tool, [file_url + quote("refs/heads/" + name, safe=""), "--jq", ".sha"], cwd, env,
                        deadline).strip() for name in (ref, default)]

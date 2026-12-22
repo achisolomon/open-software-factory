@@ -30,7 +30,7 @@ BLANK_ENV = dict.fromkeys(("PGHOST", "PGHOSTADDR", "PGSERVICE", "MYSQL_HOST", "D
                            "TF_WORKSPACE", "CLAUDE_PROJECT_DIR", "TMPDIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME",
                            "FAKE_GH_SLEEP", "FAKE_GH_FAIL", "FAKE_GH_CONTENTS_FAIL", "FAKE_GH_CONTENTS_SLEEP",
                            "FAKE_GH_DEFAULT_FAIL", "FAKE_GH_SOCKET", "FAKE_GH_SOCKET_FAIL", "FAKE_GH_LOG",
-                           "FAKE_TF_LOG", "FAKE_GH_NOREF", "FAKE_GH_SHA_REF", "FAKE_GH_SHA_DEFAULT"), "")
+                           "FAKE_TF_LOG", "FAKE_GH_NOREF", "FAKE_GH_TAG", "FAKE_GH_TAG_ERROR", "FAKE_GH_SHA_REF", "FAKE_GH_SHA_DEFAULT"), "")
 DEFAULT_PROD = "branch:main, tag:*, dir:infra/prod, workspace:prod"
 DEFAULT_NONPROD = "branch:dev, branch:*, dir:infra/dev, workspace:dev"
 MERGE = "gh pr merge 12 --squash --match-head-commit abc123"
@@ -53,6 +53,10 @@ if [ "$1" = "api" ]; then
       [ -n "$FAKE_GH_CONTENTS_SLEEP" ] && exec sleep "$FAKE_GH_CONTENTS_SLEEP"
       cat "$FAKE_GH_FACTS"; exit 0;;
     *actions/runs/*|*actions/workflows/*) cat "$FAKE_GH_RUN"; exit 0;;
+    *git/ref/tags/*)
+      [ -n "$FAKE_GH_TAG" ] && { echo '{}'; exit 0; }
+      [ -n "$FAKE_GH_TAG_ERROR" ] && { echo "gh: Server Error (HTTP 500)" >&2; exit 1; }
+      echo "gh: Not Found (HTTP 404)" >&2; exit 1;;
     *git/ref/heads/*) [ -n "$FAKE_GH_NOREF" ] && exit 1; echo '{}'; exit 0;;
     *contents/.github/*)
       case "$*" in
@@ -626,6 +630,10 @@ class WorkflowRunTests(ProjectFixture):
         self.assertIn("not listed", self.assert_prod(self.RUN))
         self.write_facts(self.facts_text(DEFAULT_PROD, f"{DEFAULT_NONPROD}, dir:.github/workflows/*"))
         self.assertIn("not listed", self.assert_prod(self.RUN))
+
+    def test_a_ref_that_is_also_a_tag_or_a_failed_tag_lookup_is_prod(self):
+        self.assertIn("also a tag", self.assert_prod(self.RUN, env={"FAKE_GH_TAG": "1"}))
+        self.assert_prod(self.RUN, env={"FAKE_GH_TAG_ERROR": "1"})
 
     def test_a_tag_named_ref_is_prod(self):
         self.assert_prod("gh workflow run deploy.yml --ref v1 -R o/r", env={"FAKE_GH_NOREF": "1"})
