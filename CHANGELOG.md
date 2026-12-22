@@ -2,6 +2,17 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.14.1 (2026-12-22)
+
+Fewer permission dialogs for routine commands, and compound `gh` commands work in container mode.
+
+**What to do:** nothing is required.
+
+- **Container mode and compound gh commands (#759).** Container mode lets compound `gh pr`, `gh issue` and `gh run` commands through the gate.
+- **New Chief of Staff classes.** The Chief of Staff now answers these on your behalf, each as a tight allowlist: `gh workflow list|view`, `gh variable list|get`, `mkdir [-p]` inside the project, `npm --prefix <dir> ci|install|test|run|run-script` with the sandbox on, and the plugin's own scripts run by absolute path.
+- **A dev deploy no longer asks; prod still does.** `gh workflow run <workflow> --ref <branch> -R <origin>` is answered when `approvals.py` proves the branch is a listed non-prod target and the workflow file sits under no prod `dir:` entry. Any input flag (`-f`, `-F`, `--field`, `--raw-field`, `--json`), a missing `--ref`, another repo, `main` or a prod branch still asks.
+- **What still asks.** `gh workflow enable|disable` and every other `gh workflow run`, `gh variable set|delete`, `mkdir` with other flags or a path outside the project (links included), any other `npm` form, `npm ci` or `install` without `--ignore-scripts`, `-g`, `--registry`, config and location options, npm and plugin scripts with the sandbox off, scripts outside the plugin's folder, and `retro-check approve|drop|retire|keep|repair`.
+
 ## 0.14.0 (2026-12-14)
 
 Run the factory in containers on a spare machine, with approvals off, and steer every session from claude.ai/code, the Claude desktop app or the phone app. Fewer questions reach you, and none that a record already answers.
