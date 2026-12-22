@@ -533,7 +533,7 @@ def ref_is_tag(tool, origin, ref, cwd, env, deadline):
         raise Prod(f"`gh` failed ({type(error).__name__})")
     if done.returncode == 0:
         return True
-    if "404" in done.stderr or "Not Found" in done.stderr:
+    if "(HTTP 404)" in done.stderr:
         return False
     raise Prod(f"`gh` exited {done.returncode} on the tag lookup")
 
