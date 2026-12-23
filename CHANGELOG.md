@@ -11,7 +11,7 @@ A long Team Lead session no longer compacts over and over.
 - **A short resume card.** After a compaction the Team Lead no longer re-reads its instructions and the handoff contract whole, which refilled the context and triggered the next compaction. It gets a card under 5,000 characters with the line range of each section, and reads only what it needs.
 - **Loop guard.** A session that compacts again within 30 minutes, or after 3 or fewer model replies (replies from the model, not your prompts), is told to write a handover and stop, and you are told to start a fresh session with it. This keeps one timestamp file per session under `~/.software-factory/compactions/`. Two manual `/compact` calls close together trigger it too.
 - **Smaller overlay after compaction.** Only the overlay lines for all roles and for the Team Lead are shown again; other roles' lines are read when their brief is written.
-- **Less polling.** The Team Lead waits on CI with one monitor per pull request and reads big files in pieces.
+- **Less polling.** The Team Lead waits on CI with one background watch per pull request, never an `until` loop around `gh` (which stays sandboxed and waits silently), and reads big files in pieces.
 
 ## 0.14.1 (2026-12-22)
 

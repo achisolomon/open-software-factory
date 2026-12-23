@@ -30,10 +30,23 @@ class TeamLeadRulesTests(unittest.TestCase):
 
     def test_ci_is_watched_once_not_polled(self):
         self.assert_on_line("**Waiting on CI yourself.**", [
-            "one Monitor call per PR", "1800000", "until gh pr checks <n> -R <owner>/<repo>",
-            'all(.[]; .bucket != "pending")', "one plain `gh pr checks <n>`", "`gh pr checks <n> --watch`",
-            "Never re-run a check command turn after turn",
+            "ONE background command per PR", "`run_in_background`", "no loop, pipe, `cd` or env prefix",
+            "`gh pr checks <n> -R <owner>/<repo> --watch --interval 60`",
+            "one plain `gh pr checks <n> -R <owner>/<repo>`", "start it once more", "report that and stop waiting",
+            "Never re-run a check command turn after turn", "never wrap `gh` in an `until` loop",
+            "Do not use Monitor",
         ])
+
+    def test_every_skill_that_orders_the_rule_files_read_excepts_a_compaction(self):
+        skills = sorted((AGENT.parents[1] / "skills").glob("*/SKILL.md"))
+        ordering = [path for path in skills if re.search(r"agents/team-lead\.md|reference/handoff-contract\.md",
+                                                         path.read_text(encoding="utf-8"))]
+        self.assertGreaterEqual(len(ordering), 5)
+        for path in ordering:
+            with self.subTest(skill=path.parent.name):
+                text = path.read_text(encoding="utf-8").lower()
+                self.assertIn("do not re-read them whole", text)
+                self.assertIn("resume card", text)
 
     def test_big_files_are_read_in_pieces(self):
         self.assert_on_line("**Keep your own context small.**", [

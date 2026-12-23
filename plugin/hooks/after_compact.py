@@ -15,7 +15,6 @@ import time
 
 from factory_scope import factory_roots
 from handover_due import TAIL_STEPS, TEMPLATE, tail_lines
-from overlay import _headings, make_dir, read_text_safe, state_dir, write_text_safe
 from retro_overlay import parse_time
 
 LOOP_SECONDS = 30 * 60
@@ -26,7 +25,7 @@ CARD = """This session was compacted. If you are the Software Factory Team Lead,
 
 Always:
 - Specialists do the work; you delegate.
-- Human gates and anything that reaches prod still need the owner's yes.
+- Ask the owner first for every gate, anything that reaches prod, spending, deleting data, contacting people, credentials, security exceptions and requirements; read the section "Hard rules" before any push, merge, deploy or delete.
 - Every dispatch sets `model`.
 - Read the section "Delegating" before your first dispatch, and the contract section for a gate or reply format when you need it.
 
@@ -36,8 +35,8 @@ Team table (start every status with it; read the section "Team table" before bui
 - Status is running, done, to do or blocked. Use real agent IDs and the models the agents actually run on.
 - List a Workflow's agents under its workflow row. Issue is a clickable link. Shell processes go in a separate Background processes table.
 - A lane summary (Lane | Tasks) never replaces this table."""
-STOP = """STOP. This session keeps compacting. Do not continue the task, start no dispatch and run no checks.
-1. Using the summary and {status}, write the handover from {template} to {project}/docs/factory/handovers/<YYYY-MM-DD>-<short-goal>.md. If you already wrote one for this loop, update that file; do not create another.
+STOP = """If you are the Software Factory Team Lead, STOP. This session keeps compacting. Do not continue the task, start no dispatch and run no checks.
+1. Using the summary and {status}, write the handover from {template} to {project}/docs/factory/handovers/<YYYY-MM-DD>-<short-goal>.md. If you already wrote one for this loop, update that file; do not create another. List running agents and processes in the handover, and do not act on their later notifications.
 2. Say `handover written: <path>`, tell the owner to start a fresh session with it, and end your turn."""
 OWNER_NOTE = "This session keeps compacting, so replace it with a fresh session started from its handover."
 
@@ -45,8 +44,9 @@ OWNER_NOTE = "This session keeps compacting, so replace it with a fresh session 
 def section_index(path, level):
     """One `heading: offset N, limit M` line per heading of this level, or "" when the file cannot be read."""
     try:
+        from overlay import _headings  # late, so a broken overlay costs the index, not the card
         lines = Path(path).read_text(encoding="utf-8").splitlines()
-    except (OSError, ValueError):
+    except Exception:  # noqa: BLE001 - fail open
         return ""
     heads = [(i, depth, title) for i, depth, title in _headings(lines) if depth <= level]
     ends = [i for i, _, _ in heads[1:]] + [len(lines)]
@@ -56,6 +56,8 @@ def section_index(path, level):
 
 def replies_since(transcript, since):
     """Main-thread model replies after `since`, or None when the transcript cannot tell."""
+    if not isinstance(transcript, str):  # open() takes an int as a file descriptor and would close stdout
+        return None
     try:
         lines = tail_lines(transcript, TAIL_STEPS[-1])
         cut = os.path.getsize(transcript) > TAIL_STEPS[-1]
@@ -79,6 +81,7 @@ def replies_since(transcript, since):
 
 def in_loop(session_id, transcript, now):
     """Record this compaction and say whether it follows the previous one too closely."""
+    from overlay import make_dir, read_text_safe, state_dir, write_text_safe  # late: main() catches a broken one
     folder = state_dir() / "compactions"
     make_dir(folder)
     marker = folder / (re.sub(r"[^A-Za-z0-9_-]", "", session_id) or "unknown")

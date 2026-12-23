@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1027,7 +1028,7 @@ class AfterCompactTests(unittest.TestCase):
 
     def stopped(self, **kwargs):
         out = self.compact(**kwargs)
-        stop = out["hookSpecificOutput"]["additionalContext"].startswith("STOP")
+        stop = out["hookSpecificOutput"]["additionalContext"].startswith("If you are the Software Factory Team Lead, STOP.")
         self.assertEqual("systemMessage" in out, stop)
         return stop
 
@@ -1051,8 +1052,32 @@ class AfterCompactTests(unittest.TestCase):
         for text in ("do NOT re-read", "/software-factory:resume", "## In flight", "## Background processes",
                      str(self.project / "docs" / "factory" / "status.md"), "sets `model`", 'section "Delegating"',
                      "| Status | Agent | Agent ID | Model | Worktree | Issue | Task | Since / last update |",
-                     "A lane summary (Lane | Tasks) never replaces this table"):
+                     "A lane summary (Lane | Tasks) never replaces this table",
+                     "Ask the owner first for every gate, anything that reaches prod, spending, deleting data, "
+                     "contacting people, credentials, security exceptions and requirements",
+                     'read the section "Hard rules" before any push, merge, deploy or delete'):
             self.assertIn(text, context)
+        self.assertIn("Hard rules: offset", context)
+
+    def test_a_level_1_heading_ends_the_last_level_2_section(self):
+        root = Path(self.temp.name) / "plug"
+        (root / "reference").mkdir(parents=True)
+        (root / "reference" / "handoff-contract.md").write_text("## Last\ntext\n# Appendix\nmore\n")
+        self.assertIn("Last: offset 1, limit 2", self.context(root=root))
+
+    def test_a_broken_overlay_module_keeps_the_card(self):
+        hooks = Path(self.temp.name) / "hooks"
+        shutil.copytree(HOOKS, hooks)
+        (hooks / "overlay.py").write_text("raise RuntimeError('broken')\n")
+        env = dict(os.environ, SOFTWARE_FACTORY_HOME=str(self.state), CLAUDE_PLUGIN_ROOT=str(self.PLUGIN))
+        result = subprocess.run([sys.executable, "-B", str(hooks / "after_compact.py")], capture_output=True,
+                                text=True, env=env, input=json.dumps({"cwd": str(self.project), "session_id": "s1"}))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertIn("do NOT re-read", json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_transcript_path_that_is_not_text_keeps_the_card(self):
+        self.previous(3600)
+        self.assertFalse(self.stopped(transcript_path=1))  # 1 would be read as stdout and close it
 
     def test_the_index_points_at_the_headings(self):
         context = self.context()
@@ -1086,6 +1111,7 @@ class AfterCompactTests(unittest.TestCase):
         out = self.compact()
         text = out["hookSpecificOutput"]["additionalContext"]
         for part in ("STOP", "start no dispatch", "handover written: <path>", "handover-template.md",
+                     "List running agents and processes in the handover", "do not act on their later notifications",
                      f"{self.project}/docs/factory/handovers/<YYYY-MM-DD>-<short-goal>.md", "update that file"):
             self.assertIn(part, text)
         self.assertNotIn("Sections of", text)
