@@ -38,9 +38,9 @@ class RetroOverlayHookTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_hook(self, state=None):
+    def run_hook(self, state=None, source="startup"):
         env = dict(os.environ, SOFTWARE_FACTORY_HOME=str(state or self.state), CLAUDE_PLUGIN_ROOT=str(ROOT))
-        r = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"cwd": str(self.state)}),
+        r = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"cwd": str(self.state), "source": source}),
                            capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"] if r.stdout.strip() else ""
@@ -192,6 +192,41 @@ class RetroOverlayHookTests(unittest.TestCase):
         self.assertIn("0 change(s) wait for the user's yes and 1 upstream draft(s)", self.run_hook())
         (self.state / "upstream" / "lesson.md").unlink()
         self.assertNotIn("upstream draft", self.run_hook())
+
+    def test_after_compaction_only_the_team_leads_lines_and_where_to_read_the_rest(self):
+        rows = [self.live_entry("a1", iso(timedelta()), text="Line for all."),
+                dict(self.live_entry("l1", iso(timedelta()), text="Line for the lead."), role="team-lead"),
+                dict(self.live_entry("d1", iso(timedelta()), text="Line for developers."), role="software-developer"),
+                dict(self.live_entry("s1", iso(timedelta())), status="stale", role="architect")]
+        self.write("entries", rows)
+        self.write("pending", [{"id": "p1"}])
+        (self.state / "retro-failed").write_text("boom")
+        context = self.run_hook(source="compact")
+        for part in ("Line for all.", "Line for the lead.", "never grant an approval",
+                     "also exist for: software-developer.", f"{HOOK} role <name>"):
+            self.assertIn(part, context)
+        for part in ("Line for developers.", "went live", "stale", "wait for the user's yes", "Retro failed"):
+            self.assertNotIn(part, context)
+        self.assertIn("Line for developers.", self.run_hook(source="resume"))
+
+    def test_after_compaction_with_no_entries_it_says_nothing(self):
+        (self.state / "retro-failed").write_text("boom")
+        self.assertEqual(self.run_hook(source="compact"), "")
+
+    def test_role_mode_prints_one_roles_active_lines(self):
+        self.write("entries", [self.live_entry("a1", iso(timedelta()), text="Line for all."),
+                               dict(self.live_entry("d1", iso(timedelta()), text="Line for developers."),
+                                    role="software-developer")])
+        env = dict(os.environ, SOFTWARE_FACTORY_HOME=str(self.state), CLAUDE_PLUGIN_ROOT=str(ROOT))
+
+        def role(name):
+            r = subprocess.run([sys.executable, str(HOOK), "role", name], capture_output=True, text=True, env=env)
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            return r.stdout
+
+        self.assertIn("Line for developers.", role("software-developer"))
+        self.assertNotIn("Line for all.", role("software-developer"))
+        self.assertIn("No active overlay lines", role("architect"))
 
     def test_the_seven_day_boundary_with_a_fixed_clock(self):  # #183
         now = datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)

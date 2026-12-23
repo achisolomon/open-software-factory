@@ -28,6 +28,24 @@ class TeamLeadRulesTests(unittest.TestCase):
         for fragment in fragments:
             self.assertIn(fragment, line)
 
+    def test_ci_is_watched_once_not_polled(self):
+        self.assert_on_line("**Waiting on CI yourself.**", [
+            "one Monitor call per PR", "1800000", "until gh pr checks <n> -R <owner>/<repo>",
+            'all(.[]; .bucket != "pending")', "one plain `gh pr checks <n>`", "`gh pr checks <n> --watch`",
+            "Never re-run a check command turn after turn",
+        ])
+
+    def test_big_files_are_read_in_pieces(self):
+        self.assert_on_line("**Keep your own context small.**", [
+            "over about 300 lines", "Grep first", "`offset` and `limit`", "never read the same chunk twice",
+        ])
+
+    def test_after_a_compaction_the_files_are_not_re_read_whole(self):
+        self.assert_on_line("After a compaction, use the hook's resume card", [
+            "never these files whole", "after a restart, read this file and the contract first",
+            "When the hook says STOP", "obey it",
+        ])
+
     def test_prod_only_lists_what_is_done_and_what_still_asks(self):
         self.assert_on_line("**Approvals: prod-only.**", [
             "do without asking: merge to a non-prod branch when CI is green and reviews passed",
