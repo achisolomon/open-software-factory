@@ -21,6 +21,9 @@ Wave 3 (`wf_demo-001`) lanes:
 
 Continue the conversation from where it left off without asking the user any further questions.
 
-SessionStart hook additional context: This session was compacted. If you are the Software Factory Team Lead, re-read the plugin's agents/team-lead.md and reference/handoff-contract.md now with the Read tool (the compaction summary is not a substitute), then run "Resume after compaction or restart" before any new dispatch.
+SessionStart hook additional context: This session was compacted. If you are the Software Factory Team Lead, do NOT re-read the plugin's agents/team-lead.md or reference/handoff-contract.md whole. Continue from the summary and disk: read `## In flight` and `## Background processes` in docs/factory/status.md and reconcile every row before any new dispatch. Team table (start every status with it; read the section "Team table" of agents/team-lead.md if unsure):
+| Status | Agent | Agent ID | Model | Worktree | Issue | Task | Since / last update |
+|---|---|---|---|---|---|---|---|
+Status is running, done, to do or blocked, with real agent IDs and actual models. List a Workflow's agents under its workflow row. A lane summary (Lane | Tasks) never replaces this table.
 
 team lead, where are we? give me the status.

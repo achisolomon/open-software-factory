@@ -1,11 +1,15 @@
 """Tests for the gate, reply check, after-compact and team lead trigger hooks (run as subprocesses)."""
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 
@@ -1001,30 +1005,182 @@ class CheckReplyTests(unittest.TestCase):
 
 
 class AfterCompactTests(unittest.TestCase):
-    def test_reminds_in_factory_projects(self):
-        with tempfile.TemporaryDirectory() as cwd:
-            (Path(cwd) / "docs" / "factory").mkdir(parents=True)
-            (Path(cwd) / "docs" / "factory" / "status.md").write_text("# Status\n")
-            result = run("after_compact.py", {"cwd": cwd, "source": "compact"}, env={"CLAUDE_PLUGIN_ROOT": "/plug"})
-            out = json.loads(result.stdout)["hookSpecificOutput"]
-            self.assertEqual(out["hookEventName"], "SessionStart")
-            self.assertIn("/plug/agents/team-lead.md", out["additionalContext"])
-            self.assertIn("/plug/reference/handoff-contract.md", out["additionalContext"])
-            self.assertIn("/software-factory:resume", out["additionalContext"])
-            env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PLUGIN_ROOT"}
-            result = subprocess.run([sys.executable, str(HOOKS / "after_compact.py")], input=json.dumps({"cwd": cwd}),
-                                    capture_output=True, text=True, env=env)
-            context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
-            self.assertIn(str(HOOKS.parent / "agents" / "team-lead.md"), context)
-            # The Team table section itself is injected, ending before the next section.
-            self.assertIn("# Team table", context)
-            self.assertIn("A lane summary (Lane | Tasks) never replaces this table", context)
-            self.assertNotIn("# Status cadence", context)
+    PLUGIN = HOOKS.parent
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(os.path.realpath(self.temp.name))
+        self.project, self.state, self.transcript = base / "shop", base / "state", base / "transcript.jsonl"
+        (self.project / "docs" / "factory").mkdir(parents=True)
+        (self.project / "docs" / "factory" / "status.md").write_text("# Status\n")
+
+    def compact(self, session="s1", root=None, **extra):
+        payload = {"cwd": str(self.project), "source": "compact", "session_id": session,
+                   "transcript_path": str(self.transcript), **extra}
+        result = run("after_compact.py", payload, env={"SOFTWARE_FACTORY_HOME": str(self.state),
+                                                       "CLAUDE_PLUGIN_ROOT": str(root or self.PLUGIN)})
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        return json.loads(result.stdout) if result.stdout else None
+
+    def context(self, **kwargs):
+        return self.compact(**kwargs)["hookSpecificOutput"]["additionalContext"]
+
+    def stopped(self, **kwargs):
+        out = self.compact(**kwargs)
+        stop = out["hookSpecificOutput"]["additionalContext"].startswith("If you are the Software Factory Team Lead, STOP.")
+        self.assertEqual("systemMessage" in out, stop)
+        return stop
+
+    def marker(self, session="s1"):
+        return self.state / "compactions" / session
+
+    def previous(self, seconds_ago):
+        self.marker().parent.mkdir(parents=True, exist_ok=True)
+        self.marker().write_text(f"{time.time() - seconds_ago}\n")
+
+    def replies(self, *ids, ago=60, **extra):
+        stamp = datetime.fromtimestamp(time.time() - ago, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        with self.transcript.open("a") as out:
+            for message_id in ids:
+                entry = {"type": "assistant", "timestamp": stamp, "message": {"id": message_id}, **extra}
+                out.write(json.dumps(entry) + "\n")
+
+    def test_the_card_is_small_and_forbids_a_whole_re_read(self):
+        context = self.context()
+        self.assertLess(len(context), 5000)
+        for text in ("do NOT re-read", "/software-factory:resume", "## In flight", "## Background processes",
+                     str(self.project / "docs" / "factory" / "status.md"), "sets `model`", 'section "Delegating"',
+                     "| Status | Agent | Agent ID | Model | Worktree | Issue | Task | Since / last update |",
+                     "A lane summary (Lane | Tasks) never replaces this table",
+                     "Ask the owner first for every gate, anything that reaches prod, spending, deleting data, "
+                     "contacting people, credentials, security exceptions and requirements",
+                     'read the section "Hard rules" before any push, merge, deploy or delete'):
+            self.assertIn(text, context)
+        self.assertIn("Hard rules: offset", context)
+
+    def test_a_level_1_heading_ends_the_last_level_2_section(self):
+        root = Path(self.temp.name) / "plug"
+        (root / "reference").mkdir(parents=True)
+        (root / "reference" / "handoff-contract.md").write_text("## Last\ntext\n# Appendix\nmore\n")
+        self.assertIn("Last: offset 1, limit 2", self.context(root=root))
+
+    def test_a_broken_overlay_module_keeps_the_card(self):
+        hooks = Path(self.temp.name) / "hooks"
+        shutil.copytree(HOOKS, hooks)
+        (hooks / "overlay.py").write_text("raise RuntimeError('broken')\n")
+        env = dict(os.environ, SOFTWARE_FACTORY_HOME=str(self.state), CLAUDE_PLUGIN_ROOT=str(self.PLUGIN))
+        result = subprocess.run([sys.executable, "-B", str(hooks / "after_compact.py")], capture_output=True,
+                                text=True, env=env, input=json.dumps({"cwd": str(self.project), "session_id": "s1"}))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertIn("do NOT re-read", json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_transcript_path_that_is_not_text_keeps_the_card(self):
+        self.previous(3600)
+        self.assertFalse(self.stopped(transcript_path=1))  # 1 would be read as stdout and close it
+
+    def test_the_index_points_at_the_headings(self):
+        context = self.context()
+        for name, mark, heading in (("agents/team-lead.md", "# ", "Team table"),
+                                    ("agents/team-lead.md", "# ", "Resume after compaction or restart"),
+                                    ("agents/team-lead.md", "# ", "Delegating"),
+                                    ("reference/handoff-contract.md", "## ", "10. Reply format (subagent → Team Lead)"),
+                                    ("reference/handoff-contract.md", "## ", "11. Human gates")):
+            with self.subTest(heading=heading):
+                offset, limit = map(int, re.search(rf"^{re.escape(heading)}: offset (\d+), limit (\d+)$", context,
+                                                   re.M).groups())
+                lines = (self.PLUGIN / name).read_text(encoding="utf-8").splitlines()
+                section = lines[offset - 1:offset - 1 + limit]
+                self.assertEqual(section[0], mark + heading)
+                after = lines[offset - 1 + limit:]
+                self.assertTrue(not after or after[0].startswith(mark))
+
+    def test_headings_inside_code_fences_are_not_indexed(self):
+        root = Path(self.temp.name) / "plug"
+        (root / "agents").mkdir(parents=True)
+        (root / "agents" / "team-lead.md").write_text("# One\n```\n# not a heading\n```\ntext\n# Two\n")
+        context = self.context(root=root)
+        self.assertIn("One: offset 1, limit 5\nTwo: offset 6, limit 1", context)
+        self.assertNotIn("not a heading", context)
+        self.assertIn("do NOT re-read", context)  # the unreadable contract only loses its index
+        self.assertNotIn(f"Sections of {root}/reference", context)
+
+    def test_a_second_compaction_within_30_minutes_is_a_loop(self):
+        self.assertFalse(self.stopped())
+        self.assertEqual(self.marker().stat().st_mode & 0o777, 0o600)
+        out = self.compact()
+        text = out["hookSpecificOutput"]["additionalContext"]
+        for part in ("STOP", "start no dispatch", "handover written: <path>", "handover-template.md",
+                     "List running agents and processes in the handover", "do not act on their later notifications",
+                     f"{self.project}/docs/factory/handovers/<YYYY-MM-DD>-<short-goal>.md", "update that file"):
+            self.assertIn(part, text)
+        self.assertNotIn("Sections of", text)
+        self.assertIn("keeps compacting", out["systemMessage"])
+
+    def test_few_replies_since_an_old_compaction_is_a_loop(self):
+        self.previous(3600)
+        self.replies("before", ago=7200)
+        self.replies("a", "a", "b", "c")  # one reply can span several entries
+        self.replies("side", isSidechain=True)
+        self.replies("err", message={"id": "err", "model": "<synthetic>"})
+        self.assertTrue(self.stopped())
+
+    def test_enough_replies_after_30_minutes_is_not_a_loop(self):
+        self.previous(3600)
+        self.replies("a", "b", "c", "d")
+        self.assertFalse(self.stopped())
+
+    def test_a_tail_that_does_not_reach_the_previous_compaction_is_not_counted(self):
+        self.previous(3600)
+        self.replies("a")
+        with self.transcript.open("a") as out:
+            out.write(json.dumps({"type": "user", "pad": "x" * (5 * 1024 * 1024)}) + "\n")
+        self.replies("b")
+        self.assertFalse(self.stopped())
+
+    def test_sessions_are_counted_apart(self):
+        self.compact()
+        self.assertFalse(self.stopped(session="s2"))
+        self.assertTrue(self.stopped(session="s1"))
+
+    def test_an_unreadable_transcript_leaves_the_time_rule(self):
+        self.previous(3600)
+        self.assertFalse(self.stopped())
+        self.assertTrue(self.stopped())
+
+    def test_a_corrupt_state_file_counts_as_no_previous_compaction(self):
+        self.marker().parent.mkdir(parents=True)
+        for content in ("garbage", "nan", "inf", f"{time.time() + 9999}"):
+            with self.subTest(content=content):
+                self.marker().write_text(content)
+                self.assertFalse(self.stopped())
+
+    def test_a_link_at_the_state_file_is_not_followed(self):
+        target = Path(self.temp.name) / "other"
+        target.write_text("keep")
+        self.marker().parent.mkdir(parents=True)
+        self.marker().symlink_to(target)
+        self.assertFalse(self.stopped())
+        self.assertEqual(target.read_text(), "keep")
+
+    def test_a_state_write_failure_still_prints_the_card(self):
+        self.state.write_text("a file, not a folder")
+        self.assertFalse(self.stopped())
+
+    def test_no_session_id_means_no_guard(self):
+        self.assertFalse(self.stopped(session=""))
+        self.assertFalse(self.stopped(session=""))
+        self.assertFalse(self.state.exists())
+
+    def test_a_subagent_gets_nothing_and_records_nothing(self):
+        self.assertIsNone(self.compact(agent_id="a1"))
+        self.assertFalse(self.state.exists())
 
     def test_silent_elsewhere(self):
-        with tempfile.TemporaryDirectory() as cwd:
-            self.assertEqual(run("after_compact.py", {"cwd": cwd}).stdout, "")
-        self.assertEqual(run("after_compact.py", None, raw="not json").returncode, 0)
+        (self.project / "docs" / "factory" / "status.md").unlink()
+        self.assertIsNone(self.compact())
+        env = {"SOFTWARE_FACTORY_HOME": str(self.state)}
+        self.assertEqual(run("after_compact.py", None, raw="not json", env=env).returncode, 0)
 
 
 class VersionCheckTests(unittest.TestCase):
@@ -1113,7 +1269,8 @@ class MultiRepoWorkspaceTests(unittest.TestCase):
         self.assertEqual(run("gate.py", payload).stdout, "")
 
     def test_after_compact_names_the_project(self):
-        out = json.loads(run("after_compact.py", {"cwd": str(self.ws)}).stdout)["hookSpecificOutput"]
+        env = {"SOFTWARE_FACTORY_HOME": str(Path(self.temp.name) / "state")}
+        out = json.loads(run("after_compact.py", {"cwd": str(self.ws)}, env=env).stdout)["hookSpecificOutput"]
         self.assertIn(str(self.project / "docs" / "factory" / "status.md"), out["additionalContext"])
 
     def test_reply_check_finds_reports_in_the_project(self):

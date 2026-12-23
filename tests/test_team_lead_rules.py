@@ -28,6 +28,37 @@ class TeamLeadRulesTests(unittest.TestCase):
         for fragment in fragments:
             self.assertIn(fragment, line)
 
+    def test_ci_is_watched_once_not_polled(self):
+        self.assert_on_line("**Waiting on CI yourself.**", [
+            "ONE background command per PR", "`run_in_background`", "no loop, pipe, `cd` or env prefix",
+            "`gh pr checks <n> -R <owner>/<repo> --watch --interval 60`",
+            "one plain `gh pr checks <n> -R <owner>/<repo>`", "start it once more", "report that and stop waiting",
+            "Never re-run a check command turn after turn", "never wrap `gh` in an `until` loop",
+            "Do not use Monitor",
+        ])
+
+    def test_every_skill_that_orders_the_rule_files_read_excepts_a_compaction(self):
+        skills = sorted((AGENT.parents[1] / "skills").glob("*/SKILL.md"))
+        ordering = [path for path in skills if re.search(r"agents/team-lead\.md|reference/handoff-contract\.md",
+                                                         path.read_text(encoding="utf-8"))]
+        self.assertGreaterEqual(len(ordering), 5)
+        for path in ordering:
+            with self.subTest(skill=path.parent.name):
+                text = path.read_text(encoding="utf-8").lower()
+                self.assertIn("do not re-read them whole", text)
+                self.assertIn("resume card", text)
+
+    def test_big_files_are_read_in_pieces(self):
+        self.assert_on_line("**Keep your own context small.**", [
+            "over about 300 lines", "Grep first", "`offset` and `limit`", "never read the same chunk twice",
+        ])
+
+    def test_after_a_compaction_the_files_are_not_re_read_whole(self):
+        self.assert_on_line("After a compaction, use the hook's resume card", [
+            "never these files whole", "after a restart, read this file and the contract first",
+            "When the hook says STOP", "obey it",
+        ])
+
     def test_prod_only_lists_what_is_done_and_what_still_asks(self):
         self.assert_on_line("**Approvals: prod-only.**", [
             "do without asking: merge to a non-prod branch when CI is green and reviews passed",
