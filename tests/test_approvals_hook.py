@@ -653,7 +653,21 @@ class WorkflowRunTests(ProjectFixture):
                          f"- Non-prod targets: {DEFAULT_NONPROD}\n")
         self.assert_prod("gh workflow run deploy.yml --ref release/1 -R o/r")
 
-    def test_any_input_flag_or_extra_flag_is_prod(self):
+    def test_a_plain_input_that_names_no_prod_target_is_non_prod(self):
+        for flags in ("-f action=clear-test-orders", "-f a=1 -f digest=sha256:be9c", "-f domain=x", "-f note="):
+            with self.subTest(flags=flags):
+                self.assert_non_prod(f"{self.RUN} {flags}")
+                self.assertIsNone(self.gate_says(f"{self.RUN} {flags}"))
+        self.assert_prod(f"{self.RUN.replace('dev', 'main', 1)} -f action=seed")  # the ref rule still decides first
+
+    def test_an_input_that_may_name_prod_or_is_not_plain_text_is_prod(self):
+        for flag in ("-f env=PROD", "-f env=acmeprod", "-f production=true", "-f ref=main", "-f target=live",
+                     "-f ref=refs/heads/master", "-f x", "-f", "-f =x", "-fa=b", "-F body=@secrets.txt",
+                     "-f 'x=a b'", "-f 'x=$(id)'", "-f 'x=${{ secrets.T }}'", "-f 'x=a;id'", "-f 'x={\"a\":1}'"):
+            with self.subTest(flag=flag):
+                self.assert_prod(f"{self.RUN} {flag}")
+
+    def test_any_other_input_flag_or_extra_flag_is_prod(self):
         for flag in ("-f environment=prod", "-F environment=prod", "--raw-field environment=prod",
                      "--field environment=prod", "--json", "-r main"):
             with self.subTest(flag=flag):
