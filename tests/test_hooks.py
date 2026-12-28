@@ -1371,7 +1371,9 @@ class HooksJsonTests(unittest.TestCase):
             ("SessionStart", "startup|resume|clear", "retro_overlay.py"),
             ("SessionStart", "startup", "retro_session.py"),
             ("SessionStart", "startup", "alert_review_due.py"),
+            ("SessionStart", "startup|resume", "session_kpis.py"),
             ("SessionEnd", None, "scratch.py end"),
+            ("SessionEnd", None, "session_kpis.py"),
             ("UserPromptSubmit", None, "team_lead_trigger.py"),
         }
         commands = set()
