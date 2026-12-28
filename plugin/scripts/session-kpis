@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Write the KPIs of every factory session, one row per session and UTC day, to <state>/kpi/sessions.jsonl.
+
+Started in the background by hooks/session_kpis.py when a session starts or ends. Each run measures every session whose
+transcript changed since the last run, so a session that crashed or was never closed is written by the next one. A day
+that is still open is measured again: the newest row of a (session, day) pair wins, see read_rows(). Local files only,
+no network. A row holds numbers, the project slug and key, and the plugin version; no text, no path.
+
+  session-kpis            measure what changed and append the rows
+  session-kpis --csv      print the newest rows as CSV, for a chart or a sheet
+"""
+
+import argparse
+import csv
+import datetime
+import fcntl
+import importlib.util
+from importlib.machinery import SourceFileLoader
+import json
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import overlay  # noqa: E402
+import kpi_store  # noqa: E402
+
+SCHEMA = 1
+DAY = 86400
+FIRST_RUN_DAYS = 30  # how far back the first run looks
+VERSION = re.compile(r"Software Factory plugin v(\d+\.\d+\.\d+) is loaded")
+DIALOG_LOG_SINCE = (0, 12, 3)  # the first plugin version that logs permission dialogs
+KPIS = ("attention_min", "questions", "approval_prompts", "corrections", "interventions", "touches", "median_run_min",
+        "tool_calls", "errors", "dispatches", "tokens")
+COLUMNS = ("day", "project_slug", "project_key", "session", "version", "active_min", *KPIS)
+
+
+def load_scan():
+    loader = SourceFileLoader("retro_scan", str(Path(__file__).resolve().parent / "retro-scan"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def rows_file():
+    return overlay.state_dir() / "kpi" / "sessions.jsonl"
+
+
+def day_text(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).date().isoformat()
+
+
+def outline(rs, path):
+    """(days with activity, [(time, plugin version)]) of a transcript, in one pass."""
+    days, versions = set(), []
+    for d in rs.records(path):
+        t = rs.stamp(d.get("timestamp"))
+        if t is None:
+            continue
+        days.add(int(t // DAY))
+        attachment = d.get("attachment")
+        found = VERSION.search(json.dumps(attachment)) if isinstance(attachment, dict) else None
+        if found:
+            versions.append((t, found[1]))
+    return sorted(days), versions
+
+
+def owner_prompts():
+    """{(session, day): dialogs that reached the owner} from the permission-dialog log."""
+    counts = {}
+    for row in overlay.read_jsonl(overlay.state_dir() / "attention" / "prompts.jsonl"):
+        if row.get("decision") == "owner":
+            key = (row.get("session_id"), str(row.get("ts"))[:10])
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def measure_day(rs, path, project, day, prompts):
+    """The KPI values of one session on one UTC day, or None when it did nothing."""
+    since, until = day * DAY, (day + 1) * DAY - 0.001
+    main = rs.scan_file(path, since, until)
+    if not main["active"]:
+        return None
+    subs = [s for s in (rs.scan_file(p, since, until, sub=True) for p in rs.subagent_files(path, since)) if s["active"]]
+    usage = {}
+    for run in (main, *subs):
+        usage.update(run["usage"])
+    card = rs.scorecard([main], project)
+    corrections = sum(rs.message_kind(text) == "correction" for text in main["messages"])
+    values = {key: card[key]["value"] for key in ("attention_min", "questions", "touches", "median_run_min")}
+    values.update(approval_prompts=prompts.get((path.stem, day_text(since)), 0), corrections=corrections,
+                  interventions=corrections + main["approvals"]["user-rejected"],
+                  tool_calls=main["tool_calls"] + sum(s["tool_calls"] for s in subs),
+                  errors=sum(sum(run["errors"].values()) for run in (main, *subs)), dispatches=len(subs),
+                  tokens=sum(sum(u.values()) - u["cache_read"] for u in usage.values()))
+    return round((main["last"] - main["first"]) / 60, 1), values
+
+
+def session_rows(rs, path, project, since, prompts):
+    """One row for each day of the session from the day of `since` on."""
+    days, versions = outline(rs, path)
+    for day in days:
+        if day < int(since // DAY):
+            continue
+        measured = measure_day(rs, path, project, day, prompts)
+        if measured is None:
+            continue
+        known = [v for t, v in versions if t < (day + 1) * DAY]
+        if not known or tuple(map(int, known[-1].split("."))) < DIALOG_LOG_SINCE:
+            measured[1]["approval_prompts"] = None  # that version kept no dialog log: unknown, not 0
+        yield {"schema": SCHEMA, "day": day_text(day * DAY), "session": path.stem,
+               "project_slug": kpi_store.slug_of(project), "project_key": kpi_store.project_key(project),
+               "version": known[-1] if known else None, "active_min": measured[0], "kpis": measured[1]}
+
+
+def read_rows():
+    """The newest row of each (session, day), oldest day first."""
+    newest = {(r.get("session"), r.get("day")): r for r in overlay.read_jsonl(rows_file()) if r.get("schema") == SCHEMA}
+    return sorted(newest.values(), key=lambda r: (str(r.get("day")), str(r.get("session"))))
+
+
+def sweep(now):
+    """Measure the sessions changed since the last sweep. Returns the number of rows added, or None when another sweep
+    is already running."""
+    with overlay.open_append_safe(rows_file().with_suffix(".lock")) as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        mark = rows_file().with_suffix(".mark")
+        try:
+            since = float(overlay.read_text_safe(mark))
+        except (OSError, ValueError):
+            since = now - FIRST_RUN_DAYS * DAY
+        rs, prompts, stored, added = load_scan(), owner_prompts(), {}, 0
+        for row in read_rows():
+            stored[(row["session"], row["day"])] = row
+        for path, _cwd, project, _modified in rs.main_sessions(since):
+            for row in session_rows(rs, path, project, since, prompts):
+                if stored.get((row["session"], row["day"])) != row:
+                    overlay.append_text_safe(rows_file(), json.dumps(row, ensure_ascii=False) + "\n")
+                    added += 1
+        overlay.write_text_safe(mark, str(now))
+        return added
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="session-kpis", description="KPIs of every factory session.")
+    ap.add_argument("--csv", action="store_true", help="print the newest rows as CSV")
+    if ap.parse_args(argv).csv:
+        out = csv.writer(sys.stdout, lineterminator="\n")
+        out.writerow(COLUMNS)
+        for row in read_rows():
+            flat = {**row, **row["kpis"]}
+            out.writerow([flat.get(c) for c in COLUMNS])
+        return 0
+    try:
+        added = sweep(datetime.datetime.now(datetime.timezone.utc).timestamp())
+    except OSError as err:
+        print(f"session-kpis: {overlay.state_problem(err) or err}", file=sys.stderr)
+        return 1
+    print("session-kpis: another run is active" if added is None else f"session-kpis: {added} rows")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

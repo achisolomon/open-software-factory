@@ -2,6 +2,15 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.14.4 (2026-12-28)
+
+Every session writes its own KPIs, so versions can be compared.
+
+**What to do:** nothing is required. It works only when the daily retro is on.
+
+- **One row per session per day.** When a session starts or ends, a background script measures the factory sessions that changed and appends to `~/.software-factory/kpi/sessions.jsonl`: attention minutes, questions, approval prompts, corrections, errors, tool calls, tokens and the plugin version. Before, KPIs were written only by a retro. A session that crashed is written by the next one. The first run looks back 30 days.
+- **CSV.** `plugin/scripts/session-kpis --csv` prints the rows for a chart or a sheet.
+
 ## 0.14.3 (2026-12-28)
 
 Two common commands that change nothing in prod no longer ask.
