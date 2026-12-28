@@ -2,6 +2,15 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.14.3 (2026-12-28)
+
+Two common commands that change nothing in prod no longer ask.
+
+**What to do:** nothing is required.
+
+- **Wait loops around `gh` reads.** `gh pr`, `gh run`, `gh issue` and `gh workflow` with a literal `list`, `view`, `status`, `checks`, `diff` or `watch` pass the gate when a later word is filled in at run time (`gh run view $id`), also inside `until [ "$(...)" = done ]`. A subcommand filled in at run time still asks, and so does every `gh` command that changes something with a run-time word outside the text flags of issue work.
+- **Plain inputs on a dev deploy.** `gh workflow run` on a workflow and branch you listed as non-prod now accepts `-f key=value`, when the value is plain text and names no prod target (`prod`, `prd`, `live`, `main`, `master`, `trunk`, `release`). `-F`, `--field`, `--raw-field`, `--json` and every other value still ask.
+
 ## 0.14.2 (2026-12-23)
 
 A long Team Lead session no longer compacts over and over.

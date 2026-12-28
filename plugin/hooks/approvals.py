@@ -42,6 +42,10 @@ MERGE_VALUE_FLAGS = {"-b", "--body", "-t", "--subject", "-F", "--body-file", "-A
                      "--match-head-commit", "-R", "--repo"}
 MERGE_BOOL_FLAGS = {"-m", "-s", "-r", "-d", "--merge", "--squash", "--rebase", "--delete-branch"}
 VIEW_FIELDS = "baseRefName,url,isDraft,statusCheckRollup,headRefName,headRefOid,isCrossRepository,files,changedFiles"
+# A workflow input goes only as a literal `-f key=value` with plain characters (no shell or ${{ }} syntax) and no word
+# that can name a prod target. `-F` can read a file, so it stays refused.
+WORKFLOW_INPUT = re.compile(r"[A-Za-z_][\w-]*=[\w.,:/@+-]*", re.A)
+PROD_INPUT = re.compile(r"prod|prd|live|master|trunk|release|(?<![a-z])main(?![a-z])", re.I)
 RERUN_EVENTS = {"pull_request", "merge_group"}  # CI runs; a push, release or dispatch run may deploy
 GOOD_CONCLUSIONS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 MAX_CHANGED_FILES = 100  # the gh listing limit: a longer list cannot be checked
@@ -498,7 +502,7 @@ def refuse_prod_workflow(path, facts):
 
 def parse_workflow_run(args):
     """(workflow, --ref value, -R value) from the words after `gh workflow run`: one workflow, exactly one --ref and one
-    -R (or --repo). Any other flag (every input flag included, an input could pick prod) fails closed."""
+    -R (or --repo), and any number of plain `-f key=value` inputs that name no prod target. Any other flag fails closed."""
     workflow, found, i = None, {}, 0
     while i < len(args):
         arg = args[i]
@@ -511,6 +515,11 @@ def parse_workflow_run(args):
             if key in found or not inline:
                 raise Prod(f"{name} is repeated or empty")
             found[key] = inline
+        elif arg == "-f":
+            i += 1
+            value = args[i] if i < len(args) else ""
+            if not WORKFLOW_INPUT.fullmatch(value) or PROD_INPUT.search(value):
+                raise Prod("a workflow input is not plain text or may name a prod target")
         elif arg.startswith("-"):
             raise Prod(f"the flag `{arg}` is not on the allowed list")
         elif workflow is not None:
@@ -542,7 +551,7 @@ def workflow_run_verdict(args, tool, cwd, env, working, root, deadline):
     """`gh workflow run <id or file> --ref <branch> -R <origin>`: a dev deploy. The ref must be a real branch listed
     non-prod; the workflow file (read from GitHub by id or file name) must sit outside every prod `dir:` entry and
     inside an explicit non-prod `dir:` entry (the owner lists the dev deploy workflow once); the file on the ref must be
-    the same blob as on the default branch, so a branch cannot run a workflow it changed; and no input can be given."""
+    the same blob as on the default branch, so a branch cannot run a workflow it changed; and inputs follow parse_workflow_run."""
     workflow, ref, repo = parse_workflow_run(args)
     origin = origin_slug(root, env, deadline)
     if gate_module().repo_slug(repo) != origin:

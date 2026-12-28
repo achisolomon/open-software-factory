@@ -489,6 +489,25 @@ class GateTests(unittest.TestCase):
             "gh issue edit 5 --add-label --body \"$B\"",  # --body is the label here: kills the text-flag position check
         ], "ask", cwd=self.repo)
 
+    def test_a_wait_loop_around_a_read_only_gh_command_does_not_ask(self):
+        self.assert_decision([
+            "gh run view $id --json status",
+            "for id in 1 2; do gh run view $id --json status; done",
+            "until [ \"$(gh run view $id --json status -q .status)\" = completed ]; do sleep 30; done",
+            "while [[ \"$(gh pr checks \"$pr\")\" == *pending* ]]; do sleep 30; done",
+            "s=$(gh run view \"$id\" --json status -q .status); test \"$s\" = completed",
+        ], None, cwd=self.repo)
+
+    def test_a_loop_never_hides_a_gh_command_that_can_change_something(self):
+        self.assert_decision([
+            "gh run $verb 5", "gh $group view 5", "gh $group $verb",
+            "gh run cancel $id", "gh pr merge $id", "gh issue delete $id",
+            "gh -R $repo run delete 5",
+            "until [ \"$(gh pr merge $id)\" = x ]; do sleep 1; done",
+            "while [[ \"$(gh issue delete \"$id\")\" == x ]]; do sleep 1; done",
+            "test \"$(gh run $verb 5)\" = x",
+        ], "ask", cwd=self.repo)
+
     def test_graphql_documents_the_reader_does_not_parse_ask(self):  # security F1-F3, verify F1
         self.assert_decision([
             "gh api graphql -f 'query=mutation { ...addSubIssue } fragment addSubIssue on Mutation "

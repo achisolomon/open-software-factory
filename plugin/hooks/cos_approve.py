@@ -20,8 +20,9 @@ They are allowlists where they can be:
 - gh never names a host other than github.com, and never reads a local file: a body or notes file in the project is
   read here and passed inline (updatedInput); any other file argument gets no answer.
 - gh workflow and gh variable answer only list and view, list and get; enable, disable, set and delete ask;
-- gh workflow run only as `<workflow> --ref <branch> -R <origin>` with no input flag, and only when approvals.py
-  proves the ref is a branch listed non-prod, the workflow sits in an explicit non-prod `dir:` entry and no prod one,
+- gh workflow run only as `<workflow> --ref <branch> -R <origin> [-f key=value]...`, and only when approvals.py
+  proves every input is plain text that names no prod target, the ref is a branch listed non-prod, the workflow sits in
+  an explicit non-prod `dir:` entry and no prod one,
   and its file on the ref is the same blob as on the default branch (a dev deploy; prod still asks);
 - mkdir [-p] <path>... answers only when every path (no "..") resolves, links followed, inside the factory root (also
   with the sandbox off: it only creates folders in the root);
