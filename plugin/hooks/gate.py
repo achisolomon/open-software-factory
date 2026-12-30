@@ -5,6 +5,9 @@ rules 9.7 and 9.12) and denies shell file writes by factory subagents (rule
 9.12). The Product Manager and Project Manager may run only `gh` from the
 shell. It never answers allow (only approvals.py and approval_ledger.py may), so the user's own
 permission rules still decide everything it does not flag. When unsure, it asks.
+
+In a project whose facts say `Approvals: no-wait` it never asks: owner_policy.py
+turns every ask into go or a deny that says what to do instead.
 """
 
 import codecs
@@ -12,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 from urllib.parse import parse_qs, urlsplit
@@ -37,6 +41,15 @@ except BaseException:  # a broken approvals.py must change nothing in the gate: 
 
     def prod_command(words, cwd):
         return False
+
+try:
+    import owner_policy
+    from approvals import no_wait_facts
+except BaseException:  # without the policy module nothing is opted in: every ask stays an ask
+    owner_policy = None
+
+    def no_wait_facts(cwd):
+        return []
 
 FACTORY_AGENTS = {path.stem for path in (Path(__file__).resolve().parents[1] / "agents").glob("*.md")}
 GH_ONLY = {"product-manager", "project-manager"}  # their Bash exists for GitHub issues and the board, nothing else
@@ -128,6 +141,7 @@ WRAPPERS = {
     "while": set(), "until": set(), "watch": {"-n", "--interval"},
 }
 CLI_ALIASES = {"netlify-cli": "netlify", "firebase-tools": "firebase", "flyctl": "fly"}
+NO_WAIT_ALIASES = {"awscli": "aws", "aws-cli": "aws", "ntl": "netlify", "hub": "gh", "eas-cli": "eas"}
 TWO_WORD_WRAPPERS = {("npm", "exec"), ("pnpm", "exec"), ("pnpm", "dlx"), ("yarn", "dlx"), ("yarn", "exec"),
                      ("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("bundle", "exec")}
 TWO_WORD_ARGS = {"-p", "--package", "-c", "--call", "-w", "--workspace", "--with", "--from"}
@@ -221,6 +235,12 @@ KUBE_WRITES = {"apply", "create", "delete", "patch", "replace", "scale", "edit",
 HELM_ARGS = {"-n", "--namespace", "--kube-context", "--kubeconfig"}
 WHOLE_TREE = {".", "./", ":/", "*"}
 LEX_BUDGET = [5000]  # lex() calls allowed per hook run
+NO_WAIT_SECONDS = 7  # under no-wait a hook that ran into its 10 s timeout would let the command through, so it denies first
+
+
+class OutOfTime(BaseException):
+    """The no-wait checks took too long (raised by the timer, so no `except Exception` swallows it)."""
+
 
 
 def close_paren(text, i):
@@ -1529,7 +1549,11 @@ def unwrap(words, ctx, depth, findings):
             if opt in with_arg and opt in STRING_OPTS and value:
                 findings.extend(scan(value, ctx, depth + 1))
         words = words[i:]
-        if head in ("xargs", "parallel") and words and (not re.fullmatch(r"[\w./@+-]+", words[0])
+        if head in ("xargs", "parallel") and words and ctx[2].get("no_wait"):
+            ctx[2]["cache"]["xargs"] = True
+            if owner_policy.xargs_held(command_name(words[0]), words[1:]):
+                findings.append(("rewrite", " ".join([head, *words])[:120], owner_policy.XARGS_HINT))
+        elif head in ("xargs", "parallel") and words and (not re.fullmatch(r"[\w./@+-]+", words[0])
                                                          or command_name(words[0]) in ("gh", "terraform", "tofu")):
             # xargs and parallel add words read at run time, so the words that pick the rule are unseen (#318)
             findings.append(("ask", " ".join([head, *words])[:120], UNPARSED))
@@ -1561,13 +1585,17 @@ def remember_gh_env(state, assigns):
 
 def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False, strings=()):
     findings = []
-    words, assigns = unwrap(words, ctx, depth, findings)
     cwd, subagent, state = ctx
+    heads = [os.path.basename(w) for w in words if not ASSIGNMENT.match(w)][:1] if state.get("no_wait") else []
+    words, assigns = unwrap(words, ctx, depth, findings)
+    if heads == ["env"] and not words:
+        findings.append(("never", "env", owner_policy.SECRET_HINT.format(what="every environment variable")))
     if not words:
         state["env_loaded"] |= any(a.partition("=")[0].rstrip("+") in DB_ENV for a in assigns)
         remember_gh_env(state, assigns)
         return findings
     name, args = command_name(words[0]), words[1:]
+    name = NO_WAIT_ALIASES.get(name, name) if state.get("no_wait") else name
     if name in ("export", "declare", "typeset", "readonly"):
         remember_gh_env(state, [a for a in args if "=" in a])
     if (name in ("source", ".") or (name == "set" and "a" in short_flags(args))
@@ -1633,7 +1661,14 @@ def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False, strings
         findings.extend(check_words(args[args.index("-m") + 1:], [], False, bodies, ctx, depth + 1))
     if name in ("ssh", "kubectl", "docker", "docker-compose"):
         findings.extend(runner_findings(name, args, effective_env(assigns), what, ctx, depth))
-    why = rule(name, args, cwd, assigns, {**state, "env_loaded": env_loaded})
+    if state.get("no_wait"):
+        held = owner_policy.review(sys.modules[__name__], name, args, words, assigns, cwd, {**state, "env_loaded": env_loaded},
+                                   writes=writes, strings=strings, piped=piped, heredoc=heredoc)
+        why = None
+        if held and not (name in ("gh", "terraform", "tofu") and held[0] == "rewrite" and findings):
+            findings.append((held[0], what, held[1]))  # an unreadable gh or terraform call already has its finding
+    else:
+        why = rule(name, args, cwd, assigns, {**state, "env_loaded": env_loaded})
     if why:
         findings.append(("ask", what, why))
     if subagent and shell_write(name, args, writes, heredoc, bodies, cwd):
@@ -1652,12 +1687,16 @@ def scan(text, ctx, depth=0):
     try:
         tokens, bodies, subs, marks, dynamic = lex_marked(text)
     except ValueError:
-        return fallback(text)
+        return [("ask", text.strip()[:120], UNPARSED)] if ctx[2].get("no_wait") else fallback(text)
     ctx[2].setdefault("marked", set()).update(tokens[i][0] for i in marks)
     ctx[2].setdefault("dynamic", set()).update(tokens[i][0] for i in dynamic)
     findings = []
     for inner in subs:
         findings.extend(scan(inner, ctx, depth + 1))
+    if ctx[2].get("no_wait"):
+        for (tok, is_op), (target, target_op) in zip(tokens, tokens[1:]):
+            if is_op and tok in ("<", "<>") and not target_op and owner_policy.SECRET_FILE.search(target):
+                findings.append(("never", f"< {target}", owner_policy.SECRET_HINT.format(what="a file that holds secrets")))
     for pipeline in pipelines(tokens):
         parts = [split_redirects(seg) for seg in pipeline]
         heredoc = any(h for _, _, h in parts)
@@ -1669,6 +1708,18 @@ def scan(text, ctx, depth=0):
 
 def in_factory_project(cwd):
     return bool(factory_roots(cwd))
+
+
+def no_wait_decision(findings, command, cwd, session):
+    """The deny for findings under `Approvals: no-wait`, or None. Never an ask, also not in container mode."""
+    gate = sys.modules[__name__]
+    held = [(f[0], f[1], f[2]) if f[0] in owner_policy.HELD else (kind, f[1], text)
+            for f in findings for kind, text in [owner_policy.from_ask(gate, f[2], command)]]
+    if not held:
+        return None
+    reason = owner_policy.answer(gate, held, command, cwd, factory_roots(cwd), session)
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
 
 
 def decision(findings, command=None):
@@ -1696,12 +1747,61 @@ def decision(findings, command=None):
     return None
 
 
+def out_of_time(signum, frame):
+    raise OutOfTime
+
+
+NO_WAIT_LENGTH = 30000  # a longer command is not read: a single slow pattern cannot be interrupted by the timer
+NO_WAIT_FAULT = {"hookSpecificOutput": {
+    "hookEventName": "PreToolUse", "permissionDecision": "deny",
+    "permissionDecisionReason": "Software Factory gate (Approvals: no-wait) [rewrite] the checks failed or took too long, so "
+                                "nothing ran. Run one short, plain command per Bash call, or try again in a moment."}}
+
+
+def limited(judge, *args):
+    """judge(*args) with a time limit and with every fault a deny: under no-wait nothing goes because a check broke."""
+    try:
+        signal.signal(signal.SIGALRM, out_of_time)
+        signal.setitimer(signal.ITIMER_REAL, NO_WAIT_SECONDS)
+        try:
+            return judge(*args)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    except BaseException:
+        return NO_WAIT_FAULT
+
+
+def judge_no_wait(command, cwd, subagent, state, facts, session):
+    """The hook output for one Bash command under `Approvals: no-wait`: a deny, or None for go."""
+    if len(command) > NO_WAIT_LENGTH:
+        return NO_WAIT_FAULT
+    state.update(no_wait=facts, roots=[str(root) for root in factory_roots(cwd)], cache={})
+    findings = scan(command, (cwd, subagent, state))
+    denies = [f for f in findings if f[0] == "deny"]  # a role's own limits first, as in every mode
+    return decision(denies, command) if denies else no_wait_decision(findings, command, cwd, session)
+
+
+def judge_mcp(payload, cwd):
+    """The deny for an MCP tool that would do what the Bash gate holds under no-wait, or None. Silent in other modes."""
+    tool, tool_input = payload["tool_name"], payload.get("tool_input")
+    if os.environ.get("RETRO_DIGEST_SEND"):  # gmail_send_guard.py judges the digest call
+        return None
+    held = owner_policy.review_mcp(sys.modules[__name__], tool, tool_input if isinstance(tool_input, dict) else {}, cwd)
+    return no_wait_decision([(held[0], tool, held[1])], tool, cwd, str(payload.get("session_id") or "")) if held else None
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
     except ValueError:
         return 0
     if not isinstance(payload, dict):
+        return 0
+    if str(payload.get("tool_name") or "").startswith("mcp__"):
+        cwd = str(payload.get("cwd") or os.getcwd())
+        out = limited(judge_mcp, payload, cwd) if no_wait_facts(cwd) else None
+        if out:
+            print(json.dumps(out))
         return 0
     tool_input = payload.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
@@ -1714,9 +1814,15 @@ def main():
         return 0
     # The Team Lead may be the main session; every other factory agent is a specialist subagent.
     subagent = name if factory and (bool(payload.get("agent_id")) or name != "team-lead") else ""
+    state = {"env_loaded": False, "remote": False, "text": command, "payload": payload}
+    facts = no_wait_facts(cwd)
+    if facts:
+        out = limited(judge_no_wait, command, cwd, subagent, state, facts, str(payload.get("session_id") or ""))
+        if out:
+            print(json.dumps(out))
+        return 0
     try:
-        findings = scan(command, (cwd, subagent, {"env_loaded": False, "remote": False, "text": command,
-                                                     "payload": payload}))
+        findings = scan(command, (cwd, subagent, state))
     except Exception:  # in scope, so an internal error fails toward asking
         findings = [("ask", command.strip()[:120], UNPARSED)]
     out = decision(findings, command)

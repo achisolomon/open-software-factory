@@ -1345,6 +1345,7 @@ class HooksJsonTests(unittest.TestCase):
             ("SessionStart", "startup|resume|clear", "laptop_guard.py start"),
             ("UserPromptSubmit", None, "laptop_guard.py prompt"),
             ("PreToolUse", "Bash", "gate.py"),
+            ("PreToolUse", "mcp__.*", "gate.py"),  # silent unless the facts say Approvals: no-wait
             ("PreToolUse", "Bash", "approvals.py"),
             ("PreToolUse", "Bash", "no_wait.py"),
             ("PreToolUse", "Bash", "shell_shape.py"),

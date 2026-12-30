@@ -9,7 +9,7 @@ import json
 import os
 import sys
 
-from ask_guard import ACCEPTED_TAGS_TEXT, OWNER_TAGS
+from ask_guard import ACCEPTED_TAGS_TEXT, NO_WAIT_REASON, NO_WAIT_TAG, OWNER_TAGS, no_wait_facts, record_in_inbox
 from factory_scope import factory_roots
 from prior_answer import deny_reason, find_prior_answer
 
@@ -64,6 +64,16 @@ def is_untagged_question(text):
     return final is not None and not any(tag in final.lower() for tag in OWNER_TAGS)
 
 
+def no_wait_answer(question, root, session):
+    """Under `Approvals: no-wait` a [prod] question goes to the owner inbox and the turn may end; any other is sent back."""
+    if question and NO_WAIT_TAG in question.lower():
+        text = f"{NO_WAIT_TAG} {question[:question.lower().index(NO_WAIT_TAG)]}{question[question.lower().index(NO_WAIT_TAG) + len(NO_WAIT_TAG):]}"
+        record_in_inbox([{"question": text}], root, session)
+    elif question:
+        print(json.dumps({"decision": "block", "reason": NO_WAIT_REASON}))
+    return 0
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
@@ -73,6 +83,8 @@ def main():
         if not roots:
             return 0
         message = final_message(payload)
+        if no_wait_facts(str(payload.get("cwd") or os.getcwd())):
+            return no_wait_answer(final_question(message), roots[0], str(payload.get("session_id") or ""))
         if is_untagged_question(message):
             reason = REASON
         else:
