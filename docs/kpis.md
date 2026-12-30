@@ -72,5 +72,6 @@ Order of importance: attention and corrections first, then cost and speed. Windo
 | Raw history | `~/.software-factory/kpi/history.jsonl` on the owner's machine, not in the repo |
 | Scan (computes every value) | `plugin/scripts/retro-scan` |
 | Groups, labels, combining | `plugin/scripts/retro_kpi.py` |
+| Session rows | `~/.software-factory/kpi/sessions.jsonl`: one row per session per UTC day with the plugin version, written by `plugin/scripts/session-kpis` when a session starts or ends (only when the daily retro is on). `session-kpis --csv` prints them. To compare versions, divide by `tool_calls`: raw totals mostly show how much work ran |
 | History store | `plugin/scripts/kpi_store.py` |
 | Reports | `plugin/scripts/retro-digest`, `plugin/scripts/retro-daily` |

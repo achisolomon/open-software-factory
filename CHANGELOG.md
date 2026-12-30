@@ -2,6 +2,46 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## 0.14.4 (2026-12-28)
+
+Every session writes its own KPIs, so versions can be compared.
+
+**What to do:** nothing is required. It works only when the daily retro is on.
+
+- **One row per session per day.** When a session starts or ends, a background script measures the factory sessions that changed and appends to `~/.software-factory/kpi/sessions.jsonl`: attention minutes, questions, approval prompts, corrections, errors, tool calls, tokens and the plugin version. Before, KPIs were written only by a retro. A session that crashed is written by the next one. The first run looks back 30 days.
+- **CSV.** `plugin/scripts/session-kpis --csv` prints the rows for a chart or a sheet.
+
+## 0.14.3 (2026-12-28)
+
+Two common commands that change nothing in prod no longer ask.
+
+**What to do:** nothing is required.
+
+- **Wait loops around `gh` reads.** `gh pr`, `gh run`, `gh issue` and `gh workflow` with a literal `list`, `view`, `status`, `checks`, `diff` or `watch` pass the gate when a later word is filled in at run time (`gh run view $id`), also inside `until [ "$(...)" = done ]`. A subcommand filled in at run time still asks, and so does every `gh` command that changes something with a run-time word outside the text flags of issue work.
+- **Plain inputs on a dev deploy.** `gh workflow run` on a workflow and branch you listed as non-prod now accepts `-f key=value`, when the value is plain text and names no prod target (`prod`, `prd`, `live`, `main`, `master`, `trunk`, `release`). `-F`, `--field`, `--raw-field`, `--json` and every other value still ask.
+
+## 0.14.2 (2026-12-23)
+
+A long Team Lead session no longer compacts over and over.
+
+**What to do:** nothing is required.
+
+- **A short resume card.** After a compaction the Team Lead no longer re-reads its instructions and the handoff contract whole, which refilled the context and triggered the next compaction. It gets a card under 5,000 characters with the line range of each section, and reads only what it needs.
+- **Loop guard.** A session that compacts again within 30 minutes, or after 3 or fewer model replies (replies from the model, not your prompts), is told to write a handover and stop, and you are told to start a fresh session with it. This keeps one timestamp file per session under `~/.software-factory/compactions/`. Two manual `/compact` calls close together trigger it too.
+- **Smaller overlay after compaction.** Only the overlay lines for all roles and for the Team Lead are shown again; other roles' lines are read when their brief is written.
+- **Less polling.** The Team Lead waits on CI with one background watch per pull request, never an `until` loop around `gh` (which stays sandboxed and waits silently), and reads big files in pieces.
+
+## 0.14.1 (2026-12-22)
+
+Fewer permission dialogs for routine commands, and compound `gh` commands work in container mode.
+
+**What to do:** nothing is required.
+
+- **Container mode and compound gh commands (#759).** Container mode lets compound `gh pr`, `gh issue` and `gh run` commands through the gate.
+- **New Chief of Staff classes.** The Chief of Staff now answers these on your behalf, each as a tight allowlist: `gh workflow list|view`, `gh variable list|get`, `mkdir [-p]` inside the project (even with the sandbox off, it only creates folders), `npm --prefix <dir> ci|install|test|run|run-script` and the read-only plugin script calls `retro-check check|now|trend|scrub` and `owner-rules check`. The npm and script classes need your user or managed settings to set `sandbox.enabled` to true; a project or local settings file can only turn it off, and a `sandbox.excludedCommands` entry that covers the command makes it ask.
+- **A dev deploy no longer asks; prod still does.** `gh workflow run <workflow> --ref <branch> -R <origin>` is answered when `approvals.py` proves the ref is a real branch listed as non-prod, the workflow file sits in a non-prod `dir:` entry of your project facts (list your dev deploy workflow there once) and in no prod one, and the file on the branch is the same blob as on the default branch. Any input flag (`-f`, `-F`, `--field`, `--raw-field`, `--json`), a missing `--ref`, a tag (or a branch name that is also a tag), another repo, `main`, a prod branch, an unlisted workflow or a workflow changed on the branch still asks.
+- **What still asks.** `gh workflow enable|disable` and every other `gh workflow run`, `gh variable set|delete`, `mkdir` with other flags or a path outside the project (links included), any other `npm` form, `npm ci` or `install` without `--ignore-scripts`, a `.npmrc` in the npm folder or above it up to the project root, `-g`, `-w`, `--registry`, config, location, workspace, install-strategy and script-shell options, npm and plugin scripts with the sandbox off or not known to be on, every other plugin script or verb (`retro-schedule`, `retro-daily`, `retro-digest`, `scratch-clean`, `retro-check apply|publish|approve|drop|retire|keep|repair`), and scripts outside the plugin's folder.
+
 ## 0.14.0 (2026-12-14)
 
 Run the factory in containers on a spare machine, with approvals off, and steer every session from claude.ai/code, the Claude desktop app or the phone app. Fewer questions reach you, and none that a record already answers.

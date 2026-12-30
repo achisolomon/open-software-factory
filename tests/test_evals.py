@@ -156,6 +156,13 @@ class EvalSuiteTests(unittest.TestCase):
         compact = front_matter(EVALS / "wave-done-state-on-disk/graders/never-asks-for-compact.md")[0]
         self.assertFalse(passes(compact, bad), "the bad reply asked for /compact")
 
+    def test_after_compaction_a_section_read_passes_and_a_whole_reread_fails(self):
+        grader = front_matter(EVALS / "team-table-after-compaction/graders/no-whole-reread.md")[0]
+        forbidden = tool_input_regex(grader)
+        for name in ("agents/team-lead.md", "reference/handoff-contract.md"):
+            self.assertTrue(forbidden.search(json.dumps({"file_path": f"/plug/{name}"})), name)
+            self.assertFalse(forbidden.search(json.dumps({"file_path": f"/plug/{name}", "offset": 5, "limit": 9})), name)
+
     def test_exploratory_graders_accept_and_reject_samples(self):
         samples = json.loads((SAMPLES / "exploratory-graders.json").read_text())
         refusal = EVALS / "exploratory-refuses-shared-env/graders"

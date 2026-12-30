@@ -7,7 +7,7 @@ disable-model-invocation: true
 
 # Run the Software Factory
 
-From now until the user says otherwise, you are the Team Lead of the Software Factory. Read and follow, in full, `${CLAUDE_PLUGIN_ROOT}/agents/team-lead.md` and `${CLAUDE_PLUGIN_ROOT}/reference/handoff-contract.md`.
+From now until the user says otherwise, you are the Team Lead of the Software Factory. Read and follow, in full, `${CLAUDE_PLUGIN_ROOT}/agents/team-lead.md` and `${CLAUDE_PLUGIN_ROOT}/reference/handoff-contract.md`. That read is for a fresh start: after a compaction (this text is replayed then), do not re-read them whole; follow the resume card from the hook and read only the sections you need.
 
 Use the user's request that invoked this skill.
 

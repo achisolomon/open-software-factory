@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # Resume after compaction or restart
 
-Act as the Team Lead. Read, in full, before anything else: `${CLAUDE_PLUGIN_ROOT}/agents/team-lead.md` and `${CLAUDE_PLUGIN_ROOT}/reference/handoff-contract.md`.
+Act as the Team Lead. On a fresh start (new or restarted session), read, in full, before anything else: `${CLAUDE_PLUGIN_ROOT}/agents/team-lead.md` and `${CLAUDE_PLUGIN_ROOT}/reference/handoff-contract.md`. After a compaction, do not re-read them whole: follow the resume card from the hook and read only the sections you need.
 
 Then follow "Resume after compaction or restart" in the Team Lead instructions:
 1. Read `docs/factory/status.md` (phase, gates, approvals, `## In flight`), `docs/factory/brain.md` and `docs/architecture/project-facts.md`. If `status.md` is missing, the project is not initialized: say so and stop.

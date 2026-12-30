@@ -174,6 +174,11 @@ CONFIG_WRITE_SUBS = {"set", "unset", "rename-section", "remove-section", "edit"}
 CONFIG_VALUE_OPTS = {"-f", "--file", "--blob", "--default", "--type"}
 GH_READ_VERBS = {"list", "view", "status", "diff", "checks", "download", "watch", "get", "browse", "checkout"}
 GH_READ_GROUPS = {"search", "browse", "status"}
+# `gh run view $id`: gh picks the subcommand from the first two words, so once both are literal and only read, a word
+# filled in at run time can change what is read, never what is done.
+GH_FIXED_READS = {(g, v) for g in ("pr", "run", "issue", "workflow")
+                  for v in ("list", "view", "status", "checks", "diff", "watch")}
+TEST_PROGRAMS = ("[", "[[", "test")  # they only compare words; a $(...) inside one is scanned on its own
 # The host is anchored: only https://[user[:pass]@]github.com/, ssh://git@github.com/ or git@github.com: may come
 # before owner/repo, so a path that merely contains github.com (https://evil.example/github.com/me/own) never matches.
 ORIGIN = re.compile(r"^(?:https://(?:[^@/?#\\\s]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)"
@@ -1156,6 +1161,9 @@ def gh_rule(args, env, cwd, state=None):
     if pos[:2] == ["pr", "merge"]:
         why = ask_unless_non_prod("gh", args, cwd, state or {})
         return why or gh_repo_rule(args, pos, env, cwd)
+    if pos[:2] == ["workflow", "run"]:
+        # a dev deploy goes when approvals.py proves the ref and the workflow non-prod
+        return ask_unless_non_prod("gh", args, cwd, state or {}) or gh_repo_rule(args, pos, env, cwd)
     if len(pos) >= 2 and pos[1] in GH_ASK.get(pos[0], ()):
         return EXTERNAL
     if pos[:2] == ["pr", "close"] and ("d" in short_flags(args) or any(a.startswith("--delete-branch") for a in args)):
@@ -1573,16 +1581,18 @@ def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False, strings
         findings.append(("ask", what, PROD_COMMAND))
     marked = state.get("marked") or set()
     endpoint = gh_api_endpoint(args) if name == "gh" else None
-    if words[0] in marked or (name in ("gh", "terraform", "tofu") and any(
+    dynamic = state.get("dynamic") or set()
+    fixed_read = name == "gh" and tuple(args[:2]) in GH_FIXED_READS and not (set(args[:2]) & (marked | dynamic))
+    # A bare `[` or `[[` is the test command, not a glob.
+    if (words[0] in marked and words[0] not in ("[", "[[")) or (name in ("gh", "terraform", "tofu") and not fixed_read and any(
             a in marked and not (a == endpoint and plain_endpoint(a)) for a in args)):
         findings.append(("ask", what[:120], UNPARSED))  # a brace or glob can add a flag or pick the rule at run time
-    dynamic = state.get("dynamic") or set()
     # A word filled in at run time can pick the rule: in gh any such word asks, because gh's parser can read a value
     # word as a flag or a positional (#314). terraform and tofu flag words (an unquoted one is already marked) pass.
     # Exception: a quoted word that only fills a text flag of an issue-family command (--body "$(cat f)"). An unquoted
     # (marked) one still asks above, because the shell could split it into more flags.
     text_values = issue_text_values(args) if name == "gh" else set()
-    if name in ("gh", "terraform", "tofu") and any(
+    if name in ("gh", "terraform", "tofu") and not fixed_read and any(
             a in dynamic and (name == "gh" or not a.startswith("-")) and i not in text_values
             for i, a in enumerate(args)):
         findings.append(("ask", what[:120], UNPARSED))
@@ -1590,7 +1600,7 @@ def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False, strings
         findings.append(("deny", what, GH_ONLY_WHY))
     first = (positionals(args)[:1] or [""])[0]
     unresolved = re.search(r"[$`]", words[0])
-    if ((unresolved or (name not in ("rm", "sed", "perl") and re.search(r"[$`]", first))) and FALLBACK.search(what)) or (
+    if ((unresolved or (name not in ("rm", "sed", "perl", *TEST_PROGRAMS) and re.search(r"[$`]", first))) and FALLBACK.search(what)) or (
             unresolved and RISKY.search(what)) or (name in ("git", "gh") and first.startswith("$")):
         findings.append(("ask", what[:120], UNPARSED))  # name or subcommand built at runtime
     if name in SHELLS:

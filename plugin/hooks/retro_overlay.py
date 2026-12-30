@@ -73,10 +73,37 @@ def corrupt_notice(overlay, path, bad):
             f"repair the file (the old file is kept as a backup).")
 
 
+COMPACT_ROLES = ("all", "team-lead")
+
+
+def compact_text(overlay, rows):
+    """After a compaction: the Team Lead's own lines, plus where to read the other roles' lines."""
+    names = overlay.agent_names()
+    active = [e for e in rows if e.get("status") == "active" and overlay.shape_problem(e, names) is None]
+    others = sorted({e["role"] for e in active} - set(COMPACT_ROLES))
+    parts = [overlay.render([e for e in active if e["role"] in COMPACT_ROLES])]
+    if others:
+        script = shlex.quote(str(overlay.PLUGIN_ROOT / "hooks" / "retro_overlay.py"))
+        parts.append(f"Overlay lines also exist for: {', '.join(others)}. Before you write one of these roles' brief, "
+                     f"run `python3 {script} role <name>` and pass its lines verbatim.")
+    return "\n\n".join(p for p in parts if p)
+
+
+def print_role(name):
+    """`retro_overlay.py role <name>`: one role's active lines, without writing anything."""
+    import overlay
+    rows, _ = overlay.refresh(overlay.read_jsonl(overlay.overlay_file("entries")))
+    print(overlay.render([e for e in rows if e.get("role") == name]) or f"No active overlay lines for {json.dumps(name)}.")
+    return 0
+
+
 def main():
     try:
         import overlay
-        sys.stdin.read()
+        try:
+            compact = json.loads(sys.stdin.read()).get("source") == "compact"
+        except (ValueError, AttributeError):
+            compact = False
         if not overlay.state_dir().is_dir():
             return 0
         path = overlay.overlay_file("entries")
@@ -89,6 +116,8 @@ def main():
                     overlay.write_jsonl(path, rows)
             except OSError:  # an unwritable overlay only means the refresh repeats next session
                 pass
+        if compact:  # the owner notices were shown at session start
+            return emit(compact_text(overlay, rows))
         parts = [corrupt_notice(overlay, path, bad), overlay.render(rows), went_live_notice(overlay, rows)]
         stale = sum(1 for e in rows if e.get("status") == "stale")
         if stale:
@@ -110,12 +139,16 @@ def main():
             parts.append(f"Retro failed (quoted data): {json.dumps(reason)}. If you act as the Team "
                          f"Lead, tell the user once and offer /software-factory:retro to run it now.")
         context = "\n\n".join(p for p in parts if p)
+        return emit(context)
     except Exception:  # never block the session start over the overlay, even a broken import
         return 0
+
+
+def emit(context):
     if context:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}))
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(print_role(sys.argv[2]) if sys.argv[1:2] == ["role"] and len(sys.argv) == 3 else main())

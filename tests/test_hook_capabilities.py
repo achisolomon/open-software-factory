@@ -38,6 +38,8 @@ ALLOWLIST = {
     ("gate.py", "urllib"),
     ("retro_session.py", "subprocess"),
     ("scratch.py", "subprocess"),
+    # subprocess starts only the plugin's own scripts/session-kpis via sys.executable, fixed arguments, no shell
+    ("session_kpis.py", "subprocess"),
     ("worktree_safety.py", "subprocess"),
     # T-COS-1 (security reviewed): subprocess runs git (5 s timeout) and gate.py/approvals.py; urllib is urllib.parse only
     ("cos_approve.py", "subprocess"),
