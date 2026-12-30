@@ -3,6 +3,30 @@
 For the session that takes this forward. Everything you need is in this folder
 (`docs/kpis/dashboard/` on branch `kpi-dashboard-handover`).
 
+## Update 2026-12-30: merged with main at 0.14.4
+
+This branch now contains main up to release 0.14.4. Read this section first: where it differs from
+the text below, this section wins.
+
+- **Done on main (PR 763, release 0.14.4):** every factory session writes its own KPIs when a session
+  starts or ends, one row per session per UTC day with the plugin version, to
+  `~/.software-factory/kpi/sessions.jsonl` (`plugin/scripts/session-kpis`, `--csv` prints them). It runs
+  only on a machine where the daily retro is on. This covers the local half of step 2 of the plan.
+- **Still to do:** the public export with its leak test, moving anonymized rows from each machine to the
+  repo, the repo page, the `/kpis` web page, and the Action that refreshes it. Nothing is published yet.
+- **Use both sources.** `sessions.jsonl` has attention, approval prompts, questions, corrections and
+  median run. It has no majors at first review and no tokens per PR (it has raw tokens): those two still
+  come from `history.jsonl`. Do not add the two sources together for the same KPI.
+- **Session rows are private.** They hold the project folder name, a project key and the session id. None
+  of the three may reach the public export. Count a session and day once: the newest row wins
+  (`read_rows()`).
+- **Owner requirement:** KPIs are published at the end of each session, in every project. Assumed, not yet
+  confirmed by the owner: the daily retro also runs the publish, to catch a session that crashed.
+- **Data to refresh:** `data/` stops at 2026-12-21. Add the rows since then and the releases 0.14.1 to
+  0.14.4. "PR 759 (unreleased)" shipped in 0.14.1.
+- **Website name:** the owner wrote opensoftware.ai; the site in `gh-pages` is opensoftwarefactory.ai.
+- **One session only.** Start one Team Lead session for this work and close the others.
+
 ## Goal (owner, 2026-12-22)
 
 Publish the factory's KPI trends to the world, in this repo and on opensoftwarefactory.ai.
