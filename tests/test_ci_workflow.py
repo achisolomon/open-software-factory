@@ -2,6 +2,9 @@
 
 import re
 import unittest
+import tempfile
+import subprocess
+import sys
 from pathlib import Path
 
 try:
@@ -80,17 +83,50 @@ class CiWorkflowTests(unittest.TestCase):
             if "run" in step and "\n" in step["run"].strip():
                 self.assertEqual(step.get("shell"), "bash", step.get("name"))
 
-    def test_the_test_step_runs_discover_and_rejects_skips(self):
-        run = next(s["run"] for s in steps(load()) if "unittest discover -s tests" in s.get("run", ""))
-        self.assertIn("python3 -m unittest discover -s tests", run)
-        self.assertIn('!= "OK"', run)
-        self.assertIn("Ran 0 tests", run)
+    def test_the_test_step_runs_every_file(self):
+        runs = [s["run"] for s in steps(load()) if "tests/run_parallel.py" in s.get("run", "")]
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0].strip().splitlines()[-1], "python3 tests/run_parallel.py")  # nothing masks its exit code
 
     def test_requirements_are_pinned(self):
         lines = (ROOT / "tests" / "requirements-ci.txt").read_text(encoding="utf-8").split()
         self.assertTrue(lines)
         for line in lines:
             self.assertRegex(line, r"^[A-Za-z0-9_.-]+==\d")
+
+
+class RunParallelTests(unittest.TestCase):
+    GOOD = "import unittest\nclass A(unittest.TestCase):\n    def test_a(self): pass\n"
+
+    def run_files(self, **files):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, body in files.items():
+                (Path(tmp) / f"{name}.py").write_text(body, encoding="utf-8")
+            return subprocess.run([sys.executable, str(ROOT / "tests" / "run_parallel.py"), "--dir", tmp],
+                                  capture_output=True, text=True)
+
+    def test_good_files_pass_and_are_counted(self):
+        proc = self.run_files(test_one=self.GOOD, test_two=self.GOOD)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("Ran 2 tests in 2 files, 0 files failed", proc.stdout)
+
+    def test_one_bad_file_fails_the_run(self):
+        bad = {
+            "failure": self.GOOD.replace("pass", "self.fail('boom')"),
+            "skip": self.GOOD.replace("    def", "    @unittest.skip('x')\n    def"),
+            "expected failure": self.GOOD.replace("    def", "    @unittest.expectedFailure\n    def")
+                                         .replace("pass", "self.fail('boom')"),
+            "import error": "import no_such_module_here\n",
+            "no tests": "x = 1\n",
+        }
+        for name, body in bad.items():
+            with self.subTest(name):
+                proc = self.run_files(test_one=self.GOOD, test_two=body)
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assertIn("1 files failed", proc.stdout)
+
+    def test_no_files_fails_the_run(self):
+        self.assertEqual(self.run_files().returncode, 1)
 
 
 if __name__ == "__main__":
