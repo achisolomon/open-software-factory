@@ -61,7 +61,7 @@ software-factory/
 
 1. Fork the repo and create a branch.
 2. Make one focused change.
-3. Run the tests: `python3 -m unittest discover -s tests`. Python 3.9 or newer is supported; CI runs them on 3.9 and 3.13.
+3. Run the tests: `python3 tests/run_parallel.py` (one process per test file, as CI does), or `python3 -m unittest discover -s tests` one at a time. Python 3.9 or newer is supported; CI runs them on 3.9 and 3.13.
 4. Try it on a real project: `claude --plugin-dir /path/to/your/fork/plugin`. Editing a checkout does not update an installed plugin; `--plugin-dir` loads your checkout directly.
 5. Open a pull request that says what problem you saw, what you changed, and how you checked it. The [pull request template](.github/pull_request_template.md) has a section for each.
 
