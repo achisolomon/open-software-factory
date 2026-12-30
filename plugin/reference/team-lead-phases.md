@@ -18,6 +18,7 @@ When you ask the user for Pace and Model policy together, offer these options, i
 
 1. "Prod-only (Recommended)": the Team Lead merges to non-prod branches, deploys non-prod and applies to non-prod folders without asking. Anything that reaches prod still asks. Sets `Approvals: prod-only`. Say once that the hook has known limits (see the README).
 2. "All (opt-out)": every merge, apply and deploy asks, as before. Sets `Approvals: all`.
+3. "No-wait": nothing asks. Only production waits, in the owner inbox, while the session carries on (contract rule 17). Sets `Approvals: no-wait`. For sessions nobody watches, such as cloud sessions; needs exact Prod and Non-prod targets.
 
 Then ask one thing about prod targets: "Does a merge to `main` reach production?" "No" means `main` deploys dev or staging and prod is a promote, a prod folder or a prod workspace (see "On No" below). "Yes (Recommended when unsure)" means a merge to `main` still asks. "Yes" writes `Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*` and `Non-prod targets: branch:*`. Also add the repo's default branch (from `gh repo view --json defaultBranchRef`) to the Prod line as a literal `branch:<name>` entry, so a default branch named `stable` is prod even with `Non-prod targets: branch:*`. In the same one question, list the shared non-prod branches on origin (for example `dev`) and write each one the user confirms as a literal `branch:<name>` entry. A glob never makes the default branch or a shared branch name non-prod: only a literal entry can. On No: for a project where `main` serves dev and prod is an image promote, write the promote command, the prod infra dir and `workspace:prod` as prod, and `branch:*`, the dev dir and `workspace:dev` as non-prod. Use the grammar in the project facts template. Write both lines. A target is non-prod only when it matches a Non-prod entry and no Prod entry. A missing or invalid Non-prod line means prod, and so does a missing `Prod targets` line, so a missing fact never loosens anything.
 
@@ -201,10 +202,11 @@ Binding constraints for every agent. Changed only with the user's agreement.
 - GitHub access: auto (default) | gh | mcp
 - Status cadence: event-driven (default) | every N minutes | off
 - Auto-compact: <percent of context, e.g. 30>
-- Approvals: prod-only | all   (default prod-only)
+- Approvals: prod-only | all | no-wait   (default prod-only)
 - Prod targets: branch:main, branch:master, branch:trunk, branch:prod, branch:production, branch:live, branch:deploy, branch:gh-pages, branch:release/*, branch:release-*, branch:hotfix/*, tag:*   (init default; add dir:infra/prod, workspace:prod, cmd:`./scripts/promote prod`; kinds: branch, tag, dir, workspace, cmd; entries separated by commas; no prose)
 - Non-prod targets: branch:*   (init default; also dir:infra/dev, workspace:dev; a literal branch:<name> for a confirmed shared non-prod branch)
 A note in one pair of parentheses after `prod-only` is allowed and ignored; a Prod `cmd:` may be plain or backticked; a `cmd:` entry in Non-prod is ignored.
+Under `Approvals: no-wait` only, two more kinds count: `env:<GitHub environment>` and `host:<web host>`. There a Non-prod `cmd:` entry frees a deploy command that equals it word for word (`cmd:`firebase deploy --project example-web-dev``), a Prod `tag:` entry holds a tag push or release, a Non-prod `tag:` entry frees one that starts a workflow, and a Non-prod `dir:.github/workflows/<file>.yml` entry lets a PR change that workflow.
 List every workflow that deploys on a pull_request or merge_group event as a Prod target `dir:.github/workflows/<caller>.yml`, so a CI rerun of it asks.
 - Business checks: (optional) one sub-bullet per check: `  - <name>: \`<command>\``
 - Other:

@@ -4,7 +4,8 @@ Under `Approvals: prod-only` in the project facts it lets one command through wi
 touches only a non-prod target: `gh pr merge` into a non-prod branch, and `terraform|tofu apply` in a folder listed as
 a non-prod `dir:` entry. Everything else is silence, so `gate.py` and the user's own
 permission rules decide. It never answers deny or ask. A missing fact, a parse error, an exception or a timeout all
-mean prod, which means silence here and an ask from `gate.py`.
+mean prod, which means silence here and an ask from `gate.py`. `Approvals: no-wait` allows the same commands; what it
+changes in the gate (a deny where prod-only asks) is in `owner_policy.py`.
 
 `classify` and `single_simple_command` are shared with `gate.py`, so both hooks judge the same command the same way.
 """
@@ -35,8 +36,10 @@ UNTRACKED_TF_FILES = ("*.auto.tfvars", "*.auto.tfvars.json", "*_override.tf", "*
                       "override.tf.json")
 FACTS_PATH = "docs/architecture/project-facts.md"
 KINDS = {"branch", "tag", "dir", "workspace", "cmd"}
+NO_WAIT = "no-wait"
+NO_WAIT_KINDS = KINDS | {"env", "host"}  # a GitHub environment and a web host; read only under `Approvals: no-wait`
 FACT_LINE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?(Approvals|Prod targets|Non-prod targets):[ \t]*(.*?)[ \t]*$", re.M)
-APPROVALS_VALUE = re.compile(r"prod-only(?:[ \t]+\(([^()]*)\))?")  # one parenthetical note is the owner's, not a setting
+APPROVALS_VALUE = re.compile(r"(?:prod-only|no-wait)(?:[ \t]+\(([^()]*)\))?")  # one parenthetical note is the owner's, not a setting
 PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 MERGE_VALUE_FLAGS = {"-b", "--body", "-t", "--subject", "-F", "--body-file", "-A", "--author-email",
                      "--match-head-commit", "-R", "--repo"}
@@ -51,12 +54,17 @@ GOOD_CONCLUSIONS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 MAX_CHANGED_FILES = 100  # the gh listing limit: a longer list cannot be checked
 GUARDED_PREFIXES = (".github/", ".claude/")  # CI config, issue and PR templates, CODEOWNERS and agent settings
 
-Facts = namedtuple("Facts", "prod nonprod")  # each a list of (kind, value)
+Facts = namedtuple("Facts", "prod nonprod mode", defaults=("prod-only",))  # prod, nonprod: lists of (kind, value)
 CMD_ENTRIES = {}  # cwd -> [(program path, remaining words)]; one hook run reads the facts at most once per cwd
 
 
 class Prod(Exception):
     """A fact is missing, unreadable or says prod. Always means: do not allow."""
+
+
+class Fixable(Prod):
+    """Not proven because of the command's form or a state the agent can change (no pin, red CI, gh failed), so another
+    form or a retry can be judged. Under prod-only it is an ask like any Prod; under no-wait the deny says what to fix."""
 
 
 def gate_module():
@@ -112,10 +120,10 @@ def split_entries(text):
     return entries
 
 
-def parse_entry(entry, allow_cmd):
+def parse_entry(entry, allow_cmd, kinds=KINDS):
     kind, _, value = entry.partition(":")
     value = value.strip()
-    if kind not in KINDS or not value:
+    if kind not in kinds or not value:
         raise Prod(f"facts entry `{entry}` is not in the grammar")
     if kind == "cmd":
         if not allow_cmd:
@@ -131,16 +139,16 @@ def parse_entry(entry, allow_cmd):
 
 
 def approvals_value_ok(value):
-    """True for `prod-only` alone or with one parenthetical note of printable characters, spaces and tabs.
+    """True for `prod-only` or `no-wait`, alone or with one parenthetical note of printable characters, spaces and tabs.
     retro-scan reuses this, so both read the line the same way."""
     match = APPROVALS_VALUE.fullmatch(value)
     return bool(match) and all(c.isprintable() or c == "\t" for c in match.group(1) or "")
 
 
 def parse_facts(text):
-    """Facts for `Approvals: prod-only` (one parenthetical note allowed). Raises Prod for prose, an unknown kind, an
-    empty value, a missing or repeated line, or `Approvals: all`. A Prod `cmd:` entry may be plain or backticked; a
-    Non-prod `cmd:` entry is ignored."""
+    """Facts for `Approvals: prod-only` or `no-wait` (one parenthetical note allowed). Raises Prod for prose, an unknown
+    kind, an empty value, a missing or repeated line, or `Approvals: all`. A Prod `cmd:` entry may be plain or
+    backticked; a Non-prod `cmd:` entry is ignored, except under no-wait, which also knows `env:` and `host:`."""
     lines = {}
     for key, value in FACT_LINE.findall(text):
         if key in lines:
@@ -150,9 +158,11 @@ def parse_facts(text):
         raise Prod("the facts lack an Approvals, Prod targets or Non-prod targets line")
     if not approvals_value_ok(lines["Approvals"]):
         raise Prod(f"Approvals is `{lines['Approvals']}`, not prod-only")
-    prod = [parse_entry(e, True) for e in split_entries(lines["Prod targets"])]
-    nonprod = [parse_entry(e, False) for e in split_entries(lines["Non-prod targets"])]
-    return Facts(prod, [entry for entry in nonprod if entry])
+    no_wait = lines["Approvals"].startswith(NO_WAIT)
+    kinds = NO_WAIT_KINDS if no_wait else KINDS
+    prod = [parse_entry(e, True, kinds) for e in split_entries(lines["Prod targets"])]
+    nonprod = [parse_entry(e, no_wait, kinds) for e in split_entries(lines["Non-prod targets"])]
+    return Facts(prod, [entry for entry in nonprod if entry], NO_WAIT if no_wait else "prod-only")
 
 
 def is_glob(value):
@@ -184,7 +194,7 @@ class Deadline:
     def left(self):
         left = self.end - time.monotonic()
         if left <= 0:
-            raise Prod("the 5 second deadline passed")
+            raise Fixable("the 5 second deadline passed")
         return left
 
 
@@ -193,9 +203,9 @@ def run(argv, cwd, env, deadline):
     try:
         done = subprocess.run(argv, cwd=cwd, env=dict(env), capture_output=True, text=True, timeout=deadline.left())
     except (OSError, subprocess.SubprocessError) as error:
-        raise Prod(f"`{os.path.basename(argv[0])}` failed ({type(error).__name__})")
+        raise Fixable(f"`{os.path.basename(argv[0])}` failed ({type(error).__name__})")
     if done.returncode:
-        raise Prod(f"`{os.path.basename(argv[0])}` exited {done.returncode}")
+        raise Fixable(f"`{os.path.basename(argv[0])}` exited {done.returncode}")
     return done.stdout
 
 
@@ -228,11 +238,26 @@ def single_root(cwd, env, deadline):
     try:
         project_common = common_dir(project, env, deadline)
     except Prod:
+        if no_wait_workspace(project, root, env, deadline):
+            return root
         raise Prod("the session's project folder is not a git repo; start Claude Code in the repo or one of its "
                    "worktrees")
     if common_dir(root, env, deadline) != project_common:
         raise Prod("the factory root is not the project's repo")
     return root
+
+
+def no_wait_workspace(project, root, env, deadline):
+    """True when the session started in a plain folder (no .git at or above it) that holds the factory project, the
+    project is the top of its own repo and its facts say no-wait. Its targets are still proven against the copy of the
+    facts on GitHub, and only for that repo."""
+    if any(os.path.lexists(folder / ".git") for folder in (Path(project), *Path(project).parents)):
+        return False
+    try:
+        top = git(root, ["rev-parse", "--show-toplevel"], env, deadline)
+        return os.path.realpath(top) == str(root) and read_working_facts(root).mode == NO_WAIT
+    except Prod:
+        return False
 
 
 def blocked_location(path, root, env, deadline):
@@ -331,13 +356,13 @@ def parse_merge(args):
                 inline = args[i] if i < len(args) else ""
             key = {"--match-head-commit": "head", "-R": "repo", "--repo": "repo"}.get(name)
             if key and (key in values or not inline):
-                raise Prod(f"{name} is repeated or empty")
+                raise Fixable(f"{name} is repeated or empty")
             if key:
                 values[key] = inline
         elif arg.startswith("-"):
-            raise Prod(f"the flag `{arg}` is not on the allowed list")  # includes --auto and --admin
+            raise Fixable(f"the flag `{arg}` is not on the allowed list")  # includes --auto and --admin
         elif selector is not None:
-            raise Prod("more than one PR selector")
+            raise Fixable("more than one PR selector")
         else:
             selector = arg
         i += 1
@@ -346,12 +371,23 @@ def parse_merge(args):
 
 def check_rollup(rollup):
     if not isinstance(rollup, list) or not rollup:
-        raise Prod("the PR has no checks")
+        raise Fixable("the PR has no checks")
     for check in rollup:
         done = (check.get("status") == "COMPLETED" and check.get("conclusion") in GOOD_CONCLUSIONS) or (
             "status" not in check and check.get("state") == "SUCCESS")
         if not done:
-            raise Prod("a check is failing or still pending")
+            raise Fixable("a check is failing or still pending")
+
+
+def guarded_file(path, facts):
+    """True when a change to path is a production change: the facts file, agent settings, CI config or a prod dir. Under
+    no-wait (in every copy of the facts) a file below `.github/` passes when a Non-prod `dir:` entry covers it."""
+    path = path.casefold()
+    if any(entry_matches("dir", d, path) for f in facts for k, d in f.prod if k == "dir"):
+        return True
+    if path.startswith(".github/") and all(f.mode == NO_WAIT and is_non_prod(f, "dir", path) for f in facts):
+        return False
+    return path == FACTS_PATH.casefold() or path.startswith(GUARDED_PREFIXES)
 
 
 def check_files(view, facts):
@@ -359,11 +395,8 @@ def check_files(view, facts):
     if not isinstance(files, list) or not isinstance(changed, int) or changed > MAX_CHANGED_FILES \
             or changed != len(files):
         raise Prod("the PR file list is incomplete or above 100")
-    prod_dirs = [v for f in facts for k, v in f.prod if k == "dir"]
     for entry in files:
-        path = str(entry.get("path", "")).casefold()
-        if path == FACTS_PATH.casefold() or path.startswith(GUARDED_PREFIXES) \
-                or any(entry_matches("dir", d, path) for d in prod_dirs):
+        if guarded_file(str(entry.get("path", "")), facts):
             raise Prod(f"the PR changes a guarded file (`{entry.get('path')}`)")
 
 
@@ -371,7 +404,7 @@ def view_own_pr(selector, repo, fields, tool, cwd, env, root, deadline):
     """(gh pr view JSON, its URL match) for a PR of the factory project's own repo that is not from a fork."""
     url = PR_URL.fullmatch(selector or "")
     if not (selector and (selector.isdigit() or url)):
-        raise Prod("the selector is not a PR number or URL")
+        raise Fixable("the selector is not a PR number or URL")
     origin = origin_slug(root, env, deadline)
     gate = gate_module()
     named = [gate.repo_slug(value) for value in (repo, url and url.group(1)) if value]
@@ -400,17 +433,17 @@ def parse_close(args):
                 i += 1
                 inline = args[i] if i < len(args) else ""
             if name in ("-R", "--repo") and (repo or not inline):
-                raise Prod(f"{name} is repeated or empty")
+                raise Fixable(f"{name} is repeated or empty")
             repo = inline if name in ("-R", "--repo") else repo
         elif arg.startswith("-"):
-            raise Prod(f"the flag `{arg}` is not on the allowed list")
+            raise Fixable(f"the flag `{arg}` is not on the allowed list")
         elif selector is not None:
-            raise Prod("more than one PR selector")
+            raise Fixable("more than one PR selector")
         else:
             selector = arg
         i += 1
     if not delete:
-        raise Prod("only a close with -d is judged here")
+        raise Fixable("only a close with -d is judged here")
     return selector, repo
 
 
@@ -444,21 +477,21 @@ def parse_pinned(args, bool_flags=()):
                 i += 1
                 inline = args[i] if i < len(args) else ""
             if repo or not inline:
-                raise Prod(f"{name} is repeated or empty")
+                raise Fixable(f"{name} is repeated or empty")
             repo = inline
         elif arg in bool_flags:
             pass
         elif arg.startswith("-"):
-            raise Prod(f"the flag `{arg}` is not on the allowed list")
+            raise Fixable(f"the flag `{arg}` is not on the allowed list")
         elif number is not None:
-            raise Prod("more than one number")
+            raise Fixable("more than one number")
         else:
             number = arg
         i += 1
     if not repo:
-        raise Prod("no -R <origin>")
+        raise Fixable("no -R <origin>")
     if not re.fullmatch(r"[0-9]+", number or ""):
-        raise Prod("the selector is not a number")
+        raise Fixable("the selector is not a number")
     return number, repo
 
 
@@ -513,7 +546,7 @@ def parse_workflow_run(args):
                 i += 1
                 inline = args[i] if i < len(args) else ""
             if key in found or not inline:
-                raise Prod(f"{name} is repeated or empty")
+                raise Fixable(f"{name} is repeated or empty")
             found[key] = inline
         elif arg == "-f":
             i += 1
@@ -521,14 +554,14 @@ def parse_workflow_run(args):
             if not WORKFLOW_INPUT.fullmatch(value) or PROD_INPUT.search(value):
                 raise Prod("a workflow input is not plain text or may name a prod target")
         elif arg.startswith("-"):
-            raise Prod(f"the flag `{arg}` is not on the allowed list")
+            raise Fixable(f"the flag `{arg}` is not on the allowed list")
         elif workflow is not None:
-            raise Prod("more than one workflow")
+            raise Fixable("more than one workflow")
         else:
             workflow = arg
         i += 1
     if not (workflow and found.get("ref") and found.get("repo")):
-        raise Prod("`gh workflow run` needs a workflow, --ref and -R <origin>")
+        raise Fixable("`gh workflow run` needs a workflow, --ref and -R <origin>")
     return workflow, found["ref"], found["repo"]
 
 
@@ -580,15 +613,15 @@ def workflow_run_verdict(args, tool, cwd, env, working, root, deadline):
 def merge_verdict(args, tool, cwd, env, working, root, deadline):
     selector, head, repo, delete = parse_merge(args)
     if not (selector and (selector.isdigit() or PR_URL.fullmatch(selector))):
-        raise Prod("the selector is not a PR number or URL")
+        raise Fixable("the selector is not a PR number or URL")
     if not head:  # owner decision 2026-12-11: keep the pin, so GitHub merges the head that was checked
-        raise Prod("no --match-head-commit")
+        raise Fixable("no --match-head-commit")
     gate = gate_module()
     view, view_url = view_own_pr(selector, repo, VIEW_FIELDS, tool, cwd, env, root, deadline)
     if view.get("headRefOid") != head:
-        raise Prod("--match-head-commit differs from the PR head")
+        raise Fixable("--match-head-commit differs from the PR head")
     if view.get("isDraft") is not False:
-        raise Prod("the PR is a draft")
+        raise Fixable("the PR is a draft")
     check_rollup(view.get("statusCheckRollup"))
     default, facts = all_facts(tool, view_url.group(1), working, cwd, env, deadline)
     check_files(view, facts)
@@ -611,6 +644,18 @@ def branch_non_prod(name, default, facts):
 
 # ---- the shared entry point ------------------------------------------------------------------------------------
 
+def judge(prove, *args):
+    """("non-prod", reason), ("fix", reason) or ("prod", reason) for one proof. Anything unproven is fix or prod."""
+    try:
+        return "non-prod", prove(*args)
+    except Fixable as why:
+        return "fix", str(why)
+    except Prod as why:
+        return "prod", str(why)
+    except Exception as error:  # no code path turns an exception into allow
+        return "prod", f"internal error ({type(error).__name__})"
+
+
 def classify(words, cwd, env, payload):
     """("non-prod", reason) or ("prod", reason) for one simple command. Anything unproven is prod."""
     try:
@@ -627,9 +672,9 @@ def prove_branches_non_prod(names, cwd, env, payload, repo=None, push=False):
     repo: the owner/name the removal targets, which must be the factory root's origin. push: a `git push` from cwd,
     whose origin push URL (after pushurl and insteadOf) must be the factory root's configured origin URL."""
     if payload.get("agent_id"):
-        raise Prod("only the main session gets an allow")
+        raise Fixable("only the main session gets an allow")
     if env.get("GH_REPO") or env.get("GH_HOST"):
-        raise Prod("the environment redirects gh")
+        raise Fixable("the environment redirects gh")
     deadline = Deadline(DEADLINE_SECONDS)
     root = single_root(cwd, env, deadline)
     slug = origin_slug(root, env, deadline)
@@ -736,7 +781,7 @@ def apply_target(words, args, cwd, root, env, deadline):
         raise Prod("the apply folder is not a directory inside the project")
     for arg in args:  # -auto-approve only skips terraform's own prompt, so it stays; a positional arg is a plan file
         if arg not in APPLY_FLAGS:
-            raise Prod(f"`{arg}` is not on the allowed list for an apply (a saved plan file always asks)")
+            raise Fixable(f"`{arg}` is not on the allowed list for an apply (a saved plan file always asks)")
     check_terraform_dir(real)
     check_folder_files(real, env, deadline)
     try:
@@ -767,16 +812,16 @@ GH_VERDICTS = {("gh", "pr", "close"): close_verdict, ("gh", "pr", "update-branch
 
 def prove_non_prod(words, cwd, env, payload):
     if payload.get("agent_id"):
-        raise Prod("only the main session gets an allow")
+        raise Fixable("only the main session gets an allow")
     args = apply_args(words)
     shape = tuple(words[:3])
     if args is None and shape not in GH_VERDICTS and shape != ("gh", "pr", "merge"):
         raise Prod("only `gh pr merge`, `gh pr close -d`, a pinned `gh pr update-branch` or `gh run rerun`, a pinned "
                    "dev `gh workflow run` and a non-prod `terraform apply` get an allow in this version")
     if env.get("GH_REPO") or env.get("GH_HOST"):
-        raise Prod("the environment redirects gh")
+        raise Fixable("the environment redirects gh")
     if args is not None and any(k.startswith("TF_") and v for k, v in env.items()):
-        raise Prod("a TF_* variable (workspace, data folder, arguments or a variable value) is set")
+        raise Fixable("a TF_* variable (workspace, data folder, arguments or a variable value) is set")
     deadline = Deadline(DEADLINE_SECONDS)
     root = single_root(cwd, env, deadline)
     tool = resolve_program("gh", env, root, deadline)
@@ -785,6 +830,83 @@ def prove_non_prod(words, cwd, env, payload):
         return apply_check(words, args, tool, cwd, env, working, root, deadline)
     verdict = GH_VERDICTS.get(shape, merge_verdict)
     return verdict(words[3:], tool, cwd, env, working, root, deadline)
+
+
+# ---- Approvals: no-wait, for owner_policy.py ---------------------------------------------------------------------
+
+def no_wait_facts(cwd):
+    """The working-copy facts of the factory project(s) of cwd when every one of them opts in with a readable
+    `Approvals: no-wait`, else []. A missing, unreadable or unparseable facts file never counts as opted in. The
+    working copy only turns asks into denies: whatever it lets go is proven against GitHub's copy too."""
+    found = []
+    for root in factory_roots(cwd):
+        try:
+            facts = read_working_facts(root)
+        except (Prod, ValueError):
+            return []
+        if facts.mode != NO_WAIT:
+            return []
+        found.append(facts)
+    return found
+
+
+def no_wait_proof(cwd, env, deadline):
+    """(root, origin slug, gh path, default branch, [working facts, GitHub facts]), every copy opted in to no-wait."""
+    if env.get("GH_REPO") or env.get("GH_HOST"):
+        raise Fixable("the environment redirects gh")
+    root = single_root(cwd, env, deadline)
+    slug = origin_slug(root, env, deadline)
+    tool = resolve_program("gh", env, root, deadline)
+    check_gh_transport(tool, root, cwd, env, deadline)
+    default, facts = all_facts(tool, slug, read_working_facts(root), cwd, env, deadline)
+    if any(f.mode != NO_WAIT for f in facts):
+        raise Prod("the facts on GitHub's default branch do not say `Approvals: no-wait`")
+    return root, slug, tool, default, facts
+
+
+def prove_target(kind, name, cwd, env):
+    """The target (an env: or host:) is non-prod in both copies of the facts."""
+    facts = no_wait_proof(cwd, env, Deadline(DEADLINE_SECONDS))[-1]
+    if not all(is_non_prod(f, kind, name) for f in facts):
+        raise Prod(f"`{kind}:{name}` is not listed under Non-prod targets (or is also prod)")
+    return f"{kind} `{name}`"
+
+
+def prove_command(words, cwd, env):
+    """The whole command equals a Non-prod `cmd:` entry in both copies of the facts, word for word (an added flag could
+    move the target), and its bare program is not one the session can write."""
+    deadline = Deadline(DEADLINE_SECONDS)
+    root, _, _, _, facts = no_wait_proof(cwd, env, deadline)
+    if not all(any(k == "cmd" and shlex.split(v) == words for k, v in f.nonprod) for f in facts):
+        raise Prod("the exact command is not a Non-prod `cmd:` entry of the facts")
+    if "/" not in words[0]:
+        resolve_program(words[0], env, root, deadline)
+    return "listed non-prod command"
+
+
+def prove_shared_push(pairs, cwd, env):
+    """A plain push of [(source, branch)] to shared branches of origin: every branch is non-prod, and what it adds to the
+    branch on GitHub changes no guarded file (the facts and agent settings would otherwise change with no PR)."""
+    deadline = Deadline(DEADLINE_SECONDS)
+    root, slug, tool, default, facts = no_wait_proof(cwd, env, deadline)
+    if git(cwd, ["remote", "get-url", "--push", "--all", "origin"], env, deadline) != origin_url(root, env, deadline):
+        raise Prod("origin pushes to another URL than the factory project's origin")
+    for source, name in pairs:
+        if not branch_non_prod(name, default, facts):
+            raise Prod(f"the branch `{name}` is not listed as a non-prod branch (or is also prod)")
+        old = github_api(tool, [f"repos/{slug}/git/ref/heads/{quote(name, safe='/')}", "--jq", ".object.sha"], cwd, env,
+                         deadline).strip()
+        if not re.fullmatch(r"[0-9a-f]{40,64}", old):
+            raise Prod(f"the head of `{name}` cannot be read from GitHub")
+        try:
+            git(cwd, ["merge-base", "--is-ancestor", old, source], env, deadline)
+        except Fixable:
+            raise Fixable(f"`{source}` does not contain the current head of `{name}`: fetch and merge it first")
+        changed = git(cwd, ["diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", old, source, "--"], env, deadline)
+        for path in filter(None, changed.split("\0")):
+            if guarded_file(path, facts):
+                raise Prod(f"the push changes a guarded file (`{path}`)")
+    return "push to non-prod " + ", ".join(name for _, name in pairs)
 
 
 # ---- cmd: prod commands, for gate.py -----------------------------------------------------------------------------
@@ -798,6 +920,20 @@ def cmd_entries_of(text, root):
         if words:
             program = os.path.realpath(os.path.join(root, words[0])) if "/" in words[0] else words[0]
             entries.append((program, words[1:]))
+    return entries
+
+
+def local_prod_entries(cwd):
+    """(kind, value) of every Prod entry in the working tree's facts and in the local origin/HEAD copy. Local state only:
+    these entries can only turn a command down."""
+    entries, deadline = [], Deadline(2)
+    for root in factory_roots(cwd):
+        for read in (lambda: (root / FACTS_PATH).read_text(),
+                     lambda: git(root, ["show", f"origin/HEAD:{FACTS_PATH}"], os.environ, deadline)):
+            try:
+                entries.extend(parse_facts(read()).prod)
+            except (Prod, OSError, ValueError):
+                continue
     return entries
 
 
@@ -866,10 +1002,10 @@ def prod_command(words, cwd):
         return False
 
 
-def allow(reason):
+def allow(reason, mode="prod-only"):
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
                                    "permissionDecisionReason": f"Software Factory approvals: {reason} "
-                                                               "(Approvals: prod-only)"}}
+                                                               f"(Approvals: {mode})"}}
 
 
 def main():
@@ -879,9 +1015,10 @@ def main():
         words = single_simple_command(command)
         if not words or words[0] not in PROGRAMS:
             return 0
-        verdict, reason = classify(words, str(payload.get("cwd") or os.getcwd()), os.environ, payload)
+        cwd = str(payload.get("cwd") or os.getcwd())
+        verdict, reason = classify(words, cwd, os.environ, payload)
         if verdict == "non-prod":
-            print(json.dumps(allow(reason)))
+            print(json.dumps(allow(reason, NO_WAIT if no_wait_facts(cwd) else "prod-only")))
     except Exception:  # silence: gate.py and the user's rules still decide
         pass
     return 0

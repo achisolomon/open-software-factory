@@ -46,6 +46,10 @@ ALLOWLIST = {
     ("cos_approve.py", "urllib"),
     # 0.14.0-C: subprocess runs only `gh pr checks [--repo o/r] --json ... -- <number>` as an argument list, 8 s timeout per call, fail open
     ("pr_green_guard.py", "subprocess"),
+    # no-wait: subprocess runs read-only git, `gh api repos/<slug>/commits/<sha>` and the plugin's own scripts/owner-inbox,
+    # all as argument lists with a timeout; urllib is urllib.parse only
+    ("owner_policy.py", "subprocess"),
+    ("owner_policy.py", "urllib"),
     # 0.14.0: subprocess runs only the plugin's own scripts/owner-inbox via sys.executable, 6 s total, no shell
     ("ask_guard.py", "subprocess"),
 }

@@ -2,6 +2,16 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## Unreleased
+
+Sessions that never wait for you, except on production.
+
+**What to do:** nothing is required, and nothing changes for `prod-only`, `all` or a missing line. To opt in, set `Approvals: no-wait` in the project facts on the default branch, with exact `Prod targets:` and `Non-prod targets:`.
+
+- **`Approvals: no-wait`.** The gate never asks. It lets routine and proven non-prod work go and denies the rest with what to do instead. Production commands land in the owner inbox with the exact command and link, and the session carries on.
+- **Questions.** Under it only a `[prod]` question reaches you; the Team Lead decides the rest and logs it in `decisions.md`.
+- **Owner inbox.** `owner-inbox list` shows the command, reason and link of a held production step, and `owner-inbox skipped` lists irreversible commands that were denied.
+
 ## 0.14.4 (2026-12-28)
 
 Every session writes its own KPIs, so versions can be compared.

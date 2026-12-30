@@ -756,6 +756,10 @@ HOOK_MESSAGES = {  # one real message form per row of HOOK_SLUGS, made-up names
     "gate-gh-only": "PreToolUse:Bash hook error: Software Factory gate: this agent may run only `gh` from the shell.",
     "gate-file-write": "PreToolUse:Bash hook error: Software Factory gate: `cat >` writes a file from the shell. "
                        "Use the Edit or Write tool.",
+    "gate-no-wait": "PreToolUse:Bash hook error: Software Factory gate (Approvals: no-wait) [save] `git clean -f`: it "
+                    "deletes files git does not have.",
+    "question-no-wait": "PreToolUse:AskUserQuestion hook error: Blocked: this project runs with `Approvals: no-wait`, so "
+                        "nobody answers questions.",
     "gate": "PreToolUse:Bash hook error: Software Factory gate: `git push` is external. Approve only if asked.",
     "gmail-send-only": "PreToolUse:mcp hook error: Software Factory: only send_message may run during the digest send.",
     "gmail-guard-failed": "PreToolUse:mcp hook error: Software Factory: the digest send guard failed.",
@@ -2155,6 +2159,9 @@ class BusinessChecksTests(DeliveryTestCase):
         module = load_module()
         noted = VALID_FACTS.replace("prod-only", "prod-only (owner, 2026-12-04, epic #1 session)")
         self.assertTrue(module.facts_valid(noted))
+        no_wait = VALID_FACTS.replace("prod-only", "no-wait").replace("tag:*", "tag:*, env:live")
+        self.assertTrue(module.facts_valid(no_wait))
+        self.assertFalse(module.facts_valid(no_wait.replace("no-wait", "prod-only")))
         for bad in ("prod-only, mostly", "prod-only (a) (b)", "prod-only (a b)", "prod-only(note)"):
             self.assertFalse(module.facts_valid(VALID_FACTS.replace("prod-only", bad)), bad)
 

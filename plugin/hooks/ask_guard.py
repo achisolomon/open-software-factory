@@ -4,6 +4,9 @@ A question is denied only when all three hold, in a factory project's main sessi
 it has a `(Recommended)` option, it starts with no owner tag, and no owner word
 appears in its text, header, option labels or option descriptions. Anything
 unexpected passes with no output.
+
+Under `Approvals: no-wait` only a question that starts with [prod] passes, for every
+agent: the Team Lead decides the rest and records it.
 """
 
 import json
@@ -15,6 +18,11 @@ import sys
 import time
 
 from factory_scope import factory_roots
+try:
+    from approvals import no_wait_facts
+except Exception:  # without approvals.py nothing is opted in: the usual question rules apply
+    def no_wait_facts(cwd):
+        return []
 from prior_answer import deny_reason, find_prior_answer
 
 INBOX_TIMEOUT = 6  # seconds in total across all questions; the inbox is a convenience and must never hold up a question
@@ -38,6 +46,15 @@ REASON = (
     "Do not combine tags or add a prefix such as 'owner:'. "
     "Otherwise pick the recommended option, write it to `decisions.md` with `by: team-lead (recommended)`, "
     "and put it in the next status."
+)
+
+NO_WAIT_TAG = "[prod]"
+NO_WAIT_REASON = (
+    "Blocked: this project runs with `Approvals: no-wait`, so nobody answers questions that do not touch production. "
+    "Decide it now: take the best option, write it to `docs/factory/decisions.md` with `by: team-lead (no-wait)` and one "
+    "line of reasoning, and carry on. A subagent returns the options and its pick to the Team Lead instead. If it does "
+    "change production, do not wait for it either: file it with `owner-inbox add --project <root> --tag [prod] --text "
+    "<exact command or change> --why <reason> --link <page>` and carry on with other work."
 )
 
 
@@ -105,9 +122,16 @@ def deny(reason):
 def main():
     try:
         payload = json.load(sys.stdin)
-        if not isinstance(payload, dict) or payload.get("agent_id"):
+        if not isinstance(payload, dict):
+            return 0
+        no_wait = bool(no_wait_facts(str(payload.get("cwd") or os.getcwd())))
+        if payload.get("agent_id") and not no_wait:
             return 0
         questions = (payload.get("tool_input") or {}).get("questions")
+        if no_wait and not (isinstance(questions, list) and questions
+                            and all(isinstance(q, dict) and owner_tag(q) == NO_WAIT_TAG for q in questions)):
+            deny(NO_WAIT_REASON)
+            return 0
         if not isinstance(questions, list):
             return 0
         roots = factory_roots(str(payload.get("cwd") or os.getcwd()))

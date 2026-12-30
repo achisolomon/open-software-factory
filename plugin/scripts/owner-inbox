@@ -3,6 +3,9 @@
 
 Usage:
   owner-inbox add --project ROOT --tag TAG --text TEXT [--session ID]   file a question (the ask hook does this)
+  owner-inbox add ... [--why TEXT] [--link URL]                         a production command the gate held (the gate does this)
+  owner-inbox skip --project ROOT --text TEXT [--why TEXT] [--link URL] log an irreversible command the gate denied
+  owner-inbox skipped [--all] [--project ROOT] [--hours N]              what was skipped in the last N hours (default 24)
   owner-inbox list [--all] [--project ROOT]                             open items, oldest first, one line each
   owner-inbox answer ID --text TEXT                                     mark answered, append it to decisions.md
   owner-inbox clear ID                                                  drop an item without an answer
@@ -89,33 +92,47 @@ def is_factory_root(path):
     return os.path.isdir(path) and any(os.path.realpath(r) == os.path.realpath(path) for r in factory_roots(path))
 
 
-def add(args):
+def add(args, status="open"):
     root = os.path.realpath(args.project)
     text = one_line(args.text)
     target = inbox_dir() / f"{slug(root)}.jsonl"
     with locked_inbox():
         same = [r for r in overlay.read_jsonl(target)
-                if r.get("status") == "open" and text_digest(r.get("text", "")) == text_digest(text)]
+                if r.get("status") == status and text_digest(r.get("text", "")) == text_digest(text)]
         if same:
             print(same[0]["id"])
             return 0
         row = {"id": uuid.uuid4().hex[:6], "project": root, "tag": args.tag, "text": text,
-               "session": args.session or "", "created": now().isoformat(), "status": "open", "answer": ""}
+               "session": args.session or "", "created": now().isoformat(), "status": status, "answer": ""}
+        row.update({key: one_line(value) for key, value in (("why", args.why), ("link", args.link)) if value})
         overlay.append_text_safe(target, json.dumps(row, ensure_ascii=False) + "\n")
     print(row["id"])
     return 0
 
 
-def open_rows(args):
+def skip(args):
+    return add(args, "skipped")
+
+
+def rows_with(args, status):
     here = os.path.realpath(args.project or os.getcwd())
-    rows = [r for path in all_files() for r in overlay.read_jsonl(path) if r.get("status") == "open"]
+    rows = [r for path in all_files() for r in overlay.read_jsonl(path) if r.get("status") == status]
     if not args.all:
         rows = [r for r in rows if here == r["project"] or here.startswith(r["project"] + os.sep)]
     return sorted(rows, key=lambda r: r["created"])
 
 
+def skipped(args):
+    rows = [r for r in rows_with(args, "skipped")
+            if (now() - datetime.fromisoformat(r["created"])).total_seconds() <= args.hours * 3600]
+    print(f"Skipped as irreversible: {len(rows)} in the last {args.hours} h")
+    for row in rows:
+        print(f"  {age(row['created'])} {row['text'][:LINE_LIMIT]} ({row.get('why', '')})")
+    return 0
+
+
 def list_items(args):
-    rows = open_rows(args)
+    rows = rows_with(args, "open")
     oldest = f", oldest {age(rows[0]['created'])}" if rows else ""
     print(f"Owner inbox: {len(rows)} open{oldest}")
     last = None
@@ -124,6 +141,10 @@ def list_items(args):
             last = row["project"]
             print(row["project"])
         print(f"  {row['id']} {age(row['created'])} {row['tag']} {row['text'][:LINE_LIMIT]}")
+        if row.get("why"):  # a command the gate held: the owner needs the exact inputs and the page
+            print(f"      run: {row['text']}")
+            print(f"      why: {row['why']}")
+            print(f"      link: {row.get('link', '')}")
     return 0
 
 
@@ -169,7 +190,22 @@ def parser():
     p.add_argument("--tag", required=True)
     p.add_argument("--text", required=True)
     p.add_argument("--session")
+    p.add_argument("--why")
+    p.add_argument("--link")
     p.set_defaults(run=add)
+    p = sub.add_parser("skip")
+    p.add_argument("--project", required=True)
+    p.add_argument("--tag", default="[skipped]")
+    p.add_argument("--text", required=True)
+    p.add_argument("--session")
+    p.add_argument("--why")
+    p.add_argument("--link")
+    p.set_defaults(run=skip)
+    p = sub.add_parser("skipped")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--project")
+    p.add_argument("--hours", type=int, default=24)
+    p.set_defaults(run=skipped)
     p = sub.add_parser("list")
     p.add_argument("--all", action="store_true")
     p.add_argument("--project")

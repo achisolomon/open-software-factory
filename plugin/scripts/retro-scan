@@ -101,6 +101,8 @@ HOOK_SLUGS = tuple((re.compile(pattern), slug) for pattern, slug in (
     (r"Software Factory gate: this agent may run only", "gate-gh-only"),
     (r"Software Factory gate: [^\n]*writes a file from the shell", "gate-file-write"),
     (r"Software Factory gate: ", "gate"),
+    (r"Software Factory gate \(Approvals: no-wait\)", "gate-no-wait"),
+    (r"Blocked: this project runs with `Approvals: no-wait`", "question-no-wait"),
     (r"Software Factory: only send_message", "gmail-send-only"),
     (r"Software Factory: the digest send guard failed", "gmail-guard-failed"),
     (r"Software Factory: `[^`]*` is outside the project folder", "project-bounds"),
@@ -1086,11 +1088,11 @@ def role_inputs(project, since, until, roles=None):
     return {role: metrics for role, metrics in read.items() if metrics is not None}
 
 
-def targets_valid(value, prod_line):
+def targets_valid(value, prod_line, kinds=approvals.KINDS):
     """True when every entry of a targets line is in the gate's grammar (approvals.parse_entry, one grammar)."""
     try:
         for entry in approvals.split_entries(value):
-            approvals.parse_entry(entry, prod_line)
+            approvals.parse_entry(entry, prod_line or kinds is approvals.NO_WAIT_KINDS, kinds)
     except approvals.Prod:
         return False
     return True
@@ -1098,6 +1100,8 @@ def targets_valid(value, prod_line):
 
 def facts_valid(text):
     """The note's facts grammar (3.2): an unknown kind, an empty value or prose in a targets or Approvals line is invalid."""
+    no_wait = re.search(r"^\s*(?:[-*]\s+)?Approvals:\s*no-wait\b", text, re.M)
+    kinds = approvals.NO_WAIT_KINDS if no_wait else approvals.KINDS
     for line in text.splitlines():
         m = FACT_LINE.match(line)
         if not m:
@@ -1106,7 +1110,7 @@ def facts_valid(text):
         if key == "Approvals":
             ok = value.strip() == "all" or approvals.approvals_value_ok(value.strip())
         else:
-            ok = targets_valid(value, key == "Prod targets")
+            ok = targets_valid(value, key == "Prod targets", kinds)
         if not ok:
             return False
     return True
