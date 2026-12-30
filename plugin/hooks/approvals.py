@@ -55,6 +55,7 @@ MAX_CHANGED_FILES = 100  # the gh listing limit: a longer list cannot be checked
 GUARDED_PREFIXES = (".github/", ".claude/")  # CI config, issue and PR templates, CODEOWNERS and agent settings
 
 Facts = namedtuple("Facts", "prod nonprod mode", defaults=("prod-only",))  # prod, nonprod: lists of (kind, value)
+PROOFS = {}  # cwd -> no_wait_proof(): one hook run reads GitHub's facts at most once
 CMD_ENTRIES = {}  # cwd -> [(program path, remaining words)]; one hook run reads the facts at most once per cwd
 
 
@@ -852,6 +853,8 @@ def no_wait_facts(cwd):
 
 def no_wait_proof(cwd, env, deadline):
     """(root, origin slug, gh path, default branch, [working facts, GitHub facts]), every copy opted in to no-wait."""
+    if cwd in PROOFS:
+        return PROOFS[cwd]
     if env.get("GH_REPO") or env.get("GH_HOST"):
         raise Fixable("the environment redirects gh")
     root = single_root(cwd, env, deadline)
@@ -861,7 +864,8 @@ def no_wait_proof(cwd, env, deadline):
     default, facts = all_facts(tool, slug, read_working_facts(root), cwd, env, deadline)
     if any(f.mode != NO_WAIT for f in facts):
         raise Prod("the facts on GitHub's default branch do not say `Approvals: no-wait`")
-    return root, slug, tool, default, facts
+    PROOFS[cwd] = root, slug, tool, default, facts
+    return PROOFS[cwd]
 
 
 def prove_target(kind, name, cwd, env):

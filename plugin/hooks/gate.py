@@ -141,6 +141,7 @@ WRAPPERS = {
     "while": set(), "until": set(), "watch": {"-n", "--interval"},
 }
 CLI_ALIASES = {"netlify-cli": "netlify", "firebase-tools": "firebase", "flyctl": "fly"}
+NO_WAIT_ALIASES = {"awscli": "aws", "ntl": "netlify", "hub": "gh"}
 TWO_WORD_WRAPPERS = {("npm", "exec"), ("pnpm", "exec"), ("pnpm", "dlx"), ("yarn", "dlx"), ("yarn", "exec"),
                      ("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("bundle", "exec")}
 TWO_WORD_ARGS = {"-p", "--package", "-c", "--call", "-w", "--workspace", "--with", "--from"}
@@ -1548,7 +1549,11 @@ def unwrap(words, ctx, depth, findings):
             if opt in with_arg and opt in STRING_OPTS and value:
                 findings.extend(scan(value, ctx, depth + 1))
         words = words[i:]
-        if head in ("xargs", "parallel") and words and (not re.fullmatch(r"[\w./@+-]+", words[0])
+        if head in ("xargs", "parallel") and words and ctx[2].get("no_wait"):
+            ctx[2]["cache"]["xargs"] = True
+            if owner_policy.xargs_held(command_name(words[0]), words[1:]):
+                findings.append(("rewrite", " ".join([head, *words])[:120], owner_policy.XARGS_HINT))
+        elif head in ("xargs", "parallel") and words and (not re.fullmatch(r"[\w./@+-]+", words[0])
                                                          or command_name(words[0]) in ("gh", "terraform", "tofu")):
             # xargs and parallel add words read at run time, so the words that pick the rule are unseen (#318)
             findings.append(("ask", " ".join([head, *words])[:120], UNPARSED))
@@ -1581,14 +1586,16 @@ def remember_gh_env(state, assigns):
 def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False, strings=()):
     findings = []
     cwd, subagent, state = ctx
-    if state.get("no_wait") and words and [w for w in words if not ASSIGNMENT.match(w)] in (["env"], ["/usr/bin/env"]):
-        findings.append(("never", "env", owner_policy.SECRET_HINT.format(what="every environment variable")))
+    heads = [os.path.basename(w) for w in words if not ASSIGNMENT.match(w)][:1] if state.get("no_wait") else []
     words, assigns = unwrap(words, ctx, depth, findings)
+    if heads == ["env"] and not words:
+        findings.append(("never", "env", owner_policy.SECRET_HINT.format(what="every environment variable")))
     if not words:
         state["env_loaded"] |= any(a.partition("=")[0].rstrip("+") in DB_ENV for a in assigns)
         remember_gh_env(state, assigns)
         return findings
     name, args = command_name(words[0]), words[1:]
+    name = NO_WAIT_ALIASES.get(name, name) if state.get("no_wait") else name
     if name in ("export", "declare", "typeset", "readonly"):
         remember_gh_env(state, [a for a in args if "=" in a])
     if (name in ("source", ".") or (name == "set" and "a" in short_flags(args))
@@ -1655,7 +1662,8 @@ def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False, strings
     if name in ("ssh", "kubectl", "docker", "docker-compose"):
         findings.extend(runner_findings(name, args, effective_env(assigns), what, ctx, depth))
     if state.get("no_wait"):
-        held = owner_policy.review(sys.modules[__name__], name, args, words, assigns, cwd, {**state, "env_loaded": env_loaded})
+        held = owner_policy.review(sys.modules[__name__], name, args, words, assigns, cwd, {**state, "env_loaded": env_loaded},
+                                   writes=writes, strings=strings, piped=piped, heredoc=heredoc)
         why = None
         if held and not (name in ("gh", "terraform", "tofu") and held[0] == "rewrite" and findings):
             findings.append((held[0], what, held[1]))  # an unreadable gh or terraform call already has its finding
@@ -1743,24 +1751,40 @@ def out_of_time(signum, frame):
     raise OutOfTime
 
 
-def no_wait_findings(command, ctx):
-    """scan() with a time limit and with every fault held: nothing goes because a check broke."""
-    signal.signal(signal.SIGALRM, out_of_time)
-    signal.setitimer(signal.ITIMER_REAL, NO_WAIT_SECONDS)
+NO_WAIT_LENGTH = 30000  # a longer command is not read: a single slow pattern cannot be interrupted by the timer
+NO_WAIT_FAULT = {"hookSpecificOutput": {
+    "hookEventName": "PreToolUse", "permissionDecision": "deny",
+    "permissionDecisionReason": "Software Factory gate (Approvals: no-wait) [rewrite] the checks failed or took too long, so "
+                                "nothing ran. Run one short, plain command per Bash call, or try again in a moment."}}
+
+
+def limited(judge, *args):
+    """judge(*args) with a time limit and with every fault a deny: under no-wait nothing goes because a check broke."""
     try:
-        return scan(command, ctx)
-    except OutOfTime:
-        return [("rewrite", command.strip()[:120], "the checks took too long. Run it alone, or try again in a moment")]
-    except Exception:
-        return [("ask", command.strip()[:120], UNPARSED)]
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, out_of_time)
+        signal.setitimer(signal.ITIMER_REAL, NO_WAIT_SECONDS)
+        try:
+            return judge(*args)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    except BaseException:
+        return NO_WAIT_FAULT
+
+
+def judge_no_wait(command, cwd, subagent, state, facts, session):
+    """The hook output for one Bash command under `Approvals: no-wait`: a deny, or None for go."""
+    if len(command) > NO_WAIT_LENGTH:
+        return NO_WAIT_FAULT
+    state.update(no_wait=facts, roots=[str(root) for root in factory_roots(cwd)], cache={})
+    findings = scan(command, (cwd, subagent, state))
+    denies = [f for f in findings if f[0] == "deny"]  # a role's own limits first, as in every mode
+    return decision(denies, command) if denies else no_wait_decision(findings, command, cwd, session)
 
 
 def judge_mcp(payload, cwd):
     """The deny for an MCP tool that would do what the Bash gate holds under no-wait, or None. Silent in other modes."""
     tool, tool_input = payload["tool_name"], payload.get("tool_input")
-    if not no_wait_facts(cwd) or os.environ.get("RETRO_DIGEST_SEND"):  # gmail_send_guard.py judges the digest call
+    if os.environ.get("RETRO_DIGEST_SEND"):  # gmail_send_guard.py judges the digest call
         return None
     held = owner_policy.review_mcp(sys.modules[__name__], tool, tool_input if isinstance(tool_input, dict) else {}, cwd)
     return no_wait_decision([(held[0], tool, held[1])], tool, cwd, str(payload.get("session_id") or "")) if held else None
@@ -1774,7 +1798,8 @@ def main():
     if not isinstance(payload, dict):
         return 0
     if str(payload.get("tool_name") or "").startswith("mcp__"):
-        out = judge_mcp(payload, str(payload.get("cwd") or os.getcwd()))
+        cwd = str(payload.get("cwd") or os.getcwd())
+        out = limited(judge_mcp, payload, cwd) if no_wait_facts(cwd) else None
         if out:
             print(json.dumps(out))
         return 0
@@ -1792,11 +1817,7 @@ def main():
     state = {"env_loaded": False, "remote": False, "text": command, "payload": payload}
     facts = no_wait_facts(cwd)
     if facts:
-        state.update(no_wait=facts, roots=[str(root) for root in factory_roots(cwd)])
-        findings = no_wait_findings(command, (cwd, subagent, state))
-        out = None if any(f[0] == "deny" for f in findings) else no_wait_decision(
-            findings, command, cwd, str(payload.get("session_id") or ""))
-        out = out or decision([f for f in findings if f[0] == "deny"], command)
+        out = limited(judge_no_wait, command, cwd, subagent, state, facts, str(payload.get("session_id") or ""))
         if out:
             print(json.dumps(out))
         return 0

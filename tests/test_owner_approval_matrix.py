@@ -442,7 +442,8 @@ class NoWaitMatrix(OwnerApprovalMatrix):
                 self.assertEqual(decision, "deny", command)
                 self.assertIn(f"[{expected}]", reason, command)
                 if expected == "production":
-                    self.assertIn(command[:60], self.inbox())
+                    kept = command.partition(" --env")[0].partition(" --body")[0]  # values are not kept
+                    self.assertIn(kept[:60], self.inbox())
 
     def test_cos_approve_never_allows_a_held_row(self):
         paths = {"P": str(self.project), "WT": str(self.project), "F": str(self.base / "body.md")}
