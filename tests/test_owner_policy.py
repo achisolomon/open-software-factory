@@ -469,6 +469,29 @@ class BypassTests(NoWaitFixture):
         gcloud scheduler jobs run list
         cd web && git checkout -- src
         cd web && git restore src
+        cd web && git checkout src/a.ts
+        cd web && git checkout HEAD src/a.ts
+        npm run build-and-deploy
+        yarn build:deploy
+        ./scripts/build-and-deploy.sh
+        make build-deploy
+        npm run deploy:docs
+        npm run test-and-deploy
+        bash scripts/deploy-and-check.sh
+        npm run start:deploy
+        make lint test build deploy
+        npx turbo run lint test build deploy
+        export DATABASE_URL=postgres://u:p@prod.example.com/x && npx prisma migrate reset --force
+        export DATABASE_URL=postgres://u:p@prod.example.com/x && alembic upgrade head
+        export DATABASE_URL=postgres://u:p@prod.example.com/x; python manage.py migrate
+        export RAILS_ENV=production; bundle exec rails db:migrate
+        npx dotenv -e .env.production -- npx prisma migrate reset
+        npx dotenv -e .env.production -- npm run db:migrate
+        npx knex migrate:latest --env production
+        npx sequelize-cli db:migrate --env production
+        rails db:migrate RAILS_ENV=production
+        python manage.py migrate --database=production
+        npx prisma db execute --url postgres://u:p@prod.example.com/x --file x.sql
         """
 
     def test_every_finding_of_the_security_review_is_held(self):
@@ -534,6 +557,18 @@ class BypassTests(NoWaitFixture):
         docker compose run --rm web npm test
         DATABASE_URL=postgres://localhost/x npx prisma migrate deploy
         NODE_ENV=production npm run build
+        DATABASE_URL=postgres://db:5432/x npm test
+        DATABASE_URL=postgres://db:5432/x npm run migrate
+        REDIS_URL=redis://redis:6379 npm start
+        ./gradlew test --tests DeployTest
+        ./gradlew publishToMavenLocal
+        cargo test push
+        sed -i s/a/b/ .env
+        python manage.py migrate
+        npm run migrate
+        cd docs && git checkout main
+        cd docs && git checkout -b y
+        npm run build:prod
         """
 
     def test_routine_commands_go(self):

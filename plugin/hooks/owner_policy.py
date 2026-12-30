@@ -84,7 +84,8 @@ def prints_secret(name, args, gate, strings=(), piped_text=""):
     held_file = next((a for a in files if SECRET_FILE.search(a) and not a.endswith((".example", ".sample", ".template"))), None)
     names_only = name in ("grep", "egrep", "fgrep", "rg") and any(
         re.fullmatch(r"-[cqlEFiwvn]*[cql][cqlEFiwvn]*|--count|--quiet|--files-with-matches", a) for a in args)
-    if name in READERS and not names_only and (held_file or any(SECRET_NAME.search(t) or SECRET_FILE.search(t)
+    in_place = name in ("sed", "gsed") and gate.in_place_flag(args, "iI", "efl", "--in-place")
+    if name in READERS and not names_only and not in_place and (held_file or any(SECRET_NAME.search(t) or SECRET_FILE.search(t)
                                                                 for t in strings)):
         return "a file or variable that holds secrets"
     if held_file and (name in ("gh", "curl", "wget", "http", "xh", "mail") or (name == "git" and set(args[:4]) & {
@@ -274,11 +275,19 @@ PROD_WORD = re.compile(r"(?<![a-z])(?:prod|production|prd|live)(?![a-z])", re.I)
 HARMLESS_WORD = re.compile(r"(?<![a-z])(?:build|test|tests|lint|bundle|compile|check|serve|start|watch|typecheck|analyze|install"
                            r"|report|status|logs|docs|diff|plan|dry-run)"
                            r"(?![a-z])", re.I)
+REPORT_WORD = re.compile(r"(?<![a-z])(?:check|lint|report|status|logs|diff|plan|dry-run)(?![a-z])", re.I)  # "deploy:check"
+JOINS = re.compile(r"(?<![a-z])and(?![a-z])", re.I)  # "deploy-and-check" also deploys
 DEV_WORD = re.compile(r"(?<![a-z])(?:dev|development|staging|stage|stg|preview|test|qa|sandbox|local|dry-run)(?![a-z])", re.I)
 # rm -rf of these is a rebuild, not a loss, when git ignores them
 REGENERATED = {"node_modules", "dist", "build", "out", ".next", ".nuxt", ".turbo", ".cache", ".parcel-cache", "coverage",
                "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".venv", "venv", "target", ".gradle",
                "DerivedData", ".dart_tool", "htmlcov", ".software-factory-tmp", "test-results", "playwright-report"}
+
+
+def says_dev(task):
+    """True when a deploy task names a dev target (`deploy:test`, `dev-deploy`). In `test-and-deploy`, test is a step."""
+    at = DEPLOY_WORD.search(task).start()
+    return bool(DEV_WORD.search(task[at:]) or DEV_WORD.search(re.sub(r"(?i)test|qa|local", "", task[:at])))
 
 
 def read_curl(args):
@@ -483,6 +492,8 @@ class Review:
             if (fed or any(a.startswith("/dev/fd") for a in self.args)) and not any(
                     re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a) for a in self.args):
                 return "rewrite", "a script fed through stdin cannot be checked: run its commands directly"
+        if self.name in ("export", "declare", "typeset"):
+            self.state["cache"].setdefault("exports", []).extend(a for a in self.args if "=" in a)
         method = {"git": self.review_git, "gh": self.review_gh, "rm": self.review_rm, "docker": self.review_docker,
                   "docker-compose": self.review_docker, "terraform": self.review_terraform, "tofu": self.review_terraform,
                   "kubectl": self.review_kubectl, "oc": self.review_kubectl, "ssh": self.review_ssh,
@@ -564,14 +575,15 @@ class Review:
         gate, name, args = self.gate, self.name, self.args
         if name in self.HELD_TOOLS:
             words = self.HELD_TOOLS[name]
-            hit = words is None or bool((words | self.HELD_VERBS) & set(gate.positionals(args)[:3])) and "--dry-run" not in args
+            hit = words is None or bool((words | self.HELD_VERBS) & set(gate.positionals(args)[:1 if name == "cargo" else 4])) and "--dry-run" not in args
             if hit and not (name == "npm" and gate.positionals(args)[1:2] == ["ls"]):
                 return self.listed_command(f"this `{name}` command publishes or changes something remote")
             if words is not None and name not in ("npm", "cargo"):
                 return None
-        if name in ("gradle", "gradlew") and any(re.search(r"publish|deploy|upload(?!ed)", a, re.I) for a in args):
+        if name in ("gradle", "gradlew") and any(
+                re.search(r"publish(?!\w*MavenLocal)|deploy|upload(?!ed)", a, re.I) for a in gate.positionals(args, {"--tests", "-p", "-x"})):
             return self.listed_command("this gradle task publishes or deploys")
-        if name in self.PLAIN or gate.PYTHON.fullmatch(name) and "-m" not in args:
+        if name in self.PLAIN or name == "cargo" and gate.positionals(args)[:1] in (["test"], ["run"], ["build"], ["check"]) or gate.PYTHON.fullmatch(name) and "-m" not in args:
             return None
         first, second = (gate.positionals(args) + ["", ""])[:2]
         if name in ("npm", "pnpm", "yarn", "bun", "uv", "poetry") and first in self.PACKAGE_VERBS and not (
@@ -602,19 +614,26 @@ class Review:
 
     def review_data_target(self):
         """A migration tool or script that this command points at a production database or environment."""
-        env = {a.partition("=")[0]: a.partition("=")[2] for a in self.assigns}
-        remote = any(self.gate.DB_URI.match(v) and not all(self.gate.is_local_host(h) for h in self.gate.uri_hosts(v))
-                     for v in env.values())
-        risky = any(self.DATA_WORD.search(a) for a in self.args)
-        if remote and self.name not in self.PLAIN or risky and any(self.PROD_ENV.fullmatch(a) for a in self.assigns):
-            return "production", "it points at a database or environment the gate counts as production"
+        if self.name in self.PLAIN:
+            return None
+        words = [*self.state["cache"].get("exports", []), *self.assigns, *self.args]
+        uris = [u for w in words for u in (w, w.partition("=")[2]) if self.gate.DB_URI.match(u)]
+        remote = any(not self.near_database(u) for u in uris)
+        risky = any(self.DATA_WORD.search(w) for w in (self.name, *self.args) if not self.gate.DB_URI.search(w))
+        named = any(self.PROD_ENV.fullmatch(w) for w in words) or any(
+            PROD_WORD.search(a) for a in self.args if re.match(r"-|prod", a, re.I) or "=" in a or ".env" in a)
+        if risky and (remote or named):
+            return "production", "it changes data in a database or environment the gate counts as production"
         return None
+
+    def near_database(self, uri):
+        """True for a database on this machine or a compose service (a host name with no dot)."""
+        return all(self.gate.is_local_host(h) or re.fullmatch(r"[a-z][\w-]*", h) for h in self.gate.uri_hosts(uri))
 
     def database_is_local(self):
         """True when this command itself names a local database for a migration tool."""
         urls = [a.partition("=")[2] for a in self.assigns if a.startswith("DATABASE_URL=")]
-        return bool(urls) and all(self.gate.DB_URI.match(u) and all(self.gate.is_local_host(h) for h in self.gate.uri_hosts(u))
-                                  for u in urls)
+        return bool(urls) and all(self.gate.DB_URI.match(u) and self.near_database(u) for u in urls)
 
     def inner_context(self):
         return self.cwd, "", self.state
@@ -770,12 +789,15 @@ class Review:
         """The paths of a checkout or restore that hold edits git has no copy of, or that cannot be told: magic, a wildcard,
         or a path after a cd."""
         paths = rest[rest.index("--") + 1:] if "--" in rest else self.gate.positionals(rest, {"-s", "--source"})
+        moved = re.search(r"\b(?:cd|pushd)\b", self.state.get("text", ""))
         if sub == "checkout" and "--" not in rest:  # a word that is no commit or branch is a path
+            if self.gate.short_flags(rest) & {"b", "B"} or "--orphan" in rest:
+                return []
             paths = [p for p in paths if p in self.gate.WHOLE_TREE or p.startswith(":") or (
-                os.path.lexists(os.path.join(repo, p)) and self.git("rev-parse", "--verify", "--quiet", p, repo=repo) is None)]
-        if not paths:
-            return []
-        if re.search(r"\b(?:cd|pushd)\b", self.state.get("text", "")):
+                (moved or os.path.lexists(os.path.join(repo, p)))
+                and self.git("rev-parse", "--verify", "--quiet", p, repo=repo) is None
+                and self.git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{p}", repo=repo) is None)]
+        if moved:
             return paths
         return [p for p in paths if self.git("status", "--porcelain", "--untracked-files=no", "--", p, repo=repo) != ""]
 
@@ -1315,11 +1337,14 @@ class Review:
         tasks = self.gate.positionals(words[1:words.index("--")] if "--" in words else words[1:], flags)
         target = name if script else " ".join(w for w in tasks if "=" not in w)
         text = " ".join([name, *(w.rpartition("=")[2] for w in words[1:])])
-        if HARMLESS_WORD.search(target) and not re.search(r"(?<![a-z])prod(?:uction)?(?![a-z]).*deploy|deploy.*prod", text, re.I):
-            return None
-        if PROD_WORD.search(target) and not DEV_WORD.search(target) and "reload" not in target:
+        parts = [target] if script else [t for t in tasks if "=" not in t]  # `make lint deploy` runs two tasks
+        deploys = [t for t in parts if DEPLOY_WORD.search(t) and (JOINS.search(t) or not REPORT_WORD.search(t))]
+        if not deploys and PROD_WORD.search(target) and not (HARMLESS_WORD.search(target) or DEV_WORD.search(target)
+                                                             or "reload" in target):
             return self.listed_command("its name says production")
-        if not DEPLOY_WORD.search(target) or (DEV_WORD.search(text) and not PROD_WORD.search(text)):
+        others = [w.rpartition("=")[2] for w in words[1:] if script or w not in tasks or "=" in w]
+        aimed = all(says_dev(t) for t in deploys) or any(DEV_WORD.search(w) for w in others)
+        if not deploys or (aimed and not PROD_WORD.search(text)):
             return None
         return self.listed_command("its name says it deploys, and nothing says it is a dev target")
 
