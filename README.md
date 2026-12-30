@@ -100,7 +100,7 @@ Every improvement you make for your own projects can make the factory better for
 
 Read-only lookups run on Haiku. To change the policy, see [Tips](#tips).
 
-Current version: 0.14.4. What changed in each release, newest first: [release notes](CHANGELOG.md).
+Current version: 0.15.0. What changed in each release, newest first: [release notes](CHANGELOG.md).
 
 ## Tips
 
