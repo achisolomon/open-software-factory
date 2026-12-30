@@ -276,6 +276,8 @@ HARMLESS_WORD = re.compile(r"(?<![a-z])(?:build|test|tests|lint|bundle|compile|c
                            r"|report|status|logs|docs|diff|plan|dry-run)"
                            r"(?![a-z])", re.I)
 REPORT_WORD = re.compile(r"(?<![a-z])(?:check|lint|report|status|logs|diff|plan|dry-run)(?![a-z])", re.I)  # "deploy:check"
+NEGATED_FLAG = r"--?(?:no|skip|without|not|exclude|ignore)"
+NEGATED = re.compile(NEGATED_FLAG + r"(?:[-_]|$)", re.I)  # `--no-test` and `--skip test` name no dev target
 JOINS = re.compile(r"(?<![a-z])and(?![a-z])", re.I)  # "deploy-and-check" also deploys
 DEV_WORD = re.compile(r"(?<![a-z])(?:dev|development|staging|stage|stg|preview|test|qa|sandbox|local|dry-run)(?![a-z])", re.I)
 # rm -rf of these is a rebuild, not a loss, when git ignores them
@@ -520,7 +522,7 @@ class Review:
             return "irreversible", "it publishes to, or removes from, a public registry"
         if self.name in ("prisma", "drizzle-kit", "knex", "typeorm", "sequelize", "alembic") and self.database_is_local():
             return None
-        return self.review_data_target() or self.review_script() or self.review_unknown()
+        return self.review_data_target() or self.review_inline_code() or self.review_script() or self.review_unknown()
 
     def remote_read(self):
         """True for a command on another machine that only reads there. A shell is judged by the command it runs (-c)."""
@@ -552,6 +554,8 @@ class Review:
         eslint prettier tsc jest vitest pytest mypy ruff black flake8 swift swiftc xcodebuild flutter dart open code vim nano
         ps top lsof netstat ss ping dig nslookup host openssl gpg ssh-keygen node ruby php perl lua java for case select
         function in esac done fi } ) seq yes id whoami uname hostname history jobs fg bg nvm rbenv pyenv corepack""".split())
+    # these run project code, so they can reach whatever database the environment names
+    RUNS_CODE = {"node", "ruby", "php", "perl", "lua", "java", "go", "dart", "flutter", "swift", "pytest", "jest", "vitest"}
     PACKAGE_VERBS = {"install", "i", "add", "remove", "uninstall", "rm", "ci", "view", "info", "why", "outdated", "update", "up",
                      "upgrade", "create", "init", "ls", "list", "search", "audit", "test", "t", "pack", "link", "config", "run",
                      "run-script", "version", "root", "prefix", "bin", "cache", "dedupe", "prune", "help", "tool", "pip", "sync",
@@ -566,7 +570,8 @@ class Review:
         "rclone": {"sync", "copy", "move", "delete", "purge", "copyto", "moveto"}, "s3cmd": {"sync", "put", "del", "rm", "mv"},
         "s5cmd": {"sync", "cp", "rm", "mv"}, "act": set(), "npm": {"deprecate", "dist-tag", "owner", "access", "token"},
     }
-    DATA_WORD = re.compile(r"(?<![a-z])(?:migrat\w*|seed\w*|drop|upgrade|downgrade|push|deploy|execute|reset|rollback)(?![a-z])", re.I)
+    DATA_WORD = re.compile(r"(?<![a-z])(?:migrat\w*|seed\w*|drop|upgrade|downgrade|push|deploy|execute|reset|rollback"
+                           r"|delete\w*|purge|truncate|destroy|flush|wipe|cleanup|runner|console|dbconsole|shell)(?![a-z])", re.I)
     PROD_ENV = re.compile(r"(?:RAILS|NODE|APP|RACK|FLASK|DJANGO|MIX)_ENV=(?:prod|live)\w*", re.I)
 
     def review_unknown(self):
@@ -613,22 +618,47 @@ class Review:
         return self.gate.NO_WAIT_ALIASES.get(name, name) in self.known_tools()
 
     def review_data_target(self):
-        """A migration tool or script that this command points at a production database or environment."""
-        if self.name in self.PLAIN:
+        """A program pointed at a database that is not near is held whatever it is called; one that only names a production
+        environment is held when its words say it changes data."""
+        if self.name in self.PLAIN - self.RUNS_CODE:
             return None
         words = [*self.state["cache"].get("exports", []), *self.assigns, *self.args]
         uris = [u for w in words for u in (w, w.partition("=")[2]) if self.gate.DB_URI.match(u)]
-        remote = any(not self.near_database(u) for u in uris)
         risky = any(self.DATA_WORD.search(w) for w in (self.name, *self.args) if not self.gate.DB_URI.search(w))
         named = any(self.PROD_ENV.fullmatch(w) for w in words) or any(
             PROD_WORD.search(a) for a in self.args if re.match(r"-|prod", a, re.I) or "=" in a or ".env" in a)
-        if risky and (remote or named):
-            return "production", "it changes data in a database or environment the gate counts as production"
+        if any(not self.near_database(u) for u in uris) or (risky and named):
+            return "production", "it runs against a database or environment the gate counts as production"
         return None
 
     def near_database(self, uri):
-        """True for a database on this machine or a compose service (a host name with no dot)."""
-        return all(self.gate.is_local_host(h) or re.fullmatch(r"[a-z][\w-]*", h) for h in self.gate.uri_hosts(uri))
+        """True for a database on this machine or a compose service: a host name with no dot that does not say production."""
+        return all(self.gate.is_local_host(h) or (re.fullmatch(r"[a-z][\w-]*", h) and not PROD_WORD.search(h))
+                   for h in self.gate.uri_hosts(uri))
+
+    CODE_FLAG = re.compile(r"-[A-Za-z]*[cerEp]|--(?:eval|print|run)(?:=.*)?", re.S)
+    STARTS_PROCESS = re.compile(r"subprocess|os\.(?:system|popen|exec|spawn)|child_process|\b(?:system|popen|exec\w*|spawn\w*|qx"
+                                r"|shell_exec|passthru|proc_open|run)\b\s*[(\s\"'{]|Open3|`|%x|\$`")
+    GIT_WRITES = re.compile(r"\b(?:push|reset|clean|branch|checkout|restore|stash|worktree|config|remote|update-ref)\b")
+
+    def review_inline_code(self):
+        """Code written in the command (-c, -e, a heredoc) that starts a process and names a tool the gate judges. The code
+        cannot be judged, so the tool has to be its own command. A script file stays a documented limit."""
+        gate, name = self.gate, self.name
+        if name in ("awk", "gawk"):
+            code = " ".join(self.args) if any("system" in a or "|" in a for a in self.args) else ""
+        elif gate.PYTHON.fullmatch(name) or name in ("node", "ruby", "perl", "php", "deno", "bun", "lua", "tsx", "ts-node"):
+            flag = any(self.CODE_FLAG.fullmatch(a) for a in self.args) or name == "deno" and self.args[:1] == ["eval"]
+            stdin = (self.heredoc or self.piped) and not [p for p in gate.positionals(self.args) if p != "-"]
+            code = " ".join(self.args) if flag else self.state.get("text", "") if stdin else ""
+        else:
+            return None
+        if not self.STARTS_PROCESS.search(code):
+            return None
+        tools = (CLOUD | {"gh", "terraform", "tofu", "ssh"}) & set(re.findall(r"[\w-]+", code))
+        if tools or (re.search(r"\bgit\b", code) and self.GIT_WRITES.search(code)):
+            return "rewrite", f"run `{min(tools or {'git'})}` as its own plain command, not from inside {name} code"
+        return None
 
     def database_is_local(self):
         """True when this command itself names a local database for a migration tool."""
@@ -1244,7 +1274,8 @@ class Review:
             words = words[1:]
         while words and words[0].startswith("-"):
             words = words[1:]
-        found = gate.check_words(words, [], False, [], self.inner_context(), gate.MAX_DEPTH - 1) if words else []
+        env = [a for a in gate.option_values(args[run:k], ("-e", "--env")) if gate.ASSIGNMENT.match(a)]
+        found = gate.check_words([*env, *words], [], False, [], self.inner_context(), gate.MAX_DEPTH - 1) if words else []
         # the container has its own files: only what reaches outside it counts
         found = [f for f in found if gate.command_name(f[1].split()[0] if f[1].split() else "") not in ("rm", "git", "find")]
         return self.first_held(found)
@@ -1338,11 +1369,13 @@ class Review:
         target = name if script else " ".join(w for w in tasks if "=" not in w)
         text = " ".join([name, *(w.rpartition("=")[2] for w in words[1:])])
         parts = [target] if script else [t for t in tasks if "=" not in t]  # `make lint deploy` runs two tasks
-        deploys = [t for t in parts if DEPLOY_WORD.search(t) and (JOINS.search(t) or not REPORT_WORD.search(t))]
+        deploys = [t for t in parts if DEPLOY_WORD.search(t) and (
+            JOINS.search(t) or PROD_WORD.search(t) or not REPORT_WORD.search(t))]
         if not deploys and PROD_WORD.search(target) and not (HARMLESS_WORD.search(target) or DEV_WORD.search(target)
                                                              or "reload" in target):
             return self.listed_command("its name says production")
         others = [w.rpartition("=")[2] for w in words[1:] if script or w not in tasks or "=" in w]
+        others = [w for i, w in enumerate(others) if not NEGATED.match(w) and not (i and re.fullmatch(NEGATED_FLAG, others[i - 1]))]
         aimed = all(says_dev(t) for t in deploys) or any(DEV_WORD.search(w) for w in others)
         if not deploys or (aimed and not PROD_WORD.search(text)):
             return None

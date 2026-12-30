@@ -494,6 +494,55 @@ class BypassTests(NoWaitFixture):
         npx prisma db execute --url postgres://u:p@prod.example.com/x --file x.sql
         """
 
+    PROD_DATA = r"""
+        DATABASE_URL=postgres://u:p@prod.example.com/x npm run db:cleanup
+        DATABASE_URL=postgres://u:p@prod.example.com/x python scripts/delete_users.py
+        DATABASE_URL=postgres://u:p@prod.example.com/x python manage.py shell -c "User.objects.all().delete()"
+        DATABASE_URL=postgres://u:p@prod.example.com/x python manage.py flush --noinput
+        DATABASE_URL=postgres://u:p@prod.example.com/x bundle exec rake data:purge
+        DATABASE_URL=postgres://u:p@prod.example.com/x pytest
+        DATABASE_URL=postgres://prod-db/x npx prisma migrate reset --force
+        DATABASE_URL=postgres://production/x npx prisma migrate deploy
+        NODE_ENV=production node scripts/seed.js
+        DATABASE_URL=postgres://u:p@prod.example.com/x node scripts/migrate.js
+        export DATABASE_URL=postgres://u:p@prod.example.com/x && node scripts/migrate.js
+        export DATABASE_URL=postgres://u:p@prod.example.com/x && php artisan migrate --force
+        export DATABASE_URL=postgres://u:p@prod.example.com/x && ruby scripts/migrate.rb
+        php artisan migrate --env=production
+        RAILS_ENV=production bundle exec rails runner "User.delete_all"
+        docker run --rm -e DATABASE_URL=postgres://u:p@prod.example.com/x app npm run db:cleanup
+        npm run deploy:prod:check
+        ./deploy.sh --no-test
+        ./deploy.sh --skip-test
+        ./deploy.sh --skip test
+        ./deploy.sh --no-dry-run
+        """
+
+    INLINE_CODE = r"""
+        python3 -c "import subprocess; subprocess.run(['gh','workflow','run','promote-prod.yml'])"
+        python3 -Ic "import os; os.system('git push origin production')"
+        node -e "require('child_process').execSync('gh workflow run promote-prod.yml')"
+        node --eval="require('child_process').execSync('firebase deploy')"
+        perl -e 'system("gh workflow run promote-prod.yml")'
+        ruby -e 'system("terraform destroy")'
+        ruby -e '`kubectl delete ns x`'
+        php -r 'shell_exec("vercel --prod");'
+        awk 'BEGIN{system("firebase deploy")}'
+        python3 - <<< "import os; os.system('gh workflow run promote-prod.yml')"
+        """
+
+    def test_production_data_and_negated_dev_words_are_held(self):
+        for command, (found, reason) in self.gate_all(self.PROD_DATA):
+            with self.subTest(command=command):
+                self.assertEqual(found, "production", reason)
+
+    def test_inline_code_that_starts_a_held_tool_is_sent_back(self):
+        for command, (found, reason) in self.gate_all(self.INLINE_CODE):
+            with self.subTest(command=command):
+                self.assertEqual(found, "rewrite", reason)
+        self.assert_gate("python3 <<'X'\nimport os\nos.system('gh workflow run promote-prod.yml')\nX", "rewrite")
+        self.assert_gate("python3 - <<'X'\nprint('gh is a tool')\nX", "go")
+
     def test_every_finding_of_the_security_review_is_held(self):
         for command, (found, _) in self.gate_all(self.REVIEWED):
             with self.subTest(command=command):
@@ -563,6 +612,20 @@ class BypassTests(NoWaitFixture):
         ./gradlew test --tests DeployTest
         ./gradlew publishToMavenLocal
         cargo test push
+        DATABASE_URL=postgres://localhost:5432/x node scripts/migrate.js
+        DATABASE_URL=postgres://postgres/x pytest
+        export DATABASE_URL=postgres://db/x && npm test
+        node scripts/seed.js
+        node -e "console.log(1)"
+        python3 -c "import subprocess; print(subprocess.run(['git','status']))"
+        python3 -c "print('gh')"
+        python3 -c "import subprocess; subprocess.run(['ls'])"
+        awk '{print $1}' a.txt
+        php artisan test
+        NODE_ENV=production node server.js
+        RAILS_ENV=production bundle exec rails assets:precompile
+        ./deploy.sh --env=dev --no-cache
+        docker run --rm -e NODE_ENV=production app npm run build
         sed -i s/a/b/ .env
         python manage.py migrate
         npm run migrate
