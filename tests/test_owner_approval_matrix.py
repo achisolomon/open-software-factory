@@ -13,7 +13,9 @@ hooks only read the JSON, and `gh`, `terraform` and `tofu` on PATH are the fakes
 scripts/approval-matrix reads ROWS from this module. Commands use {P} (project), {WT} (own worktree), {F} (a file).
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -430,20 +432,24 @@ class NoWaitMatrix(OwnerApprovalMatrix):
     def test_no_wait_matrix(self):
         worktree = self.worktree()
         paths = {"P": str(self.project), "WT": str(worktree), "F": str(self.base / "body.md")}
+        groups = {}  # rows with the same pull request run side by side
         for row_id, template, expected, view in self.rows():
-            with self.subTest(row=row_id, expected=expected):
-                self.set_view(tah.pr_view(url="https://github.com/acme/app/pull/12", **view))
-                command = expand(template, paths)
-                decision, reason = self.judge(command)
-                self.assertNotEqual(decision, "ask", command)
-                if expected == "go":
-                    self.assertIn(decision, (None, "allow"), f"{command}: {reason}")
-                    continue
-                self.assertEqual(decision, "deny", command)
-                self.assertIn(f"[{expected}]", reason, command)
-                if expected == "production":
-                    kept = command.partition(" --env")[0].partition(" --body")[0]  # values are not kept
-                    self.assertIn(kept[:60], self.inbox())
+            groups.setdefault(json.dumps(view), []).append((row_id, expand(template, paths), expected))
+        for view, rows in groups.items():
+            self.set_view(tah.pr_view(url="https://github.com/acme/app/pull/12", **json.loads(view)))
+            with ThreadPoolExecutor(os.cpu_count() or 2) as pool:
+                answers = list(pool.map(self.judge, [command for _, command, _ in rows]))
+            for (row_id, command, expected), (decision, reason) in zip(rows, answers):
+                with self.subTest(row=row_id, expected=expected):
+                    self.assertNotEqual(decision, "ask", command)
+                    if expected == "go":
+                        self.assertIn(decision, (None, "allow"), f"{command}: {reason}")
+                        continue
+                    self.assertEqual(decision, "deny", command)
+                    self.assertIn(f"[{expected}]", reason, command)
+                    if expected == "production":
+                        kept = command.partition(" --env")[0].partition(" --body")[0]  # values are not kept
+                        self.assertIn(kept[:60], self.inbox())
 
     def test_cos_approve_never_allows_a_held_row(self):
         paths = {"P": str(self.project), "WT": str(self.project), "F": str(self.base / "body.md")}

@@ -21,6 +21,7 @@ import glob
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 from urllib.parse import urlsplit
@@ -47,10 +48,10 @@ TAIL = {
 
 # ---- secrets -----------------------------------------------------------------------------------------------------
 
-READERS = {"cat", "bat", "less", "more", "head", "tail", "nl", "tac", "grep", "egrep", "fgrep", "rg", "awk", "gawk", "sed",
+READERS = {"cat", "bat", "column", "less", "more", "head", "tail", "nl", "tac", "grep", "egrep", "fgrep", "rg", "awk", "gawk", "sed",
            "cut", "sort", "uniq", "base64", "xxd", "od", "hexdump", "strings", "jq", "yq", "diff", "paste", "fold", "rev"}
 SECRET_FILE = re.compile(
-    r"(?:^|[/:@=,])(?:[\w-]*\.env\*?(?:\.(?!(?:example|sample|template|dist|defaults)$)[\w.*-]+)?|\.envrc|\.netrc|\.pypirc|\.pgpass"
+    r"(?:^|[/:@=,])(?:[\w*-]*\.env\*?(?:\.(?!(?:example|sample|template|dist|defaults)$)[\w.*-]+)?|\.envrc|\.netrc|\.pypirc|\.pgpass"
     r"|\.git-credentials|id_(?:rsa|dsa|ecdsa|ed25519)|(?!(?:[\w.-]*[_.-])?(?:ca|cert|public|pub|chain|fullchain)\.)[\w.-]+\.pem"
     r"|[\w.-]+\.(?:p12|pfx|keystore|jks)|[\w.-]*private[\w.-]*\.key"
     r"|\.aws/credentials|\.docker/config\.json|\.config/gh/hosts\.yml|\.kube/config|credentials(?:\.json)?"
@@ -76,7 +77,11 @@ def has_run(words, run):
 
 def prints_secret(name, args, gate, strings=(), piped_text=""):
     """What this command would print or send, or None. Common forms only: it is a guard, not a leak scanner."""
-    held_file = next((a for a in args if SECRET_FILE.search(a)), None)
+    words = [a for a in args if not a.startswith("-")]
+    flagged = [a for a in args if a.startswith("-")]
+    files = flagged + (words[1:] if name in ("jq", "yq", "grep", "egrep", "fgrep", "rg", "sed", "awk", "gawk")
+                       and not set(args) & {"-e", "-f"} and len(words) > 1 else words)
+    held_file = next((a for a in files if SECRET_FILE.search(a) and not a.endswith((".example", ".sample", ".template"))), None)
     names_only = name in ("grep", "egrep", "fgrep", "rg") and any(
         re.fullmatch(r"-[cqlEFiwvn]*[cql][cqlEFiwvn]*|--count|--quiet|--files-with-matches", a) for a in args)
     if name in READERS and not names_only and (held_file or any(SECRET_NAME.search(t) or SECRET_FILE.search(t)
@@ -90,7 +95,7 @@ def prints_secret(name, args, gate, strings=(), piped_text=""):
     if name in ("echo", "printf") and any(SECRET_NAME.search(a) for a in args):
         return "a secret variable"
     if name == "printenv" or (name in ("export", "declare", "typeset") and args in ([], ["-p"], ["-x"], ["-px"])) \
-            or (name == "set" and not args) or (name in ("jq", "yq") and any(re.search(r"\$ENV\b|\benv\b", a) for a in args)):
+            or (name == "set" and not args) or (name in ("jq", "yq") and any(re.search(r"\$ENV\b|(?<![.\w-])env\b", a) for a in words[:1])):
         return "every environment variable"
     pos = gate.positionals(args)
     if any(has_run(pos, run) for run in SECRET_CALLS.get(name, ())):
@@ -202,6 +207,15 @@ def names_production(name, args):
     return False
 
 
+def cloud_local(name, args, gate):
+    """True for a dry run or a command that stays on this machine whatever its flags say."""
+    words = command_words(name, args, gate) or [""]
+    return ((name in ("kubectl", "oc") and words[0] in ("apply", "create", "delete") and "--dry-run=client" in args)
+            or (name == "wrangler" and words[0] == "deploy" and "--dry-run" in args)
+            or (name == "wrangler" and words[0] == "d1" and "--local" in args and "--remote" not in args)
+            or (name in ("vercel", "netlify") and words[0] in ("dev", "build") and args[:1] == words[:1]))
+
+
 def cloud_read(name, args, gate):
     """True when a cloud tool only reads, plans, previews or works on this machine. The command words must match a listed
     command from the start, so a resource called `list` or `docs` never counts as the verb."""
@@ -220,7 +234,9 @@ def cloud_read(name, args, gate):
         return bool(re.fullmatch(r"(?:list|show)(?:-[\w-]+)?|tail|version|help", words[-1]))
     if name == "gcloud":
         verb = next((w for w in words if w not in GCLOUD_GROUPS), None)
-        return verb in GCLOUD_VERBS
+        if "jobs" in words[1:] and "run" in words[words.index("jobs", 1):]:
+            return False  # `scheduler jobs run <name>`: there `run` is the verb
+        return verb in GCLOUD_VERBS or "emulators" in words[:2] or words[:2] == ["builds", "log"]
     if name == "pulumi" and "--show-secrets" in args:
         return False
     return any(words == list(run[:-1]) if run[-1] == "$" else tuple(words[:len(run)]) == run for run in CLOUD_READS[name])
@@ -253,9 +269,10 @@ GITHUB_HOSTS = {"api.github.com", "github.com", "uploads.github.com"}
 LOCAL_HOSTS = {"0.0.0.0", "host.docker.internal"}
 DOCKER_READS = {"ps", "logs", "images", "inspect", "info", "version", "stats", "top", "events", "ls", "port", "diff", "history"}
 RUNNERS = {"npm", "pnpm", "yarn", "bun", "make", "gmake", "just", "task", "rake", "nx", "turbo", "mise"}
-DEPLOY_WORD = re.compile(r"(?<![a-z])(?:deploy|promote|rollout|ship)(?![a-z])", re.I)
+DEPLOY_WORD = re.compile(r"(?<![a-z])(?:deploy|promote|rollout|ship|(?:tf|terraform|k8s|infra)[-_:]?(?:apply|destroy))(?![a-z])", re.I)
 PROD_WORD = re.compile(r"(?<![a-z])(?:prod|production|prd|live)(?![a-z])", re.I)
-HARMLESS_WORD = re.compile(r"(?<![a-z])(?:build|test|tests|lint|bundle|compile|check|serve|start|watch|typecheck|analyze|install)"
+HARMLESS_WORD = re.compile(r"(?<![a-z])(?:build|test|tests|lint|bundle|compile|check|serve|start|watch|typecheck|analyze|install"
+                           r"|report|status|logs|docs|diff|plan|dry-run)"
                            r"(?![a-z])", re.I)
 DEV_WORD = re.compile(r"(?<![a-z])(?:dev|development|staging|stage|stg|preview|test|qa|sandbox|local|dry-run)(?![a-z])", re.I)
 # rm -rf of these is a rebuild, not a loss, when git ignores them
@@ -324,6 +341,7 @@ def read_httpie(args, piped):
 
 def url_host(value):
     """The host of one URL word (curl also takes one with no scheme); "?" when it cannot be read."""
+    value = re.sub(r"^((?:https?://)?[\w.-]+):\$(?:\w+|\{\w+\})(?=/|$)", r"\1", value)  # a port filled in at run time
     if re.search(r"[$`{}\[\]]", value) and not re.match(r"(?:https?://)?\[[0-9a-f:]+\]", value, re.I):
         return "?"
     value = "http://localhost" + value if value.startswith(":") else value
@@ -480,7 +498,8 @@ class Review:
         if self.name in MAILERS:
             return "irreversible", "it sends a message"
         if self.name in ("scp", "rsync", "sftp", "ftp"):
-            targets = [a for a in self.args if not a.startswith("-")]
+            targets = self.gate.positionals(self.args, {"-P", "-i", "-F", "-o", "-c", "-J", "-l", "-S", "--exclude", "--include",
+                                                        "--port", "-f", "--filter"})
             sends = self.name in ("sftp", "ftp") or any(REMOTE_COPY.fullmatch(t) for t in targets[-1:]) \
                 or any(a in ("-e", "--rsh") or a.startswith(("--rsh=", "--rsync-path", "-S", "-o")) for a in self.args)
             return ("production", "it writes to another machine, which the gate counts as production") if sends else None
@@ -488,7 +507,9 @@ class Review:
             return "irreversible", "it publishes to a public registry"  # npm, pnpm, yarn, cargo, twine
         if self.gate.positionals(self.args)[:1] in (["publish"], ["unpublish"]) and "--dry-run" not in self.args:
             return "irreversible", "it publishes to, or removes from, a public registry"
-        return self.review_script() or self.review_unknown()
+        if self.name in ("prisma", "drizzle-kit", "knex", "typeorm", "sequelize", "alembic") and self.database_is_local():
+            return None
+        return self.review_data_target() or self.review_script() or self.review_unknown()
 
     def remote_read(self):
         """True for a command on another machine that only reads there. A shell is judged by the command it runs (-c)."""
@@ -497,6 +518,8 @@ class Review:
         if self.name in self.gate.SHELLS:
             return any(re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a) for a in self.args)
         if self.name in STATUS_TOOLS and "status" in self.args[:2]:
+            return True
+        if self.name == "docker" and self.args[:1] and self.args[0] in ("ps", "logs", "images", "stats", "version", "info"):
             return True
         if self.name == "journalctl" and any(a.startswith(("--vacuum", "--rotate", "--flush", "--sync")) for a in self.args):
             return False
@@ -514,29 +537,50 @@ class Review:
         cd pwd mkdir rmdir touch cp mv ln chmod chown stat file du df test [ [[ true false : which whereis type hash man help
         read export declare typeset readonly local unset alias set shopt let return exit break continue wait sleep kill pkill
         date basename dirname realpath readlink diff cmp comm patch jq yq tee tar zip unzip gzip gunzip md5sum shasum sha256sum
-        base64 xxd od strings pip pip3 apt apt-get brew apk yum dnf gem pipx cargo go rustup rustc mvn gradle gradlew ./gradlew
+        base64 xxd od strings pip pip3 apt apt-get brew apk yum dnf go rustup rustc
         eslint prettier tsc jest vitest pytest mypy ruff black flake8 swift swiftc xcodebuild flutter dart open code vim nano
         ps top lsof netstat ss ping dig nslookup host openssl gpg ssh-keygen node ruby php perl lua java for case select
-        function in esac done fi } ) seq yes id whoami uname hostname history jobs fg bg nvm rbenv pyenv asdf corepack""".split())
+        function in esac done fi } ) seq yes id whoami uname hostname history jobs fg bg nvm rbenv pyenv corepack""".split())
     PACKAGE_VERBS = {"install", "i", "add", "remove", "uninstall", "rm", "ci", "view", "info", "why", "outdated", "update", "up",
                      "upgrade", "create", "init", "ls", "list", "search", "audit", "test", "t", "pack", "link", "config", "run",
                      "run-script", "version", "root", "prefix", "bin", "cache", "dedupe", "prune", "help", "tool", "pip", "sync",
                      "lock", "venv"}
     HELD_VERBS = {"deploy", "apply", "destroy", "promote", "rollback", "push", "undeploy", "redeploy", "teardown"}
+    # tool -> the words that make it change something remote or public
+    HELD_TOOLS = {
+        "mvn": {"deploy", "release:perform"}, "gem": {"push", "yank"}, "cargo": {"release", "yank", "owner"},
+        "semantic-release": None, "release-it": None, "np": None, "gh-pages": None, "goreleaser": {"release"},
+        "helmfile": {"sync", "apply", "destroy"}, "skaffold": {"run", "deploy", "delete"}, "azd": {"up", "down", "deploy"},
+        "func": {"publish"}, "eksctl": {"create", "delete", "upgrade", "scale"}, "kamal": {"setup", "redeploy", "remove"},
+        "rclone": {"sync", "copy", "move", "delete", "purge", "copyto", "moveto"}, "s3cmd": {"sync", "put", "del", "rm", "mv"},
+        "s5cmd": {"sync", "cp", "rm", "mv"}, "act": set(), "npm": {"deprecate", "dist-tag", "owner", "access", "token"},
+    }
+    DATA_WORD = re.compile(r"(?<![a-z])(?:migrat\w*|seed\w*|drop|upgrade|downgrade|push|deploy|execute|reset|rollback)(?![a-z])", re.I)
+    PROD_ENV = re.compile(r"(?:RAILS|NODE|APP|RACK|FLASK|DJANGO|MIX)_ENV=(?:prod|live)\w*", re.I)
 
     def review_unknown(self):
         """A program the gate does not know: when its words hold another command (setsid, flock, `yarn vercel`, `dotenv --`,
         `script -c "..."`), that command is judged; when its own verb changes something remote, it needs a proof."""
         gate, name, args = self.gate, self.name, self.args
+        if name in self.HELD_TOOLS:
+            words = self.HELD_TOOLS[name]
+            hit = words is None or bool((words | self.HELD_VERBS) & set(gate.positionals(args)[:3])) and "--dry-run" not in args
+            if hit and not (name == "npm" and gate.positionals(args)[1:2] == ["ls"]):
+                return self.listed_command(f"this `{name}` command publishes or changes something remote")
+            if words is not None and name not in ("npm", "cargo"):
+                return None
+        if name in ("gradle", "gradlew") and any(re.search(r"publish|deploy|upload(?!ed)", a, re.I) for a in args):
+            return self.listed_command("this gradle task publishes or deploys")
         if name in self.PLAIN or gate.PYTHON.fullmatch(name) and "-m" not in args:
             return None
-        first = (gate.positionals(args)[:1] or [""])[0]
-        if name in ("npm", "pnpm", "yarn", "bun", "uv", "poetry") and first in self.PACKAGE_VERBS:
+        first, second = (gate.positionals(args) + ["", ""])[:2]
+        if name in ("npm", "pnpm", "yarn", "bun", "uv", "poetry") and first in self.PACKAGE_VERBS and not (
+                first in ("run", "tool") and any(self.known_tool(a) for a in args)):
             return None
-        known = CLOUD | {"git", "gh", "terraform", "tofu", "docker", "ssh", "rm", "kubectl"} | gate.SHELLS
+        known = self.known_tools()
         for i, word in enumerate(args):
             inner = None
-            if gate.NO_WAIT_ALIASES.get(gate.command_name(word), gate.command_name(word)) in known and i + 1 < len(args):
+            if self.known_tool(word) and i + 1 < len(args):
                 inner = gate.check_words(args[i:], [], False, [], self.inner_context(), gate.MAX_DEPTH - 1)
             elif re.search(r"\s", word) and re.search(r"\b(?:%s)\s" % "|".join(map(re.escape, sorted(known))), word):
                 inner = gate.scan(word, self.inner_context(), gate.MAX_DEPTH - 1)
@@ -548,6 +592,29 @@ class Review:
         if any(p in self.HELD_VERBS for p in gate.positionals(args)[:3]) and "--dry-run" not in args:
             return self.listed_command(f"the gate does not know `{name}`, and the command says it changes something remote")
         return None
+
+    def known_tools(self):
+        return CLOUD | {"git", "gh", "terraform", "tofu", "docker", "ssh", "rm", "kubectl"} | self.gate.SHELLS
+
+    def known_tool(self, word):
+        name = self.gate.command_name(word)
+        return self.gate.NO_WAIT_ALIASES.get(name, name) in self.known_tools()
+
+    def review_data_target(self):
+        """A migration tool or script that this command points at a production database or environment."""
+        env = {a.partition("=")[0]: a.partition("=")[2] for a in self.assigns}
+        remote = any(self.gate.DB_URI.match(v) and not all(self.gate.is_local_host(h) for h in self.gate.uri_hosts(v))
+                     for v in env.values())
+        risky = any(self.DATA_WORD.search(a) for a in self.args)
+        if remote and self.name not in self.PLAIN or risky and any(self.PROD_ENV.fullmatch(a) for a in self.assigns):
+            return "production", "it points at a database or environment the gate counts as production"
+        return None
+
+    def database_is_local(self):
+        """True when this command itself names a local database for a migration tool."""
+        urls = [a.partition("=")[2] for a in self.assigns if a.startswith("DATABASE_URL=")]
+        return bool(urls) and all(self.gate.DB_URI.match(u) and all(self.gate.is_local_host(h) for h in self.gate.uri_hosts(u))
+                                  for u in urls)
 
     def inner_context(self):
         return self.cwd, "", self.state
@@ -561,8 +628,8 @@ class Review:
     GLOBAL_OK = {"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--version", "--help", "-h", "-p",
                  "--paginate", "--bare", "--no-replace-objects"}
     SAFE_OVERRIDE = re.compile(r"(?:user\.(?:name|email)|(?:commit|tag)\.gpgsign|color\.[\w.]+|core\.(?:quotepath|hookspath|autocrlf"
-                               r"|longpaths)|advice\.\w+|init\.defaultbranch|pull\.(?:rebase|ff)|gc\.auto|protocol\.version)=.*",
-                               re.I | re.S)
+                               r"|longpaths)|advice\.\w+|init\.defaultbranch|pull\.(?:rebase|ff)|gc\.auto|protocol\.version)=.*"
+                               r"|(?:core|sequence)\.editor=(?:true|:)|core\.pager=(?:cat)?", re.I | re.S)
     # git accepts any unambiguous prefix of a long option, so for commands that can lose or publish work every long option
     # must be on this list, in full
     LONG = {sub: set(text.split()) for sub, text in {
@@ -619,7 +686,9 @@ class Review:
         if i >= len(args):
             return None
         sub, rest, flags = args[i], args[i + 1:], self.gate.short_flags(args[i + 1:])
-        plain_env = not any(a.startswith("GIT_") for a in self.assigns)
+        harmless = re.compile(r"GIT_(?:SEQUENCE_)?EDITOR=(?:true|:)|GIT_PAGER=(?:cat|)|GIT_TERMINAL_PROMPT=\d"
+                              r"|GIT_(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL|DATE)=.*", re.S)
+        plain_env = all(harmless.fullmatch(a) for a in self.assigns if a.startswith("GIT_"))
         if odd or not plain_env:
             return "rewrite", f"drop the global git options and GIT_* values: `git {' '.join(args[i:])}`"[:400]
         if sub not in self.KNOWN_SUBS:
@@ -630,7 +699,7 @@ class Review:
         if self.runs_other(sub, rest, flags):
             return "rewrite", "git would run another command here: run that command directly, in its own Bash call"
         if sub in ("fetch", "pull"):
-            return self.review_fetch(rest)
+            return self.review_fetch(rest, flags, repo)
         if sub == "symbolic-ref" and len(self.gate.positionals(rest, {"-m"})) + ("-d" in rest or "--delete" in rest) > 1 \
                 or sub in ("read-tree", "update-index") and any(a in ("-u", "--reset", "-m") for a in rest):
             return "irreversible", "it rewrites git's own records, which the checks here rely on"
@@ -644,7 +713,9 @@ class Review:
             return self.freed() if safe else ("irreversible", "it changes git settings the production check relies on")
         if sub == "reflog" and rest[:1] in (["expire"], ["delete"]):
             return "irreversible", "it deletes the only way back to lost commits"
-        if self.discards(sub, rest, flags):
+        if sub == "worktree" and rest[:1] == ["add"] and "B" in flags:
+            return self.unpushed_branches(self.gate.option_values(rest, ("-B",)), repo)
+        if self.discards(sub, rest, flags, repo):
             if not self.alone():
                 return self.not_alone()
             held = self.review_discard(sub, rest, flags, repo)
@@ -673,15 +744,17 @@ class Review:
                 or any(a.startswith(("--upload-pack", "--exec", "--extcmd", "--open-files", "--ext-diff", "--textconv"))
                        for a in rest) and sub != "push")
 
-    def review_fetch(self, rest):
+    def review_fetch(self, rest, flags, repo):
         """Fetch and pull go, except into the remote-tracking refs by hand: those say what counts as pushed."""
         pos = self.gate.positionals(rest, {"-j", "--jobs", "--depth", "--deepen", "--filter", "-s", "-X"})
         if pos[:1] == ["."] or any(re.match(r"\+?[^:]*:(?:refs/)?remotes/", p) for p in pos[1:]) \
                 or any(p.startswith(("/", "./", "../", "file:", "ext:")) for p in pos[:1]):
             return "irreversible", "it writes git's record of what is on GitHub by hand. Use `git fetch origin`"
-        return None
+        force = "--force" in rest or "f" in flags
+        over = [p.rpartition(":")[2].removeprefix("refs/heads/") for p in pos[1:] if ":" in p and (force or p.startswith("+"))]
+        return self.unpushed_branches(over, repo)
 
-    def discards(self, sub, rest, flags):
+    def discards(self, sub, rest, flags, repo):
         """True for a local command that can throw work away."""
         force = "--force" in rest or "f" in flags
         return ((sub == "reset" and {"--hard", "--merge"} & set(rest)) or (sub == "clean" and force)
@@ -690,16 +763,21 @@ class Review:
                 or (sub == "worktree" and rest[:1] == ["remove"]) or (sub == "rm" and force)
                 or (sub in ("checkout", "switch") and (force or "--discard-changes" in rest or flags & {"B", "C"}
                                                        or "--force-create" in rest))
-                or (sub in ("checkout", "restore") and bool(self.broad_paths(sub, rest))
+                or (sub in ("checkout", "restore") and bool(self.lost_paths(sub, rest, repo))
                     and not (("--staged" in rest or "S" in flags) and not ("--worktree" in rest or "W" in flags))))
 
-    def broad_paths(self, sub, rest):
-        """The paths of a checkout or restore that are more than one plain file: a folder, `.`, magic or a wildcard."""
+    def lost_paths(self, sub, rest, repo):
+        """The paths of a checkout or restore that hold edits git has no copy of, or that cannot be told: magic, a wildcard,
+        or a path after a cd."""
         paths = rest[rest.index("--") + 1:] if "--" in rest else self.gate.positionals(rest, {"-s", "--source"})
-        if sub == "checkout" and "--" not in rest:
+        if sub == "checkout" and "--" not in rest:  # a word that is no commit or branch is a path
             paths = [p for p in paths if p in self.gate.WHOLE_TREE or p.startswith(":") or (
-                os.path.isdir(os.path.join(self.cwd, p)) and self.git("rev-parse", "--verify", "--quiet", p) is None)]
-        return [p for p in paths if p.startswith(":") or re.search(r"[*?\[]", p) or os.path.isdir(os.path.join(self.cwd, p))]
+                os.path.lexists(os.path.join(repo, p)) and self.git("rev-parse", "--verify", "--quiet", p, repo=repo) is None)]
+        if not paths:
+            return []
+        if re.search(r"\b(?:cd|pushd)\b", self.state.get("text", "")):
+            return paths
+        return [p for p in paths if self.git("status", "--porcelain", "--untracked-files=no", "--", p, repo=repo) != ""]
 
     def review_discard(self, sub, rest, flags, repo):
         if sub == "stash":
@@ -728,6 +806,8 @@ class Review:
             return self.unsaved(tree)
         if sub == "reset" and [a for a in names if a != "HEAD"]:
             return self.unsaved(repo)  # another commit: this one and files in its way could be lost
+        if sub in ("checkout", "restore") and not (flags & {"f"} or "--force" in rest):
+            return ("save", "it discards changes that are not committed") if self.lost_paths(sub, rest, repo) else None
         return None if self.git("status", "--porcelain", "--untracked-files=no", repo=repo) == "" \
             else ("save", "it discards changes that are not committed")
 
@@ -1105,24 +1185,53 @@ class Review:
             return self.listed_command("it pushes an image to a registry a deploy may read")
         env = self.gate.effective_env(self.assigns)
         hosts = self.gate.option_values(self.args, ("-H", "--host")) + [env.get("DOCKER_HOST", "")]
-        run = next((k for k, a in enumerate(self.args) if a in ("run", "exec")), None)
-        if run is not None:  # `docker run <image> gcloud ...`: judge a known tool in the container's command
-            known = CLOUD | {"git", "gh", "terraform", "tofu", "ssh"}
-            at = next((k for k in range(run + 1, len(self.args)) if self.gate.command_name(self.args[k]) in known
-                       and not self.args[k - 1].startswith("-")), None)
-            if at is not None:
-                inner = self.gate.check_words(self.args[at:], [], False, [], self.inner_context(), self.gate.MAX_DEPTH - 1)
-                if inner:
-                    return (inner[0][0], inner[0][2]) if inner[0][0] in HELD else from_ask(self.gate, inner[0][2], "")
-        if self.gate.positionals(self.args)[:1] in (["stack"], ["swarm"], ["service"]) or (
-                "build" in self.args and any(a.startswith("--push") for a in self.args)):
+        held = self.review_container_command()
+        if held:
+            return held
+        top = self.gate.positionals(self.args, self.gate.DOCKER_ARGS)[:2]
+        if (top[:1] in (["stack"], ["swarm"], ["service"]) and not set(top[1:]) & {"ls", "ps", "logs", "inspect", "services"}) or (
+                "build" in self.args and any(a.startswith("--push") or re.search(r"type=registry|push=true", a)
+                                             for a in self.args)) or top == ["context", "use"]:
             return self.listed_command("it changes a shared registry or a swarm")
         remote = any(h and not h.startswith("unix://") for h in hosts) or env.get("DOCKER_CONTEXT") \
-            or self.gate.option_values(self.args, ("--context",))
+            or self.gate.option_values(self.args, ("--context",)) or "-c" in self.args[:1]
         pos = [p for p in self.gate.positionals(self.args, self.gate.DOCKER_ARGS) if p != "compose"]
         if remote and pos[:1] and not DOCKER_READS & set(pos[:2]) and pos[0] not in ("exec", "context"):
             return "production", "it changes containers on another machine"
         return None
+
+    CONTAINER_VALUES = {"--name", "-e", "--env", "--env-file", "-v", "--volume", "--mount", "-w", "--workdir", "-p", "--publish",
+                        "--network", "--net", "-u", "--user", "--platform", "--entrypoint", "-l", "--label", "-m", "--memory",
+                        "--cpus", "--add-host", "-h", "--hostname", "--restart", "--pull", "--gpus", "--ulimit", "--index"}
+
+    def review_container_command(self):
+        """`docker run <image> <command>`: the image may itself be a known tool (hashicorp/terraform:1.5), else its command
+        is judged like one of this machine."""
+        gate, args = self.gate, self.args
+        run = next((k for k, a in enumerate(args) if a in ("run", "exec")), None)
+        if run is None:
+            return None
+        k = run + 1
+        while k < len(args) and args[k].startswith("-"):
+            k += 2 if args[k] in self.CONTAINER_VALUES else 1
+        image = os.path.basename(args[k]).partition(":")[0].partition("@")[0] if k < len(args) else ""
+        tool = gate.NO_WAIT_ALIASES.get(image, image)
+        inner = args[k + 1:]
+        words = [tool, *inner] if tool in CLOUD | {"terraform", "tofu", "gh"} else inner
+        if words and words[0] == image and words[1:2] == [tool]:
+            words = words[1:]
+        while words and words[0].startswith("-"):
+            words = words[1:]
+        found = gate.check_words(words, [], False, [], self.inner_context(), gate.MAX_DEPTH - 1) if words else []
+        # the container has its own files: only what reaches outside it counts
+        found = [f for f in found if gate.command_name(f[1].split()[0] if f[1].split() else "") not in ("rm", "git", "find")]
+        return self.first_held(found)
+
+    def first_held(self, found):
+        if not found:
+            return None
+        kind, _, text = found[0]
+        return (kind, text) if kind in HELD else from_ask(self.gate, text, self.state.get("text", ""))
 
     def review_terraform(self):
         pos = self.gate.positionals(self.args[2:] if self.args[:1] == ["-chdir"] else self.args)
@@ -1144,6 +1253,8 @@ class Review:
             if not inner:
                 return None
             return (inner[0][0], inner[0][2]) if inner[0][0] in HELD else from_ask(self.gate, inner[0][2], "")
+        if cloud_local(self.name, self.args, self.gate):
+            return None
         if cloud_read(self.name, self.args, self.gate) and not self.legacy():
             return None
         return self.listed_command(f"the gate cannot prove that this `{self.name}` command stays off production")
@@ -1200,9 +1311,13 @@ class Review:
             words, name, script = rest, os.path.basename(rest[0]), True
         if not script and name not in RUNNERS:
             return None
-        target = name if script else " ".join(w for w in words[1:3] if not w.startswith("-") and "=" not in w)
+        flags = {"-w", "--workspace", "--prefix", "--cwd", "-C", "--dir", "--filter", "-F", "-f", "--file", "-j"}
+        tasks = self.gate.positionals(words[1:words.index("--")] if "--" in words else words[1:], flags)
+        target = name if script else " ".join(w for w in tasks if "=" not in w)
         text = " ".join([name, *(w.rpartition("=")[2] for w in words[1:])])
-        if PROD_WORD.search(target) and not HARMLESS_WORD.search(target):
+        if HARMLESS_WORD.search(target) and not re.search(r"(?<![a-z])prod(?:uction)?(?![a-z]).*deploy|deploy.*prod", text, re.I):
+            return None
+        if PROD_WORD.search(target) and not DEV_WORD.search(target) and "reload" not in target:
             return self.listed_command("its name says production")
         if not DEPLOY_WORD.search(target) or (DEV_WORD.search(text) and not PROD_WORD.search(text)):
             return None
@@ -1234,10 +1349,11 @@ MCP_GIT_HELD = {"merge", "push", "contents", "file", "files", "workflow", "run",
                 "secret", "release", "auto", "delete", "ref", "refs", "tag", "deployment", "project", "protection"}
 MCP_READ = {"get", "list", "search", "read", "fetch", "find", "describe", "view", "download"}
 MCP_PRODUCTION = {"deploy", "redeploy", "deployment", "promote", "rollback", "migration", "migrate", "restore", "pause", "apply",
-                  "publish", "merge", "push", "exec", "scale", "reset", "restart"}
+                  "publish", "merge", "push", "exec", "scale", "reset", "restart", "reboot", "terminate", "drop"}
 MCP_OUTSIDE = {"send", "reply", "forward", "delete", "trash", "share", "invite", "pay", "charge", "refund", "transfer",
-               "purchase", "post", "remove", "respond"}
-MCP_COMMAND_KEYS = ("command", "cmd", "script", "cli_command")
+               "purchase", "post", "remove", "respond", "cancel"}
+MCP_COMMAND_KEYS = ("command", "cmd", "script", "cli_command", "args")
+SQL_START = "select|insert|update|delete|drop|alter|create|truncate|grant|revoke|merge|copy|call|do|with|begin|set|vacuum|/\\*|--"
 MCP_SQL_KEYS = ("sql", "statement", "query")
 
 
@@ -1254,17 +1370,25 @@ def review_mcp(gate, tool, tool_input, cwd):
     first = (re.findall(r"[A-Za-z]+?(?=[A-Z_-]|$)", action) or [""])[0].lower()
     reads = first in MCP_READ or action.endswith(("_read", "_list", "_get"))
     for key in MCP_COMMAND_KEYS:
-        if isinstance(tool_input.get(key), str) and not reads:
-            state = {"env_loaded": False, "remote": False, "text": tool_input[key], "payload": {}, "cache": {},
+        value = tool_input.get(key)
+        if isinstance(value, list):  # {"command": "gcloud", "args": [...]}, or run_gcloud_command {"args": [...]}
+            value = shlex.join(map(str, value))
+        if isinstance(value, str) and key != "args" and isinstance(tool_input.get("args"), list):
+            value += " " + shlex.join(map(str, tool_input["args"]))
+        if isinstance(value, str) and key == "args":
+            tool_name = next((w for w in re.split(r"[_-]", action) if w in CLOUD | {"terraform", "git", "gh"}), "")
+            value = f"{tool_name} {value}" if tool_name and not value.startswith(tool_name) else value
+        if isinstance(value, str) and not reads:
+            state = {"env_loaded": False, "remote": False, "text": value, "payload": {}, "cache": {},
                      "no_wait": approvals.no_wait_facts(cwd), "roots": [str(r) for r in gate.factory_roots(cwd)]}
-            found = gate.scan(tool_input[key], (cwd, "", state))
+            found = gate.scan(value, (cwd, "", state))
             if found:
-                return (found[0][0], found[0][2]) if found[0][0] in HELD else from_ask(gate, found[0][2], tool_input[key])
-    if words & {"sql", "query", "statement"}:
-        text = next((tool_input[k] for k in MCP_SQL_KEYS if isinstance(tool_input.get(k), str)), "")
+                return (found[0][0], found[0][2]) if found[0][0] in HELD else from_ask(gate, found[0][2], value)
+    text = next((tool_input[k] for k in MCP_SQL_KEYS if isinstance(tool_input.get(k), str)), "")
+    if words & {"sql", "statement"} or (words & {"query", "execute"} and re.match(r"\s*(?:%s)\b" % SQL_START, text, re.I)):
         reads_only = gate.sql_read_only(text)
         return None if reads_only or (not text and reads) else ("production", "it can change data on a live service")
-    if "git" in server.lower() or "bitbucket" in server.lower():
+    if re.search(r"github|gitlab|gitea|bitbucket", server, re.I):
         owner = tool_input.get("owner")
         if reads:
             return None
@@ -1279,7 +1403,8 @@ def review_mcp(gate, tool, tool_input, cwd):
         return "production", "it can change a live service"
     if words & MCP_OUTSIDE:
         return "irreversible", "it sends a message, shares or deletes something outside the project"
-    if first == "call" and "aws" in words:
+    if (first == "call" and "aws" in words) or ("mongo" in server.lower() and first in ("update", "insert", "rename")) \
+            or ("terraform" in server.lower() and "run" in words):
         return "production", "it can change a live service"
     return None
 
@@ -1309,7 +1434,7 @@ def from_ask(gate, why, command):
 
 TEXT_LIMIT = 2000  # what the scrub and the link search read: their patterns are too slow for a huge command
 VALUE_COMMANDS = re.compile(  # these carry a value that may be a secret: only the program, the verb and the name are kept
-    r"\b(?:secrets?\s+(?:set|put|import)|variable\s+set|config:set|env\s+add|env:set|config\s+set|docker\s+login)\b")
+    r"\b(?:secrets?\s+(?:set|put|import|create|versions\s+add)|secrets?:set|variables?\s+(?:set|--set)|configure\s+set|config:set|env\s+add|env:set|config\s+set|docker\s+login)\b")
 SECRET_WORD = r"(?:pass(?:word|wd|phrase)?|pwd|token|secret|api-?_?key|access-?_?key|(?<!-)auth|credentials?|private-?_?key|sig|signature)"
 SCRUBS = tuple((re.compile(pattern, re.I | re.S), new) for pattern, new in (
     (r"(://[^/\s:@]*:)[^@\s/]+@", r"\1[hidden]@"), (r"(https?://hooks\.[^/\s]+/)[^\s'\"]+", r"\1[hidden]"),
@@ -1317,6 +1442,9 @@ SCRUBS = tuple((re.compile(pattern, re.I | re.S), new) for pattern, new in (
     (r"(\bcurl\b.{0,400}?\s(?:-(?-i:u|b)|--user|--cookie)[ =]?)(?:'[^']*'|\"[^\"]*\"|\S+)", r"\1[hidden]"),
     (r"([\"']?[\w.-]{0,40}" + SECRET_WORD + r"[\w.-]{0,20}[\"']?\s?[=:]\s?)(?:'[^']*'|\"[^\"]*\"|[^\s&'\"}]+)", r"\1[hidden]"),
     (r"((?<![\w-])--?[\w-]{0,30}" + SECRET_WORD + r"[\w-]{0,20}[ =])(?!-)(?:'[^']*'|\"[^\"]*\"|\S+)", r"\1[hidden]"),
+    (r"(--(?:set|set-env-vars|update-env-vars|set-secrets|otp)[ =]|\bsshpass\s+-p\s?|\bpsql\b.{0,200}?\s-W\s?)"
+     r"(?:'[^']*'|\"[^\"]*\"|\S+)", r"\1[hidden]"),
+    (r"((?:^|[;&|]\s*|\bexport\s+|\[hidden\]\s+)\w{1,60}=)(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)", r"\1[hidden]"),
     (r"(--from-literal[ =]\S+?=|--secret-string[ =])(?:'[^']*'|\"[^\"]*\"|\S+)", r"\1[hidden]"),
     (r"(\b(?:mysql|mariadb|mysqladmin|twine|redis-cli)\b.{0,200}?\s-[pa]\s?)(?:'[^']*'|\"[^\"]*\"|\S+)", r"\1[hidden]"),
 ))

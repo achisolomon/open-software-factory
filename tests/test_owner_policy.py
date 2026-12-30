@@ -1,6 +1,7 @@
 """Tests for `Approvals: no-wait` (owner_policy.py) beyond the approval matrix: opting in, work that would be lost, who may
 deploy, tags that deploy, MCP tools, questions, the owner inbox, and faults. Nothing real runs (see test_approvals_hook.py)."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -40,6 +41,12 @@ class NoWaitFixture(tah.ProjectFixture):
     def gate(self, command, **kwargs):
         """("go" | "ask" | class, reason) of gate.py for one Bash command."""
         return self.verdict(self.run_hook("gate.py", command, session_id="s1", **kwargs))
+
+    def gate_all(self, lines):
+        """[(command, gate(command))] for one command per line, a few at a time."""
+        commands = [line.strip() for line in lines.splitlines() if line.strip()]
+        with ThreadPoolExecutor(os.cpu_count() or 2) as pool:
+            return list(zip(commands, pool.map(self.gate, commands)))
 
     def verdict(self, done):
         decision = tah.decision_of(done)
@@ -147,6 +154,24 @@ class SaveFirstTests(NoWaitFixture):
         self.assert_gate("git reset --hard HEAD~1", "go", cwd=tree)
         self.commit(tree)
         self.assert_gate("git reset --hard HEAD~1", "save", cwd=tree)
+
+    def test_edits_in_a_subfolder_and_a_forced_fetch(self):
+        (self.project / "docs/factory/status.md").write_text("changed\n")
+        try:
+            for command in ("git checkout -- docs/factory", "git -C docs checkout -- factory", "git -C docs restore factory",
+                            "git checkout docs/factory/status.md", "git restore infra docs/factory/status.md",
+                            "git checkout origin/main -- docs/factory/status.md"):
+                with self.subTest(command=command):
+                    self.assert_gate(command, "save")
+            self.assert_gate("git checkout -- infra", "go")
+        finally:
+            self.git("checkout", "--", "docs/factory")
+        tree = self.worktree()
+        self.commit(tree)
+        for command in (f"git fetch origin +main:{tree.name}", f"git fetch -f origin main:{tree.name}",
+                        f"git worktree add -B {tree.name} ../o main", f"git branch -f {tree.name} main"):
+            with self.subTest(command=command):
+                self.assert_gate(command, "save")
 
     def test_clean_goes_only_when_it_deletes_nothing(self):
         self.assert_gate("git clean -fd", "go")
@@ -401,12 +426,55 @@ class BypassTests(NoWaitFixture):
         trap 'git push origin production' EXIT
         echo 'firebase deploy' | bash /dev/stdin
         source /dev/stdin <<< 'firebase deploy'
+        npm run -w web deploy
+        npm run --prefix web deploy
+        npm run --silent deploy
+        npm run -s deploy:prod
+        pnpm --filter=web run deploy
+        bun run --cwd web deploy
+        docker compose run --rm web npm run deploy
+        docker run --rm hashicorp/terraform destroy
+        docker run hashicorp/terraform:1.5 destroy
+        docker run -v a:b bitnami/kubectl:latest delete ns prod
+        docker run --rm -it amazon/aws-cli s3 rm s3://b/x
+        docker buildx build -o type=registry .
+        docker buildx build --output type=image,push=true .
+        docker -c prod compose up -d
+        docker context use prod
+        DATABASE_URL=postgres://u:p@prod.example.com/x alembic upgrade head
+        DATABASE_URL=postgres://u:p@prod.example.com/x python manage.py migrate
+        DATABASE_URL=postgres://u:p@prod.example.com/x npx prisma db execute --file x.sql
+        RAILS_ENV=production bundle exec rails db:migrate
+        NODE_ENV=production npm run migrate
+        mvn clean deploy
+        ./gradlew :app:publishReleaseBundle
+        npx semantic-release
+        npx gh-pages -d dist
+        npx eas-cli submit
+        goreleaser release
+        gem push x
+        npm dist-tag add a b
+        npm deprecate a b
+        make tf-apply
+        helmfile sync
+        skaffold run
+        azd up
+        eksctl delete cluster x
+        rclone sync dist r2:bucket
+        s3cmd sync a s3://b
+        scp -r dist user@host:/var/www -P 22
+        cat *.env
+        column .env
+        yarn run firebase deploy
+        gcloud scheduler jobs run list
+        cd web && git checkout -- src
+        cd web && git restore src
         """
 
     def test_every_finding_of_the_security_review_is_held(self):
-        for command in filter(None, map(str.strip, self.REVIEWED.splitlines())):
+        for command, (found, _) in self.gate_all(self.REVIEWED):
             with self.subTest(command=command):
-                self.assertNotIn(self.gate(command)[0], ("go", "ask"))
+                self.assertNotIn(found, ("go", "ask"))
 
     ROUTINE = r"""
         git push origin HEAD
@@ -441,14 +509,39 @@ class BypassTests(NoWaitFixture):
         git ls-files | xargs git add
         git fetch origin pull/12/head:pr-12
         git checkout -B scratch
+        GIT_EDITOR=true git rebase --continue
+        git -c core.editor=true rebase --continue
+        GIT_PAGER=cat git log
+        jq '.env' vercel.json
+        yq '.jobs.build.env' ci.yml
+        grep -rn "process.env" src
+        cat docker/.env.local.example
+        curl -s -X POST "http://localhost:$PORT/api" -d x
+        wrangler deploy --dry-run
+        kubectl apply --dry-run=client -f x.yaml
+        vercel build --prod
+        netlify dev -p 8888
+        docker service ls
+        ssh web1 "docker ps"
+        npm run dev:live
+        node scripts/live-reload.js
+        npm run deploy:check
+        bash scripts/check-deploy.sh
+        mvn test
+        ./gradlew build
+        cargo test
+        npm run -w web build
+        docker compose run --rm web npm test
+        DATABASE_URL=postgres://localhost/x npx prisma migrate deploy
+        NODE_ENV=production npm run build
         """
 
     def test_routine_commands_go(self):
         self.git("checkout", "-q", "-B", "feature/x")
         self.addCleanup(self.git, "checkout", "-q", "-f", "main")
-        for command in filter(None, map(str.strip, self.ROUTINE.splitlines())):
+        for command, (found, reason) in self.gate_all(self.ROUTINE):
             with self.subTest(command=command):
-                self.assert_gate(command, "go")
+                self.assertEqual(found, "go", reason)
 
     def test_the_session_cannot_take_a_prod_target_off_its_own_list(self):
         edited = self.facts_text("branch:production", NW_NONPROD, "no-wait")
@@ -534,6 +627,13 @@ class BypassTests(NoWaitFixture):
                  "mcp__gitlab__merge_merge_request": ({}, "rewrite"), "mcp__supabase__merge_branch": ({}, "production"),
                  "mcp__postgres__query": ({"query": "drop table x"}, "production"),
                  "mcp__postgres__query ": ({"query": "select 1"}, "go"), "mcp__aws__call_aws": ({}, "production"),
+                 "mcp__digitalocean__droplet-reboot": ({}, "production"),
+                 "mcp__gcloud__run_gcloud_command": ({"args": ["run", "deploy"]}, "production"),
+                 "mcp__shell__run": ({"command": ["firebase", "deploy"]}, "production"),
+                 "mcp__stripe__cancel_subscription": ({}, "irreversible"),
+                 "mcp__mongodb__drop-collection": ({}, "production"), "mcp__mongodb__update-many": ({}, "production"),
+                 "mcp__context7__query-docs": ({"query": "how to use react"}, "go"),
+                 "mcp__grafana__query_prometheus": ({"query": "up"}, "go"),
                  "mcp__shell__run_command": ({"command": "firebase deploy"}, "production"),
                  "mcp__shell__run_command ": ({"command": "ls"}, "go"), "mcp__kubernetes__exec_in_pod": ({}, "production")}
         for tool, (tool_input, expected) in cases.items():
@@ -582,6 +682,11 @@ class InboxTests(NoWaitFixture):
                         f"curl -d x https://hooks.slack.com/services/{SECRET[4:]}", f"mysql -h db1 -p{SECRET[4:]} -e 'DROP TABLE a'",
                         f"redis-cli -h db1 -a {SECRET[4:]} FLUSHALL", f"terraform destroy -var db_password={SECRET[4:]}",
                         f"aws secretsmanager create-secret --secret-string {SECRET[4:]}", f"echo {SECRET[4:]} | gh secret set X",
+                        f"railway variables --set X={SECRET[4:]}", f"gcloud run deploy x --set-env-vars DBKEY={SECRET[4:]}",
+                        f"sshpass -p {SECRET[4:]} ssh prod reboot", f"npm publish --otp={SECRET[4:]}",
+                        f"echo {SECRET[4:]} | firebase functions:secrets:set X", f"export pw={SECRET[4:]}; vercel --prod",
+                        f"echo {SECRET[4:]} | gcloud secrets create x --data-file=-",
+                        f"aws configure set aws_secret_access_key {SECRET[4:]}",
                         f"gh secret set X <<< {SECRET[4:]}", f"MYSQL_PWD={SECRET[4:]} mysql -h db1 -e 'DROP TABLE a'",
                         f"psql postgres://u:{SECRET[4:]}@db.example.com/x -c 'DELETE FROM a'"):
             with self.subTest(command=command[:20]):

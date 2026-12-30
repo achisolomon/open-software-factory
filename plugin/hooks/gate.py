@@ -141,7 +141,7 @@ WRAPPERS = {
     "while": set(), "until": set(), "watch": {"-n", "--interval"},
 }
 CLI_ALIASES = {"netlify-cli": "netlify", "firebase-tools": "firebase", "flyctl": "fly"}
-NO_WAIT_ALIASES = {"awscli": "aws", "ntl": "netlify", "hub": "gh"}
+NO_WAIT_ALIASES = {"awscli": "aws", "aws-cli": "aws", "ntl": "netlify", "hub": "gh", "eas-cli": "eas"}
 TWO_WORD_WRAPPERS = {("npm", "exec"), ("pnpm", "exec"), ("pnpm", "dlx"), ("yarn", "dlx"), ("yarn", "exec"),
                      ("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("bundle", "exec")}
 TWO_WORD_ARGS = {"-p", "--package", "-c", "--call", "-w", "--workspace", "--with", "--from"}
