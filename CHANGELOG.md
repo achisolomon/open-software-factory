@@ -2,7 +2,7 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
-## Unreleased
+## 0.15.0 (2026-12-30)
 
 Sessions that never wait for you, except on production.
 
@@ -11,6 +11,7 @@ Sessions that never wait for you, except on production.
 - **`Approvals: no-wait`.** The gate never asks. It lets routine and proven non-prod work go and denies the rest with what to do instead. Production commands land in the owner inbox with the exact command and link, and the session carries on.
 - **Questions.** Under it only a `[prod]` question reaches you; the Team Lead decides the rest and logs it in `decisions.md`.
 - **Owner inbox.** `owner-inbox list` shows the command, reason and link of a held production step, and `owner-inbox skipped` lists irreversible commands that were denied.
+- **Limits.** The gate reads commands, not what a script does when it runs, so use `no-wait` only where the session cannot reach production another way ([TRUST.md](docs/TRUST.md)). Your own ask rules and auto mode can still ask or block.
 
 ## 0.14.4 (2026-12-28)
 
