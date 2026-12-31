@@ -2,7 +2,7 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
-## Unreleased
+## 0.16.0 (2026-12-31)
 
 Epics run as GitHub parent issues, also from a Claude cloud session.
 
