@@ -2,7 +2,7 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
-## Unreleased
+## 0.15.1 (2026-12-31)
 
 The approvals gate works in Claude cloud sessions.
 
