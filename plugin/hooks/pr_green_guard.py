@@ -2,8 +2,9 @@
 
 If a question (text, header, option labels or descriptions) names a PR (`PR 123`, `PR #123`, a github pull URL, or
 `#123` in text that also says "PR" or "pull request") next to a merge, release or approve word, run
-`gh pr checks [--repo o/r] -- <n>` for at most MAX_PRS PRs. Any fail or pending check denies the question. Any problem
-with gh (missing, slow, error) passes: we never block on our own failure.
+`gh pr checks [--repo o/r] -- <n>` for at most MAX_PRS PRs, or read the same checks through GitHub's REST API where
+gh pr is refused (a Claude cloud session). Any fail or pending check denies the question. Any problem with gh (missing,
+slow, error) passes: we never block on our own failure.
 """
 
 import json
@@ -12,7 +13,9 @@ import re
 import subprocess
 import sys
 
+import approvals
 from factory_scope import factory_roots
+import gh_rest
 
 GH_TIMEOUT_SECONDS = 8
 MAX_PRS = 2
@@ -49,6 +52,8 @@ def mentioned_prs(questions):
 
 def not_green(repo, number, cwd):
     """Names of failing or pending checks; empty when green or when gh cannot tell us."""
+    if gh_rest.cloud():
+        return rest_not_green(repo, number, cwd)
     repo_args = ["--repo", repo] if repo else []
     try:
         result = subprocess.run(
@@ -56,11 +61,24 @@ def not_green(repo, number, cwd):
             capture_output=True, text=True, timeout=GH_TIMEOUT_SECONDS, cwd=cwd)
         # gh exits 8 while checks are pending; its JSON is still on stdout.
         checks = json.loads(result.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except ValueError:
+        return rest_not_green(repo, number, cwd)
+    except (OSError, subprocess.SubprocessError):
         return []
     if not isinstance(checks, list):
         return []
     return [str(c.get("name")) for c in checks if isinstance(c, dict) and c.get("bucket") in RED_BUCKETS]
+
+
+def rest_not_green(repo, number, cwd):
+    """not_green() through REST. gh fills in {owner}/{repo} from the checkout in cwd."""
+    slug, deadline = repo or "{owner}/{repo}", approvals.Deadline(GH_TIMEOUT_SECONDS)
+    try:
+        view = approvals.read_pull(slug, number, "gh", cwd, os.environ, deadline)
+        checks = approvals.read_checks(slug, view["headRefOid"], "gh", cwd, os.environ, deadline)
+    except Exception:  # noqa: BLE001 - fail open
+        return []
+    return [str(c["name"]) for c in checks if not approvals.check_passed(c)]
 
 
 def main():

@@ -2,6 +2,21 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## Unreleased
+
+The approvals gate works in Claude cloud sessions.
+
+**What to do:** nothing is required. With `Approvals: all`, a missing line or unreadable facts the REST forms still ask as before.
+
+- **REST forms of the gh commands.** GitHub refuses GraphQL in a cloud session, so `gh pr`, `gh issue` and `gh label` fail there and only `gh api repos/...` works. Under `prod-only` and `no-wait` the gate now reads the REST forms that open, edit, merge or update a PR, mark it ready or draft, resolve a review thread, create or edit a label, rerun failed jobs and dispatch a workflow, and gives each the verdict of its gh command. A merge needs the same proof as `gh pr merge`, with the head commit in `-f sha=`, and GitHub must call the PR mergeable. Resolving a thread still asks under `prod-only`, as its GraphQL form does.
+- **What stays held.** `ccr/auto_merge` (it merges later, with no proof), `--input`, a target read from a file, a field given twice, another repo or host, and an encoded or placeholder path.
+- **Proofs read GitHub through REST only,** also on a laptop. A failed or partial read of the PR, its files or its checks proves nothing. The guard on merge questions reads the checks the same way when `gh pr checks` fails.
+- **Reads with a variable.** `gh api "repos/<owner>/<repo>/actions/runs/$ID/jobs"` goes, also in a main-session loop. The path must be in double quotes and start with literal text, and the call may hold only plain commands beside it (`echo`, `jq`, `for`, an assignment and the like); without quotes the message says to add them.
+- **Hints that work.** In a cloud session a "rewrite" message names the REST form of a PR, rerun or dispatch command, and points to `gh api` for the rest.
+- **One rule for agents.** Contract rule 9.18 lists the REST forms; the agent files point to it.
+- **`no-wait` gaps narrowed.** A production database given through `DB_HOST=` and `./deploy.sh --skip=test` are held, and inline code that calls the GitHub API with a common HTTP library is sent back to `gh api`. Unusual variable names and libraries still pass.
+- **A base branch must be a plain name.** `gh pr edit --base refs/heads/<prod>` no longer matches a `branch:*` entry under `no-wait`.
+
 ## 0.15.0 (2026-12-30)
 
 Sessions that never wait for you, except on production.

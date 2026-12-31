@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -25,6 +26,9 @@ def gh_result(checks):
 
 class PrGreenGuardTests(unittest.TestCase):
     def setUp(self):
+        laptop = mock.patch.dict(os.environ, {"CLAUDE_CODE_REMOTE": ""})  # test_gh_rest.py covers the cloud
+        laptop.start()
+        self.addCleanup(laptop.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.project = Path(self.tmp.name)
         (self.project / "docs" / "factory").mkdir(parents=True)

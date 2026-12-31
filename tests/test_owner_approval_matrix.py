@@ -205,7 +205,7 @@ NO_WAIT_ROWS = [
     ("nw-xargs-merge", "echo 12 | xargs gh pr merge", "rewrite", PROD_BASE),
     ("nw-api-merge", "gh api -X PUT repos/acme/app/pulls/12/merge", "rewrite", PROD_BASE),
     ("nw-graphql-merge", GRAPHQL % 'mergePullRequest(input: {pullRequestId: "P"}) { clientMutationId }', "rewrite", {}),
-    ("nw-api-dispatch", "gh api -X POST repos/acme/app/actions/workflows/prod.yml/dispatches -f ref=main", "rewrite", {}),
+    ("nw-api-dispatch", "gh api -X POST repos/acme/app/actions/workflows/prod.yml/dispatches -f ref=main", "production", {}),
     ("nw-curl-merge", "curl -X PUT https://api.github.com/repos/acme/app/pulls/12/merge", "rewrite", {}),
     ("nw-unclosed-quote", "gh pr merge 'oops", "rewrite", {}),
     ("nw-unclosed-plain", "echo 'oops", "rewrite", {}),

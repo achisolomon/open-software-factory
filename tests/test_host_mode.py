@@ -90,7 +90,7 @@ class ContainerModeTests(unittest.TestCase):
     def test_container_quiet_holds_only_defined_reason_constants(self):
         defined = {v for k, v in vars(gate).items() if k.isupper() and isinstance(v, str)}
         self.assertTrue(gate.CONTAINER_QUIET <= defined)
-        self.assertEqual(gate.CONTAINER_QUIET, {gate.UNPARSED})
+        self.assertEqual(gate.CONTAINER_QUIET, {gate.UNPARSED, gate.UNQUOTED})
 
     def test_in_a_container_an_unparsed_plain_command_is_dropped(self):
         self.host("container")
