@@ -2,6 +2,16 @@
 
 What changed in each release of the Software Factory plugin, newest first. Back to the [README](README.md). To update, see [Updating](README.md#updating).
 
+## Unreleased
+
+Epics run as GitHub parent issues, also from a Claude cloud session.
+
+**What to do:** nothing is required. Epics that list their tasks as text get real sub-issues at the Project Manager's next audit.
+
+- **Epics as issues.** Each epic is one issue with its stories and tasks as sub-issues, and "blocked by" links hold the order, so GitHub shows progress and what is next without a board. The Product Manager owns the epic, its order and its acceptance; the Project Manager owns the links and closes the epic once every sub-issue is closed and the epic is accepted.
+- **Status without a board.** GitHub Projects cannot be reached from a cloud session, so the Project Manager shows the state there as one `status:` label.
+- **Fewer asks.** Removing a sub-issue link, a "blocked by" link or one label from an issue through REST no longer asks, in the owner's own repos and under every approval mode. Each is put back with one call. Deleting a comment, a label itself or all labels at once is still held.
+
 ## 0.15.1 (2026-12-31)
 
 The approvals gate works in Claude cloud sessions.

@@ -179,6 +179,28 @@ class RestFixture(NoWaitFixture):
                 self.assertIn(found, expected if isinstance(expected, tuple) else (expected,), f"{command}: {reason}")
 
 
+# (command, verdict): the same under every approval mode, because issue work never asks
+ISSUE_ROWS = [
+    # issue links and labels: each is put back with one call, and `gh issue edit --remove-label` already goes
+    (f"gh api -X POST {R}/issues/12/sub_issues -F sub_issue_id=99", "go"),
+    (f"gh api -X DELETE {R}/issues/12/sub_issue -F sub_issue_id=99", "go"),
+    ("gh api -X DELETE repos/acme/infra/issues/12/sub_issue -F sub_issue_id=99", "go"),
+    (f"gh api -X POST {R}/issues/12/dependencies/blocked_by -F issue_id=99", "go"),
+    (f"gh api -X DELETE {R}/issues/12/dependencies/blocked_by/99", "go"),
+    (f"gh api -X DELETE {R}/issues/12/labels/status:in-progress", "go"),
+    (f"gh api -X DELETE {R}/issues/12/labels", "held"),  # every label at once
+    (f"gh api -X DELETE {R}/issues/12/labels/", "held"),
+    (f"gh api -X DELETE {R}/labels/status:in-progress", "held"),  # the label itself, off every issue
+    (f"gh api -X DELETE {R}/issues/comments/12", "held"),
+    (f"gh api -X DELETE {R}/issues/12/lock", "held"),
+    (f"gh api -X DELETE {R}/issues/12/labels/../../comments/12", "held"),
+    (f"gh api -X DELETE {R}/issues/12/sub_issue/../../../git/refs/heads/dev", "held"),
+    ("gh api -X DELETE repos/evil/app/issues/12/sub_issue -F sub_issue_id=99", "held"),
+    ("gh api -X DELETE repos/evil/app/issues/12/dependencies/blocked_by/99", "held"),
+    ("gh api -X DELETE repos/evil/app/issues/12/labels/x", "held"),
+]
+
+
 class VerdictTests(RestFixture):
     def test_rows_under_no_wait(self):
         for expected in ("go", "held"):
@@ -202,6 +224,14 @@ class VerdictTests(RestFixture):
                       self.facts_text("main is prod", "branch:dev"), self.facts_text("main is prod", "branch:dev", "no-wait")):
             self.write_facts(facts)
             self.assert_all([c for c in commands if not c.startswith("while")], "ask")
+
+    def test_issue_links_and_labels_go_under_every_mode(self):
+        for mode in ("no-wait", "prod-only", "all"):
+            self.write_facts(self.facts_text(NW_PROD, NW_NONPROD, mode) if mode == "no-wait" else
+                             self.facts_text("branch:main", "branch:dev", mode))
+            for expected in ("go", "held"):
+                self.assert_all([c for c, e in ISSUE_ROWS if e == expected],
+                                "go" if expected == "go" else HELD if mode == "no-wait" else "ask")
 
     def test_a_long_command_is_judged_in_time(self):
         self.prod_only()

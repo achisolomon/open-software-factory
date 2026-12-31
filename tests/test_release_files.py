@@ -184,7 +184,7 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assertEqual(
             tools,
             "Read, Grep, Glob, Bash, mcp__github__issue_read, mcp__github__list_issues, "
-            "mcp__github__search_issues, mcp__github__issue_write, mcp__github__add_issue_comment, "
+            "mcp__github__search_issues, mcp__github__issue_write, mcp__github__sub_issue_write, mcp__github__add_issue_comment, "
             "mcp__github__list_label, mcp__github__label_write, mcp__github__projects_get, "
             "mcp__github__projects_list, mcp__github__projects_write",
         )
