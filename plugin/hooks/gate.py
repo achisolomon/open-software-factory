@@ -185,6 +185,8 @@ GH_API_VALUE = {"--method", "--header", "--raw-field", "--field", "--input", "--
 GH_API_BOOL = {"--include", "--paginate", "--slurp", "--silent", "--verbose", "--help"}
 GH_API_BODY = {"--raw-field", "--field", "--input"}  # any of these makes gh send POST unless a method is given
 API_ISSUES = re.compile(r"repos/[^/]+/[^/]+/issues(?:/.*)?", re.S)
+# One link or one label off one issue: put back with one call. Not every label at once, a comment or the label itself.
+API_ISSUE_UNLINK = re.compile(r"repos/[^/]+/[^/]+/issues/\d+/(?:sub_issue|dependencies/blocked_by/\d+|labels/[^/\s]+)")
 API_PLACEHOLDERS = ("{owner}", "{repo}", "{branch}")  # gh fills these in itself; the shell leaves them alone
 CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list"}
 # The only options a reading `git config` may carry; any other option word (a bundle such as -lz, --comment, --value,
@@ -1037,7 +1039,10 @@ def gh_api_repo_rule(endpoint, method, env, cwd, hostname):
 
 
 def issue_api_write(path, method):
-    """True for a POST or PATCH to a repo's issues paths (comments, labels, sub-issues): issue work never asks."""
+    """True for a POST or PATCH to a repo's issues paths (comments, labels, sub-issues), or a DELETE that only takes a
+    sub-issue link, a "blocked by" link or one label off an issue: issue work never asks."""
+    if method == "DELETE":
+        return bool(API_ISSUE_UNLINK.fullmatch(path))
     return method in ("POST", "PATCH") and bool(API_ISSUES.fullmatch(path))
 
 
@@ -1141,7 +1146,7 @@ def graphql_mutation_asks(arg):
 
 
 def gh_api_rule(rest, env, cwd, state):
-    """Why a `gh api` call needs approval, or None. Only GET reads, POST or PATCH to a repo's issues, GraphQL queries,
+    """Why a `gh api` call needs approval, or None. Only GET reads, issue work (issue_api_write), GraphQL queries,
     the GRAPHQL_ALLOWED mutations and the REST forms of gh commands that pass themselves (rest_form_rule) go."""
     call = gh_api_call(rest)
     if call is None:

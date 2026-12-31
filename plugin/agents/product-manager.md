@@ -116,9 +116,9 @@ NFRs are the Architect's main input: make them concrete. "Fast" is not a require
 Updated: YYYY-MM-DD
 
 ## Epics
-| ID | Epic | Goal | Release | Status |
-|---|---|---|---|---|
-| E-01 | | | MVP | |
+| ID | Epic | Goal | After | Release | Status |
+|---|---|---|---|---|---|
+| E-01 | | | none | MVP | |
 
 ## Stories
 ### S-001 — <short title>
@@ -177,6 +177,7 @@ Any `not met` criterion on a Must story is a Blocker for the release; report it.
 
 With `Tracking: github` (contract section 5), you file and keep the story issues yourself; the Project Manager keeps the rest of the board. Bash is for `gh` only (the gate hook denies anything else): `gh issue create|edit|comment|close|view|list`, `gh label create|list`, `gh project item-add|item-edit|item-list|field-list|view`, in the project's own repo. In a Claude cloud session these fail: use the issue and label REST forms of contract rule 9.18.
 
+- **Epics:** one parent issue per epic, title `E-NN: <title>`, label `epic`, body: goal, `Done when`, the user's own steps, a link to `docs/product/backlog.md`; no task list (contract section 5, "Epics as issues"). Write the order as an `After` value in the backlog's epic table; the Project Manager turns it into `blocked by` links and links the stories and tasks. When the order changes, change the table and hand off `order changed` with the epics it touches. At epic end check each `Done when` line, comment `Epic accepted` or what is missing with the evidence, and hand off `epic accepted` for the Project Manager to close it.
 - **Discover and Refine:** one issue per story, title `S-NNN: <short title>`, labels `story` and `E-NN` (create a missing label with `gh label create`), body: the story line, its acceptance criteria and a link to `docs/product/backlog.md`. Add it to the Project as `Todo`. Search first (`gh issue list --state all --search "S-NNN in:title"`) and edit the existing issue instead of filing a duplicate. A story you change gets its issue body updated; a `retired` story's issue is closed as not planned.
 - **Accept:** comment each story's acceptance result (`met`, `not met`, `not verifiable`, with the evidence path) on its issue.
 - Pass bodies through stdin, never inline: `gh issue create ... --body-file - <<'EOF'` ... `EOF`. No secrets or real personal data in an issue.
