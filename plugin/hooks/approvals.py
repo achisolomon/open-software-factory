@@ -11,6 +11,7 @@ changes in the gate (a deny where prod-only asks) is in `owner_policy.py`.
 """
 
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 import fnmatch
 import json
 import os
@@ -24,6 +25,7 @@ import time
 from urllib.parse import quote
 
 from factory_scope import factory_roots
+import gh_rest
 
 DEADLINE_SECONDS = 5  # one wall-clock budget for every git and gh call; the hook timeout is 10
 TF_PROGRAMS = ("terraform", "tofu")
@@ -44,7 +46,10 @@ PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 MERGE_VALUE_FLAGS = {"-b", "--body", "-t", "--subject", "-F", "--body-file", "-A", "--author-email",
                      "--match-head-commit", "-R", "--repo"}
 MERGE_BOOL_FLAGS = {"-m", "-s", "-r", "-d", "--merge", "--squash", "--rebase", "--delete-branch"}
-VIEW_FIELDS = "baseRefName,url,isDraft,statusCheckRollup,headRefName,headRefOid,isCrossRepository,files,changedFiles"
+CHECK_PAGES = 5  # of 100 check runs or statuses each; more than that cannot be checked in time
+# What GitHub says about a PR that `gh pr merge` would merge. gh refuses a blocked, outdated or conflicting PR itself; the
+# REST merge leaves that to GitHub, which lets an admin past branch protection, so the REST form is held for every other word.
+MERGE_STATES = {"clean", "unstable", "has_hooks"}
 # A workflow input goes only as a literal `-f key=value` with plain characters (no shell or ${{ }} syntax) and no word
 # that can name a prod target. `-F` can read a file, so it stays refused.
 WORKFLOW_INPUT = re.compile(r"[A-Za-z_][\w-]*=[\w.,:/@+-]*", re.A)
@@ -56,6 +61,7 @@ GUARDED_PREFIXES = (".github/", ".claude/")  # CI config, issue and PR templates
 
 Facts = namedtuple("Facts", "prod nonprod mode", defaults=("prod-only",))  # prod, nonprod: lists of (kind, value)
 PROOFS = {}  # cwd -> no_wait_proof(): one hook run reads GitHub's facts at most once
+OPTED_IN = {}  # cwd -> opted_in(cwd)
 CMD_ENTRIES = {}  # cwd -> [(program path, remaining words)]; one hook run reads the facts at most once per cwd
 
 
@@ -370,13 +376,16 @@ def parse_merge(args):
     return selector, values.get("head"), values.get("repo"), delete
 
 
+def check_passed(check):
+    return (check.get("status") == "COMPLETED" and check.get("conclusion") in GOOD_CONCLUSIONS) or (
+        "status" not in check and check.get("state") == "SUCCESS")
+
+
 def check_rollup(rollup):
     if not isinstance(rollup, list) or not rollup:
         raise Fixable("the PR has no checks")
     for check in rollup:
-        done = (check.get("status") == "COMPLETED" and check.get("conclusion") in GOOD_CONCLUSIONS) or (
-            "status" not in check and check.get("state") == "SUCCESS")
-        if not done:
+        if not check_passed(check):
             raise Fixable("a check is failing or still pending")
 
 
@@ -397,12 +406,64 @@ def check_files(view, facts):
             or changed != len(files):
         raise Prod("the PR file list is incomplete or above 100")
     for entry in files:
-        if guarded_file(str(entry.get("path", "")), facts):
-            raise Prod(f"the PR changes a guarded file (`{entry.get('path')}`)")
+        if not entry.get("filename"):
+            raise Prod("the PR file list cannot be read")
+        for path in filter(None, (entry.get("filename"), entry.get("previous_filename"))):
+            if guarded_file(str(path), facts):
+                raise Prod(f"the PR changes a guarded file (`{path}`)")
 
 
-def view_own_pr(selector, repo, fields, tool, cwd, env, root, deadline):
-    """(gh pr view JSON, its URL match) for a PR of the factory project's own repo that is not from a fork."""
+def rest_json(path, tool, cwd, env, deadline):
+    """One GitHub REST answer. REST only: a Claude cloud session refuses GraphQL, and with it `gh pr view`."""
+    try:
+        return json.loads(github_api(tool, [path], cwd, env, deadline))
+    except ValueError:
+        raise Fixable("GitHub's answer cannot be read")
+
+
+def read_pull(slug, number, tool, cwd, env, deadline):
+    """The facts of one PR, under the names `gh pr view` gives them."""
+    pull = rest_json(f"repos/{slug}/pulls/{number}", tool, cwd, env, deadline)
+    base, head = pull.get("base") or {}, pull.get("head") or {}
+    head_repo = str((head.get("repo") or {}).get("full_name") or "").lower()  # a deleted fork has none
+    own = str((base.get("repo") or {}).get("full_name") or "").lower()
+    return {"url": pull.get("html_url"), "state": pull.get("state"), "isDraft": pull.get("draft"), "baseRefName": base.get("ref"),
+            "headRefName": head.get("ref"), "headRefOid": head.get("sha"), "changedFiles": pull.get("changed_files"),
+            "isCrossRepository": head_repo != own if head_repo and own else None, "mergeState": pull.get("mergeable_state")}
+
+
+def read_checks(slug, sha, tool, cwd, env, deadline):
+    """Every check run and commit status of one commit, worded as in gh's statusCheckRollup. A partial list raises."""
+    def every(path, key):
+        found, last = [], None
+        for page in range(1, CHECK_PAGES + 1):
+            answer = rest_json(f"repos/{slug}/commits/{sha}/{path}?per_page=100&page={page}", tool, cwd, env, deadline)
+            if answer[key] == last:
+                break  # the same page again
+            last = answer[key]
+            found += last
+            if len(found) >= answer["total_count"]:
+                return found
+            if len(last) < 100:
+                break
+        raise Fixable("the list of checks is incomplete")
+    if not re.fullmatch(r"[0-9a-f]+", str(sha)):
+        raise Prod("the PR head cannot be read")
+    return [{"name": run.get("name"), "status": str(run.get("status")).upper(), "conclusion": str(run.get("conclusion")).upper()}
+            for run in every("check-runs", "check_runs")] + [
+        {"name": status.get("context"), "state": str(status.get("state")).upper()} for status in every("status", "statuses")]
+
+
+def read_checks_and_files(view, slug, number, tool, cwd, env, deadline):
+    """view with statusCheckRollup and files, read side by side to stay inside the deadline."""
+    with ThreadPoolExecutor(2) as pool:
+        checks = pool.submit(read_checks, slug, view["headRefOid"], tool, cwd, env, deadline)
+        files = pool.submit(rest_json, f"repos/{slug}/pulls/{number}/files?per_page=100", tool, cwd, env, deadline)
+        return {**view, "statusCheckRollup": checks.result(), "files": files.result()}
+
+
+def view_own_pr(selector, repo, tool, cwd, env, root, deadline):
+    """(PR facts, URL match) for a PR of the factory project's own repo that is not from a fork."""
     url = PR_URL.fullmatch(selector or "")
     if not (selector and (selector.isdigit() or url)):
         raise Fixable("the selector is not a PR number or URL")
@@ -412,8 +473,7 @@ def view_own_pr(selector, repo, fields, tool, cwd, env, root, deadline):
     if any(slug != origin for slug in named):
         raise Prod("the PR is in another repo")
     check_gh_transport(tool, root, cwd, env, deadline)
-    view_cmd = [tool, "pr", "view", selector, *(["-R", repo] if repo else []), "--json", fields]
-    view = json.loads(run(view_cmd, cwd, {**env, "GH_PROMPT_DISABLED": "1"}, deadline))
+    view = read_pull(origin, url.group(2) if url else selector, tool, cwd, env, deadline)
     view_url = PR_URL.fullmatch(str(view.get("url")))
     if not view_url or gate.repo_slug(view_url.group(1)) != origin or view.get("isCrossRepository") is not False:
         raise Prod("the PR is in another repo or comes from a fork")
@@ -461,7 +521,7 @@ def non_prod_head(view, view_url, what, tool, cwd, env, working, deadline):
 def close_verdict(args, tool, cwd, env, working, root, deadline):
     """Owner decision 2026-12-11: `gh pr close <PR> -d` may go when the PR head branch is non-prod."""
     selector, repo = parse_close(args)
-    view, view_url = view_own_pr(selector, repo, "url,headRefName,isCrossRepository", tool, cwd, env, root, deadline)
+    view, view_url = view_own_pr(selector, repo, tool, cwd, env, root, deadline)
     head_name = non_prod_head(view, view_url, "-d would delete", tool, cwd, env, working, deadline)
     return f"close, deleting the non-prod head `{head_name}`"
 
@@ -499,7 +559,7 @@ def parse_pinned(args, bool_flags=()):
 def update_branch_verdict(args, tool, cwd, env, working, root, deadline):
     """`gh pr update-branch <number> -R <origin>` merges the base into the PR head: the head must be non-prod."""
     number, repo = parse_pinned(args)
-    view, view_url = view_own_pr(number, repo, "url,headRefName,isCrossRepository", tool, cwd, env, root, deadline)
+    view, view_url = view_own_pr(number, repo, tool, cwd, env, root, deadline)
     head_name = non_prod_head(view, view_url, "update-branch would push to", tool, cwd, env, working, deadline)
     return f"update-branch of the non-prod head `{head_name}`"
 
@@ -611,18 +671,35 @@ def workflow_run_verdict(args, tool, cwd, env, working, root, deadline):
     return f"workflow run on the non-prod ref `{ref}`"
 
 
-def merge_verdict(args, tool, cwd, env, working, root, deadline):
+def rest_merge_verdict(args, tool, cwd, env, working, root, deadline):
+    """The REST merge: the proof of `gh pr merge`, plus the checks gh makes itself before it merges."""
+    return merge_verdict(args, tool, cwd, env, working, root, deadline, rest=True)
+
+
+def check_mergeable(before, slug, number, tool, cwd, env, deadline):
+    """Read the PR again, after everything else: GitHub works mergeable_state out on the first read and says "unknown" until
+    then. Nothing the proof used may have moved in between."""
+    view = read_pull(slug, number, tool, cwd, env, deadline)
+    if view["state"] != "open" or any(value != before.get(key) for key, value in view.items() if key != "mergeState"):
+        raise Fixable("the PR is not open, or it changed during the check")
+    if view["mergeState"] not in MERGE_STATES:
+        raise Fixable(f"GitHub says the PR is `{view['mergeState']}`: not ready to merge, or not worked out yet (then try again "
+                      "in a moment)")
+
+
+def merge_verdict(args, tool, cwd, env, working, root, deadline, rest=False):
     selector, head, repo, delete = parse_merge(args)
     if not (selector and (selector.isdigit() or PR_URL.fullmatch(selector))):
         raise Fixable("the selector is not a PR number or URL")
     if not head:  # owner decision 2026-12-11: keep the pin, so GitHub merges the head that was checked
         raise Fixable("no --match-head-commit")
     gate = gate_module()
-    view, view_url = view_own_pr(selector, repo, VIEW_FIELDS, tool, cwd, env, root, deadline)
+    view, view_url = view_own_pr(selector, repo, tool, cwd, env, root, deadline)
     if view.get("headRefOid") != head:
         raise Fixable("--match-head-commit differs from the PR head")
     if view.get("isDraft") is not False:
         raise Fixable("the PR is a draft")
+    view = read_checks_and_files(view, view_url.group(1), view_url.group(2), tool, cwd, env, deadline)
     check_rollup(view.get("statusCheckRollup"))
     default, facts = all_facts(tool, view_url.group(1), working, cwd, env, deadline)
     check_files(view, facts)
@@ -633,6 +710,8 @@ def merge_verdict(args, tool, cwd, env, working, root, deadline):
     if delete and (not head_name or gate.PROTECTED_BRANCH.fullmatch(head_name)
                    or not branch_non_prod(head_name, default, facts)):
         raise Prod("-d would delete a shared, prod or unlisted branch")
+    if rest:
+        check_mergeable(view, view_url.group(1), view_url.group(2), tool, cwd, env, deadline)
     return f"merge into `{base}`, a non-prod branch, with the head pinned"
 
 
@@ -688,6 +767,8 @@ def prove_branches_non_prod(names, cwd, env, payload, repo=None, push=False):
     check_gh_transport(tool, root, cwd, env, deadline)
     default, facts = all_facts(tool, slug, working, cwd, env, deadline)
     for name in names:
+        if not gate_module().branch_name_ok(name):  # refs/heads/production would match a `branch:*` entry
+            raise Prod(f"`{name}` is not a plain branch name")
         if not branch_non_prod(name, default, facts):
             raise Prod(f"the branch `{name}` is not listed as a non-prod branch (or is also prod)")
     return "removal of non-prod branch " + ", ".join(f"`{n}`" for n in names)
@@ -811,9 +892,22 @@ GH_VERDICTS = {("gh", "pr", "close"): close_verdict, ("gh", "pr", "update-branch
                ("gh", "workflow", "run"): workflow_run_verdict}  # `gh pr merge` is the default verdict
 
 
+def rest_words(words):
+    """The gh command a REST call stands for, when that needs a proof (merge, rerun, dispatch, update-branch), else words."""
+    found = gh_rest.read(gate_module(), words[2:]) if words[:2] == ["gh", "api"] else None
+    if not found:
+        return words
+    form, why = found
+    if why:
+        raise Fixable(why)
+    return ["gh", *form.words] if form.op.proof else words
+
+
 def prove_non_prod(words, cwd, env, payload):
     if payload.get("agent_id"):
         raise Fixable("only the main session gets an allow")
+    rest = words[:2] == ["gh", "api"]
+    words = rest_words(words)
     args = apply_args(words)
     shape = tuple(words[:3])
     if args is None and shape not in GH_VERDICTS and shape != ("gh", "pr", "merge"):
@@ -829,7 +923,7 @@ def prove_non_prod(words, cwd, env, payload):
     working = read_working_facts(root)
     if args is not None:
         return apply_check(words, args, tool, cwd, env, working, root, deadline)
-    verdict = GH_VERDICTS.get(shape, merge_verdict)
+    verdict = GH_VERDICTS.get(shape, rest_merge_verdict if rest else merge_verdict)
     return verdict(words[3:], tool, cwd, env, working, root, deadline)
 
 
@@ -849,6 +943,18 @@ def no_wait_facts(cwd):
             return []
         found.append(facts)
     return found
+
+
+def opted_in(cwd):
+    """True when every factory project of cwd has readable facts with `Approvals: prod-only` or `no-wait`. With `all`, a
+    missing line or unreadable facts the gate treats REST calls as it did before gh_rest.py."""
+    if cwd not in OPTED_IN:
+        roots = factory_roots(cwd)
+        try:
+            OPTED_IN[cwd] = bool(roots) and all(read_working_facts(root) for root in roots)
+        except (Prod, ValueError):
+            OPTED_IN[cwd] = False
+    return OPTED_IN[cwd]
 
 
 def no_wait_proof(cwd, env, deadline):

@@ -22,13 +22,17 @@ from urllib.parse import parse_qs, urlsplit
 
 from factory_scope import factory_roots
 try:
+    import gh_rest
+except BaseException:  # without it no REST form is read: every `gh api` write asks as it did before
+    gh_rest = None
+try:
     from host_mode import in_container
 except BaseException:  # a missing or broken host_mode.py means laptop mode: every ask stays
     def in_container():
         return False
 
 try:
-    from approvals import classify, classify_branches, prod_command, single_simple_command
+    from approvals import classify, classify_branches, opted_in, prod_command, single_simple_command
 except BaseException:  # a broken approvals.py must change nothing in the gate: every merge and apply still asks
     def single_simple_command(text):
         return None
@@ -38,6 +42,9 @@ except BaseException:  # a broken approvals.py must change nothing in the gate: 
 
     def classify(words, cwd, env, payload):
         return "prod", "approvals.py is unavailable"
+
+    def opted_in(cwd):
+        return False
 
     def prod_command(words, cwd):
         return False
@@ -62,7 +69,9 @@ UNPARSED = "a command the gate could not fully parse, so it asks (contract rule 
 PROD_COMMAND = "a command the project facts list under Prod targets (contract rule 9.7)"
 PIPED_SHELL = "a shell running commands from a pipe the gate cannot read (contract rule 9.7)"
 REMOTE_CONFIG = "a change to where git or gh sends requests, which the approvals check relies on (contract rule 9.7)"
-CONTAINER_QUIET = {UNPARSED}  # the asks that container host mode drops
+UNQUOTED = ("a gh api call whose path is filled in at run time, which could add flags to it. For a read, put the whole path in double "
+            "quotes and start it with literal text: `gh api \"repos/<owner>/<repo>/...$VAR...\"` (contract rule 9.7)")
+CONTAINER_QUIET = {UNPARSED, UNQUOTED}  # the asks that container host mode drops
 
 OP_CHARS = set(";&|()<>")
 OP_RE = re.compile(r";;|&&|\|\||\|&|<<<|<<-|<<|>>|&>>|&>|>&|<&|>\||<>|[;&|()<>]")
@@ -1057,9 +1066,9 @@ def ask_unless_non_prod(name, args, cwd, state):
     return None if verdict[0] == "non-prod" else f"{EXTERNAL}; {verdict[1]}"
 
 
-def gh_api_call(rest):
-    """(flags, endpoint) of the words after `gh api`, or None when a flag is unknown or lacks its value. flags is
-    [(long name, value)] in order (pflag: the last value wins); endpoint is the first positional, "" when none."""
+def gh_api_parse(rest):
+    """(flags, positionals) of the words after `gh api`, or None when a flag is unknown or lacks its value. flags is
+    [(long name, value)] in order (pflag: the last value wins)."""
     flags, found, i = [], [], 0
     while i < len(rest):
         word, i = rest[i], i + 1
@@ -1093,7 +1102,14 @@ def gh_api_call(rest):
                 break
         else:
             found.append(word)
-    return flags, (found or [""])[0]
+    return flags, found
+
+
+def gh_api_call(rest):
+    """(flags, endpoint) of the words after `gh api`, or None as for gh_api_parse. endpoint is the first positional, ""
+    when none."""
+    parsed = gh_api_parse(rest)
+    return parsed and (parsed[0], (parsed[1] or [""])[0])
 
 
 def gh_api_endpoint(args):
@@ -1125,8 +1141,8 @@ def graphql_mutation_asks(arg):
 
 
 def gh_api_rule(rest, env, cwd, state):
-    """Why a `gh api` call needs approval, or None. Only GET reads, POST or PATCH to a repo's issues, GraphQL queries
-    and the GRAPHQL_ALLOWED mutations pass."""
+    """Why a `gh api` call needs approval, or None. Only GET reads, POST or PATCH to a repo's issues, GraphQL queries,
+    the GRAPHQL_ALLOWED mutations and the REST forms of gh commands that pass themselves (rest_form_rule) go."""
     call = gh_api_call(rest)
     if call is None:
         return UNPARSED
@@ -1138,6 +1154,9 @@ def gh_api_rule(rest, env, cwd, state):
     if "method" in endpoint.partition("?")[2].lower() or any("method" in h.lower() for h in headers):
         return EXTERNAL  # a method override (X-HTTP-Method-Override, ?_method=) cannot be verified
     hostname = ([value for name, value in flags if name == "--hostname"] or [""])[-1]
+    found = gh_rest.read(sys.modules[__name__], rest) if gh_rest and opted_in(cwd) else None
+    if found:
+        return rest_form_rule(*found, rest, env, cwd, state)
     if method != "GET" and gh_api_repo_rule(endpoint, method, env, cwd, hostname):
         return EXTERNAL
     path = re.sub(r"^https?://api\.github\.com", "", re.split(r"[?#]", endpoint, maxsplit=1)[0], flags=re.I)
@@ -1154,6 +1173,26 @@ def gh_api_rule(rest, env, cwd, state):
         sole = sole_command("gh", ["api", *rest], state)  # GH_CONFIG_DIR could change where gh sends it
         return None if sole and "{" not in repo and branches_non_prod([branch], cwd, state, repo=repo) else EXTERNAL
     return None if issue_api_write(path, method) else EXTERNAL
+
+
+def rest_foreign(form, env, cwd):
+    """True when a REST form may reach another repo than its gh command may: the session's own repo, or for `gh label`,
+    `gh pr ready` and review threads any repo of its owner. GH_HOST and GH_REPO may not point elsewhere either."""
+    if env.get("GH_HOST", "").lower() not in ("", "github.com") or (env.get("GH_REPO") and other_repo(env["GH_REPO"], cwd)):
+        return True
+    return other_repo(form.slug, cwd, form.op.family)
+
+
+def rest_form_rule(form, why, rest, env, cwd, state):
+    """Why the REST form of a gh command needs approval, or None: never less strict than that command. One that merges,
+    reruns, dispatches or updates a branch goes only when approvals.py proves it non-prod."""
+    if why:
+        return f"{EXTERNAL}; {why}"
+    if rest_foreign(form, env, cwd) or not form.words:
+        return EXTERNAL  # no words: auto-merge, which has no proof, and review threads, a mutation that asks too
+    if form.op.proof:
+        return ask_unless_non_prod("gh", ["api", *rest], cwd, state)
+    return gh_rule(form.words, env, cwd, state)
 
 
 def pr_create_head(args):
@@ -1619,11 +1658,16 @@ def check_words(words, writes, heredoc, bodies, ctx, depth, piped=False, strings
     # word as a flag or a positional (#314). terraform and tofu flag words (an unquoted one is already marked) pass.
     # Exception: a quoted word that only fills a text flag of an issue-family command (--body "$(cat f)"). An unquoted
     # (marked) one still asks above, because the shell could split it into more flags.
+    # In `gh api` a quoted word that can only be the path or an output filter of a read passes too (gh_rest.py).
     text_values = issue_text_values(args) if name == "gh" else set()
+    if name == "gh" and gh_rest and opted_in(cwd):
+        text_values |= gh_rest.quoted_run_time_words(sys.modules[__name__], args, marked, dynamic,
+                                                     str(state.get("text", "")))
     if name in ("gh", "terraform", "tofu") and not fixed_read and any(
             a in dynamic and (name == "gh" or not a.startswith("-")) and i not in text_values
             for i, a in enumerate(args)):
-        findings.append(("ask", what[:120], UNPARSED))
+        quoting_helps = endpoint in dynamic & marked and re.match(r"/?[a-z][a-z-]*/", endpoint) and opted_in(cwd)
+        findings.append(("ask", what[:120], UNQUOTED if quoting_helps else UNPARSED))
     if subagent in GH_ONLY and name != "gh":
         findings.append(("deny", what, GH_ONLY_WHY))
     first = (positionals(args)[:1] or [""])[0]

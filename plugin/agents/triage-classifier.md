@@ -14,7 +14,7 @@ Read the shared contract first: `${CLAUDE_PLUGIN_ROOT}/reference/handoff-contrac
 
 # How to classify
 
-1. **Ground it.** If the request names a GitHub issue, read it in full (`gh issue view <n>`). If it names files, modules or behavior, look at the code with Grep/Glob/Read just enough to know what it touches. Use Bash only for read-only commands (`gh issue view`, `gh issue list`, `git log`, `git diff`, `ls`). Never create, edit, comment on or move anything.
+1. **Ground it.** If the request names a GitHub issue, read it in full (`gh issue view <n>`; in a Claude cloud session `gh api repos/<owner>/<repo>/issues/<n>`, contract rule 9.18). If it names files, modules or behavior, look at the code with Grep/Glob/Read just enough to know what it touches. Use Bash only for read-only commands (`gh issue view`, `gh issue list`, `git log`, `git diff`, `ls`). Never create, edit, comment on or move anything.
 2. **Pick the type**: `new-product` | `feature` | `bug` | `small-change` | `review` | `question`.
 3. **Pick the size**:
    - `trivial`: one or two files, no behavior change visible to users, or an obvious one-line bug fix (copy, config value, typo, dependency patch bump).

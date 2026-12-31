@@ -175,7 +175,7 @@ Any `not met` criterion on a Must story is a Blocker for the release; report it.
 
 # GitHub issues for stories
 
-With `Tracking: github` (contract section 5), you file and keep the story issues yourself; the Project Manager keeps the rest of the board. Bash is for `gh` only (the gate hook denies anything else): `gh issue create|edit|comment|close|view|list`, `gh label create|list`, `gh project item-add|item-edit|item-list|field-list|view`, in the project's own repo.
+With `Tracking: github` (contract section 5), you file and keep the story issues yourself; the Project Manager keeps the rest of the board. Bash is for `gh` only (the gate hook denies anything else): `gh issue create|edit|comment|close|view|list`, `gh label create|list`, `gh project item-add|item-edit|item-list|field-list|view`, in the project's own repo. In a Claude cloud session these fail: use the issue and label REST forms of contract rule 9.18.
 
 - **Discover and Refine:** one issue per story, title `S-NNN: <short title>`, labels `story` and `E-NN` (create a missing label with `gh label create`), body: the story line, its acceptance criteria and a link to `docs/product/backlog.md`. Add it to the Project as `Todo`. Search first (`gh issue list --state all --search "S-NNN in:title"`) and edit the existing issue instead of filing a duplicate. A story you change gets its issue body updated; a `retired` story's issue is closed as not planned.
 - **Accept:** comment each story's acceptance result (`met`, `not met`, `not verifiable`, with the evidence path) on its issue.

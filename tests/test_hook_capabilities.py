@@ -44,7 +44,8 @@ ALLOWLIST = {
     # T-COS-1 (security reviewed): subprocess runs git (5 s timeout) and gate.py/approvals.py; urllib is urllib.parse only
     ("cos_approve.py", "subprocess"),
     ("cos_approve.py", "urllib"),
-    # 0.14.0-C: subprocess runs only `gh pr checks [--repo o/r] --json ... -- <number>` as an argument list, 8 s timeout per call, fail open
+    # 0.14.0-C: subprocess runs only `gh pr checks [--repo o/r] --json ... -- <number>` as an argument list, 8 s timeout per call,
+    # fail open; where that fails it reads the checks with approvals.py's REST reads (`gh api repos/...`)
     ("pr_green_guard.py", "subprocess"),
     # no-wait: subprocess runs read-only git, `gh api repos/<slug>/commits/<sha>` and the plugin's own scripts/owner-inbox,
     # all as argument lists with a timeout; urllib is urllib.parse only

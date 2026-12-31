@@ -27,6 +27,7 @@ import sys
 from urllib.parse import urlsplit
 
 import approvals
+import gh_rest
 from retro_scrub import GOOGLE_API_KEY, TOKEN
 from worktree_safety import GIT_PREFIX
 
@@ -45,6 +46,8 @@ TAIL = {
     "save": "Commit and push the work first; this goes when nothing would be lost.",
     "rewrite": "Run the form above as its own Bash call. Nobody needs to approve it.",
 }
+CLOUD_TAIL = " In this cloud session GitHub refuses `gh pr`, `gh issue`, `gh label`, `gh project` and `gh repo view`: use " \
+             "`gh api repos/<owner>/<repo>/...` (handoff contract, rule 9.18)."
 
 # ---- secrets -----------------------------------------------------------------------------------------------------
 
@@ -250,6 +253,7 @@ REMOTE_READS = {"ls", "cat", "head", "tail", "grep", "egrep", "zgrep", "wc", "st
 STATUS_TOOLS = {"systemctl", "service", "git"}  # `systemctl status app` on another machine is a read
 MAILERS = {"mail", "mailx", "sendmail", "mutt", "msmtp", "swaks"}
 REMOTE_COPY = re.compile(r"(?:[\w.-]+@)?[\w.-]+:(?!//).*|(?:rsync|sftp|ftp|scp)://.*", re.S)
+GITHUB_HTTP = "use gh for GitHub, so the gate can check the target: `gh api -X <METHOD> repos/<owner>/<repo>/... -f key=value`"
 HTTP_TOOLS = {"curl", "wget", "http", "https", "xh", "xhs"}
 CURL_READ_LONG = {  # long curl options a read may carry -> True when the next word is its value
     **dict.fromkeys("""silent show-error fail fail-with-body location head include remote-name remote-header-name compressed
@@ -277,7 +281,10 @@ HARMLESS_WORD = re.compile(r"(?<![a-z])(?:build|test|tests|lint|bundle|compile|c
                            r"(?![a-z])", re.I)
 REPORT_WORD = re.compile(r"(?<![a-z])(?:check|lint|report|status|logs|diff|plan|dry-run)(?![a-z])", re.I)  # "deploy:check"
 NEGATED_FLAG = r"--?(?:no|skip|without|not|exclude|ignore)"
-NEGATED = re.compile(NEGATED_FLAG + r"(?:[-_]|$)", re.I)  # `--no-test` and `--skip test` name no dev target
+NEGATED = re.compile(NEGATED_FLAG + r"(?:[-_=]|$)|(?:no|skip|without|exclude|ignore)=", re.I)  # `--no-test`, `--skip=test`: no dev target
+GITHUB_CODE = re.compile(r"\b(?:api|uploads)\.github\.com\b", re.I)
+HTTP_CODE = re.compile(r"urllib|requests|httplib2|require\(['\"]https?['\"]\)|httpx|aiohttp|http\.client|HTTPSConnection|fetch|axios|https?\.(?:request|get)|Net::HTTP|open-uri|LWP"
+                       r"|curl_|file_get_contents|Faraday|HTTParty", re.I)
 JOINS = re.compile(r"(?<![a-z])and(?![a-z])", re.I)  # "deploy-and-check" also deploys
 DEV_WORD = re.compile(r"(?<![a-z])(?:dev|development|staging|stage|stg|preview|test|qa|sandbox|local|dry-run)(?![a-z])", re.I)
 # rm -rf of these is a rebuild, not a loss, when git ignores them
@@ -382,6 +389,9 @@ class Review:
         return bool(whole) and not self.state.get("remote") and whole == self.words
 
     def not_alone(self):
+        op = self.gh_op()
+        if op and gh_rest.cloud():
+            return "rewrite", f"run it as the only command of its own Bash call, with literal values: {self.form(op)}"
         shown = " ".join(self.words)[:160]
         return "rewrite", f"run it as the only command of its own Bash call, with literal values and no cd, pipe, loop, " \
                           f"NAME=value or wrapper: `{shown}`"
@@ -425,19 +435,24 @@ class Review:
                           deploy=deploy)
 
     def fix_hint(self):
-        pos = self.gate.positionals(self.args, {"-R", "--repo"})[:2] if self.name == "gh" else []
-        slug = self.gate.git_origin(self.cwd) or "<owner>/<repo>"
-        forms = {
-            ("pr", "merge"): f"The form that goes: `gh pr merge <number> --squash --match-head-commit <sha>` on a PR that is "
-                             f"ready and green, with the sha from `gh pr view <number> -R {slug} --json headRefOid`",
-            ("workflow", "run"): f"The form that goes: `gh workflow run <file> --ref <branch> -R {slug} -f key=value`",
-            ("run", "rerun"): f"The form that goes: `gh run rerun <id> --failed -R {slug}`",
-            ("pr", "update-branch"): f"The form that goes: `gh pr update-branch <number> -R {slug}`",
-            ("pr", "close"): f"The form that goes: `gh pr close <number> -d -R {slug}`",
-        }
+        pos, op = self.gate.positionals(self.args, {"-R", "--repo"})[:1] if self.name == "gh" else [], self.gh_op()
+        if pos[:1] == ["api"]:
+            found = gh_rest.read(self.gate, self.args[1:])
+            if found:
+                return f"The form that goes: {self.form((found[0].op if not found[1] else found[0]).name, rest=True)}"
         if self.name in approvals.TF_PROGRAMS:
             return "The form that goes: `terraform -chdir=<abs path of a non-prod dir> apply -auto-approve`, no saved plan"
-        return forms.get(tuple(pos), "Fix that and run it again. If the check itself keeps failing, leave it and carry on")
+        return f"The form that goes: {self.form(op)}" if op else \
+            "Fix that and run it again. If the check itself keeps failing, leave it and carry on"
+
+    def gh_op(self):
+        """The operation of gh_rest.py this gh command is, or None."""
+        pos = self.gate.positionals(self.args, {"-R", "--repo"})[:2] if self.name == "gh" else []
+        return {("pr", "merge"): "merge", ("workflow", "run"): "dispatch", ("run", "rerun"): "rerun", ("pr", "edit"): "edit",
+                ("pr", "update-branch"): "update-branch", ("pr", "close"): "close"}.get(tuple(pos))
+
+    def form(self, op, rest=None):
+        return gh_rest.form(op, self.gate.git_origin(self.cwd) or next(iter(self.gate.origin_slugs(self.cwd)), ""), rest)
 
     def github(self):
         """(default branch, [working facts, GitHub facts]) with every copy opted in, or the (class, text) that holds it. What
@@ -627,14 +642,30 @@ class Review:
         risky = any(self.DATA_WORD.search(w) for w in (self.name, *self.args) if not self.gate.DB_URI.search(w))
         named = any(self.PROD_ENV.fullmatch(w) for w in words) or any(
             PROD_WORD.search(a) for a in self.args if re.match(r"-|prod", a, re.I) or "=" in a or ".env" in a)
-        if any(not self.near_database(u) for u in uris) or (risky and named):
+        hosts = [w.partition("=")[2] for w in words if self.DB_HOST_NAME.match(w)]
+        far = [h for v in hosts for h in v.split(",") if h and "$" not in v and not self.near_db_host(self.gate.bare_host(h))]
+        if any(not self.near_database(u) for u in uris) or far or (risky and named):
             return "production", "it runs against a database or environment the gate counts as production"
+        if any("$" in v for v in hosts):
+            return "rewrite", "write the database host out literally, for example `DB_HOST=localhost ...`"
         return None
+
+    def near_db_host(self, host):
+        """near_host(), a Docker name of this machine, or a host both copies of the facts list as non-prod."""
+        if self.near_host(host.lower()) or host in LOCAL_HOSTS:
+            return True
+        proven = self.github()[0]
+        return bool(proven) and all(approvals.is_non_prod(f, "host", host) for f in proven[1])
 
     def near_database(self, uri):
         """True for a database on this machine or a compose service: a host name with no dot that does not say production."""
-        return all(self.gate.is_local_host(h) or (re.fullmatch(r"[a-z][\w-]*", h) and not PROD_WORD.search(h))
-                   for h in self.gate.uri_hosts(uri))
+        return all(self.near_host(h) for h in self.gate.uri_hosts(uri))
+
+    DB_HOST_NAME = re.compile(r"(?:--?)?\w*(?:DB|DATABASE|PG|PGSQL|POSTGRES|POSTGRESQL|MYSQL|MARIADB|MONGO|MONGODB|REDIS)_?(?:HOST|HOSTADDR|HOSTNAME)=",
+                              re.I)
+
+    def near_host(self, host):
+        return bool(self.gate.is_local_host(host) or (re.fullmatch(r"[a-z][\w-]*", host) and not PROD_WORD.search(host)))
 
     CODE_FLAG = re.compile(r"-[A-Za-z]*[cerEp]|--(?:eval|print|run)(?:=.*)?", re.S)
     STARTS_PROCESS = re.compile(r"subprocess|os\.(?:system|popen|exec|spawn)|child_process|\b(?:system|popen|exec\w*|spawn\w*|qx"
@@ -653,6 +684,8 @@ class Review:
             code = " ".join(self.args) if flag else self.state.get("text", "") if stdin else ""
         else:
             return None
+        if GITHUB_CODE.search(code) and HTTP_CODE.search(code):
+            return "rewrite", GITHUB_HTTP
         if not self.STARTS_PROCESS.search(code):
             return None
         tools = (CLOUD | {"gh", "terraform", "tofu", "ssh"}) & set(re.findall(r"[\w-]+", code))
@@ -1103,7 +1136,8 @@ class Review:
             return self.judged()
         if verb == "create" and not self.gate.pr_create_head(args):
             here = (self.git("branch", "--show-current") or "").strip() or "<branch>"
-            return "rewrite", f"push the branch, then name it: `gh pr create --head {here} --title ... --body-file ...`"
+            return "rewrite", "push the branch, then name it: " + self.form("create").replace(
+                "<branch>", here, 1)
         if verb == "edit":
             bases = self.gate.option_values(args, ("--base", "-B"))
             if bases or "B" in flags:
@@ -1123,12 +1157,13 @@ class Review:
     API_REVIEW = re.compile(r"repos/[^/]+/[^/]+/pulls/\d+/(?:comments(?:/\d+/replies)?|reviews(?:/\d+/events)?|requested_reviewers)")
     API_CANCEL = re.compile(r"repos/[^/]+/[^/]+/actions/runs/\d+/(?:force-)?cancel")
     API_REWRITES = (
-        (re.compile(r"/pulls/\d+/merge$|/merges$|/pulls/\d+/update-branch$"), "gh pr merge <number> --squash --match-head-commit <sha>"),
-        (re.compile(r"/pulls(?:/\d+)?$"), "gh pr create --head <branch> ... or gh pr edit <number> ..."),
-        (re.compile(r"/actions/workflows/[^/]+/dispatches$"), "gh workflow run <file> --ref <branch> -R <owner>/<repo>"),
-        (re.compile(r"/actions/(?:runs|jobs)/\d+/rerun"), "gh run rerun <id> --failed -R <owner>/<repo>"),
-        (re.compile(r"/git/(?:refs|commits|trees|blobs|tags)|/contents/"), "git commit, then git push -u origin <branch>"),
-        (re.compile(r"/releases$"), "gh release create <tag>"),
+        (re.compile(r"/pulls/[^/]+/merge/*$|/merges/*$|/ccr/auto_merge/*$"), "merge"),
+        (re.compile(r"/pulls/[^/]+/update-branch/*$"), "update-branch"),
+        (re.compile(r"/pulls/*$"), "create"), (re.compile(r"/pulls/[^/]+/*$"), "edit"),
+        (re.compile(r"/actions/workflows/[^/]+/dispatches/*$"), "dispatch"),
+        (re.compile(r"/actions/(?:runs|jobs)/[^/]+/rerun"), "rerun"),
+        (re.compile(r"/git/(?:refs|commits|trees|blobs|tags)|/contents/"), "`git commit`, then `git push -u origin <branch>`"),
+        (re.compile(r"/releases$"), "`gh release create <tag>`"),
     )
     API_OUTSIDE = re.compile(r"/(?:keys|hooks|collaborators|invitations|transfer|teams|forks|generate|secrets)(?:/|$)"
                              r"|^(?:orgs|user|users|gists|teams|enterprises)(?:/|$)")
@@ -1141,28 +1176,50 @@ class Review:
         call = gate.gh_api_call(rest)
         if call is None:
             return "rewrite", "use plain gh api flags: `gh api -X <METHOD> repos/<owner>/<repo>/... -f key=value`"
+        flags, endpoint = call
+        overrides = "method" in endpoint.partition("?")[2].lower() or any(n == "--header" and "method" in v.lower() for n, v in flags)
+        found = None if overrides else gh_rest.read(gate, rest)
+        if found and not found[1]:
+            return self.review_rest(found[0], env)
         if gate.gh_api_rule(rest, env, cwd, state) is None:
             return None
-        flags, endpoint = call
         methods = [v for n, v in flags if n == "--method"]
         method = (methods[-1] if methods else "POST").upper()
         path = re.sub(r"^https?://api\.github\.com", "", re.split(r"[?#]", endpoint, maxsplit=1)[0], flags=re.I).lstrip("/")
         if path.lower() == "graphql":
             return self.freed() if self.review_mutation(rest) else (
-                "rewrite", "the gate cannot tell which repository a GraphQL mutation reaches: use the gh command for it "
-                           "(`gh pr`, `gh issue`, `gh project`, ...)")
-        if "method" in endpoint.partition("?")[2].lower() or any(n == "--header" and "method" in v.lower() for n, v in flags):
+                "rewrite", "GraphQL is refused in a cloud session: use the REST path for it, `gh api repos/<owner>/<repo>/...`"
+                if gh_rest.cloud() else "the gate cannot tell which repository a GraphQL mutation reaches: use the gh command for "
+                                        "it (`gh pr`, `gh issue`, `gh project`, ...)")
+        if overrides:
             return "rewrite", "name the method with -X, not with an override header or parameter"
         if gate.gh_api_repo_rule(endpoint, method, env, cwd, "".join(v for n, v in flags if n == "--hostname")):
-            return "irreversible", "it writes to a repository outside this project, or one the gate cannot read from the path"
+            return "irreversible", self.ELSEWHERE
+        if found:
+            return "rewrite", f"{found[1]}. The form that goes: {self.form(found[0].name, rest=True)}"
         if method == "POST" and (self.API_REVIEW.fullmatch(path) or self.API_CANCEL.fullmatch(path)):
             return self.freed()
         if method == "DELETE" or self.API_OUTSIDE.search(path):
             return "irreversible", "it deletes something on GitHub or changes who and what can reach the repository"
         for pattern, form in self.API_REWRITES:
             if pattern.search(path):
-                return "rewrite", f"use the form the gate can check: `{form}`"
+                return "rewrite", f"use the form the gate can check: {form if ' ' in form else self.form(form, rest=True)}"
         return "production", "it changes repository settings through the API"
+
+    ELSEWHERE = "it writes to a repository outside this project, or one the gate cannot read from the path"
+
+    def review_rest(self, form, env):
+        """The REST form of a gh command, read exactly (gh_rest.py): the verdict of that command."""
+        gate, op = self.gate, form.op
+        if gate.rest_foreign(form, env, self.cwd):
+            return "irreversible", self.ELSEWHERE
+        if op.name == "auto-merge":
+            return "rewrite", f"auto-merge merges later, when nobody checks what is merged. Wait for the checks, then use {self.form('merge')}"
+        if op.proof:
+            return self.judged(deploy=op.name == "dispatch")
+        if op.name == "resolve":
+            return self.freed()
+        return self.review_pr(form.words[1], form.words[2:]) if form.words[0] == "pr" else None
 
     def review_mutation(self, rest):
         """True when every mutation in a GraphQL call is allowed under no-wait."""
@@ -1331,7 +1388,7 @@ class Review:
         if not remote:
             return None
         if GITHUB_HOSTS & set(remote):
-            return "rewrite", "use gh for GitHub, so the gate can check the target: `gh pr`, `gh issue`, `gh api ...`"
+            return "rewrite", GITHUB_HTTP
         if "?" in remote:
             return "rewrite", "write the URL out literally, with its scheme and host"
         if any(self.listed_prod("host", h) for h in remote):
@@ -1374,7 +1431,7 @@ class Review:
         if not deploys and PROD_WORD.search(target) and not (HARMLESS_WORD.search(target) or DEV_WORD.search(target)
                                                              or "reload" in target):
             return self.listed_command("its name says production")
-        others = [w.rpartition("=")[2] for w in words[1:] if script or w not in tasks or "=" in w]
+        others = [w if NEGATED.match(w) else w.rpartition("=")[2] for w in words[1:] if script or w not in tasks or "=" in w]
         others = [w for i, w in enumerate(others) if not NEGATED.match(w) and not (i and re.fullmatch(NEGATED_FLAG, others[i - 1]))]
         aimed = all(says_dev(t) for t in deploys) or any(DEV_WORD.search(w) for w in others)
         if not deploys or (aimed and not PROD_WORD.search(text)):
@@ -1453,7 +1510,7 @@ def review_mcp(gate, tool, tool_input, cwd):
         if isinstance(owner, str) and gate.other_owner(owner, cwd):
             return "irreversible", "it writes to a repository outside this project's owner"
         if words & MCP_GIT_HELD or (action == "update_pull_request" and tool_input.get("base")):
-            return "rewrite", "use git or gh in a Bash call, so the gate can check the target"
+            return "rewrite", "use `git` or `gh api repos/<owner>/<repo>/...` in a Bash call, so the gate can check the target"
         return None
     if reads:
         return None
@@ -1471,7 +1528,7 @@ def review_mcp(gate, tool, tool_input, cwd):
 
 UNPARSED_HINT = ("the gate cannot read this form. Write one plain command per Bash call: literal values instead of $VAR, "
                  "$(...), wildcards, loops, xargs or pipes into a shell; put long text in a file with the Write tool and pass "
-                 "it with --body-file")
+                 "it with {text_file}")
 
 
 def from_ask(gate, why, command):
@@ -1486,7 +1543,12 @@ def from_ask(gate, why, command):
             fixed = corrected(command)
         except Exception:
             fixed = None
-        return "rewrite", f"run instead, one call each: {fixed}"[:600] if fixed else UNPARSED_HINT
+        if fixed and gh_rest.cloud() and re.search(r"\bgh\s+(?:pr|issue|label|project|repo)\b", fixed):
+            fixed = None  # refused in a cloud session: the hint and the tail name the REST form
+        return "rewrite", f"run instead, one call each: {fixed}"[:600] if fixed else UNPARSED_HINT.replace(
+            "{text_file}", "`-F body=@<file>`" if gh_rest.cloud() else "--body-file")
+    if why == gate.UNQUOTED:
+        return "rewrite", why.partition(" (contract")[0]
     return "production", why
 
 
@@ -1533,8 +1595,9 @@ def link_for(gate, command, cwd):
     if not slug:
         return ""
     base, command = f"https://github.com/{slug}", command[:TEXT_LIMIT]
-    pull = re.search(r"\bgh\b[^\n;|&]{0,200}?\bpr\s+\w[\w-]*\s+(?:https://github\.com/[\w./-]+/pull/)?(\d+)", command)
-    workflow = re.search(r"\bgh\b[^\n;|&]{0,200}?\bworkflow\s+run\s+([\w.-]+)", command)
+    pull = re.search(r"\bgh\b[^\n;|&]{0,200}?\b(?:pr\s+\w[\w-]*\s+(?:https://github\.com/[\w./-]+/pull/)?|repos/[\w.-]+/[\w.-]+/pulls/)(\d+)",
+                     command)
+    workflow = re.search(r"\bgh\b[^\n;|&]{0,200}?\b(?:workflow\s+run\s+|actions/workflows/)([\w.-]+)", command)
     return f"{base}/pull/{pull[1]}" if pull else f"{base}/actions/workflows/{workflow[1]}" if workflow else base
 
 
@@ -1558,6 +1621,8 @@ def answer(gate, held, command, cwd, roots, session):
     filed = record(gate, kind, command, held[0][2], cwd, roots, session) if kind in ("production", "irreversible") else True
     lines = "; ".join(f"`{scrubbed(what)[:160]}`: {text}" for _, what, text in held if _ == kind)
     tail = TAIL[kind]
+    if kind == "rewrite" and gh_rest.cloud() and any(re.search(r"\b(?:gh|github)\b", f"{what} {text}") for _, what, text in held):
+        tail += CLOUD_TAIL
     if not filed:
         tail += " Filing it failed: write the exact command into status.md yourself."
     return f"Software Factory gate (Approvals: no-wait) [{kind}] {lines}. {tail}"

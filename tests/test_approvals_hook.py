@@ -30,11 +30,13 @@ BLANK_ENV = dict.fromkeys(("PGHOST", "PGHOSTADDR", "PGSERVICE", "MYSQL_HOST", "D
                            "TF_WORKSPACE", "CLAUDE_PROJECT_DIR", "TMPDIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME",
                            "FAKE_GH_SLEEP", "FAKE_GH_FAIL", "FAKE_GH_CONTENTS_FAIL", "FAKE_GH_CONTENTS_SLEEP",
                            "FAKE_GH_DEFAULT_FAIL", "FAKE_GH_SOCKET", "FAKE_GH_SOCKET_FAIL", "FAKE_GH_LOG",
-                           "FAKE_TF_LOG", "FAKE_GH_NOREF", "FAKE_GH_TAG", "FAKE_GH_TAG_ERROR", "FAKE_GH_SHA_REF", "FAKE_GH_SHA_DEFAULT"), "")
+                           "FAKE_TF_LOG", "FAKE_GH_NOREF", "FAKE_GH_TAG", "FAKE_GH_TAG_ERROR", "FAKE_GH_SHA_REF", "FAKE_GH_SHA_DEFAULT",
+                           "FAKE_GH_NO_CHECKS", "FAKE_GH_NO_STATUS", "FAKE_GH_NO_FILES", "CLAUDE_CODE_REMOTE"), "")
 DEFAULT_PROD = "branch:main, tag:*, dir:infra/prod, workspace:prod"
 DEFAULT_NONPROD = "branch:dev, branch:*, dir:infra/dev, workspace:dev"
 MERGE = "gh pr merge 12 --squash --match-head-commit abc123"
 APPLY = "terraform -chdir=infra/dev apply"
+# Like a cloud session, the fake serves only REST: every `gh pr ...` fails.
 # FAKE_GH_SOCKET and FAKE_GH_SOCKET_FAIL name the exact `config get` argument string that prints a socket or fails.
 FAKE_GH = """#!/bin/sh
 [ -n "$FAKE_GH_LOG" ] && printf '%s\\n' "$*" >> "$FAKE_GH_LOG"
@@ -45,9 +47,12 @@ if [ "$1 $2" = "config get" ]; then
   [ "$*" = "$FAKE_GH_SOCKET" ] && echo /tmp/s
   exit 0
 fi
-if [ "$1 $2" = "pr view" ]; then cat "$FAKE_GH_JSON"; exit 0; fi
 if [ "$1" = "api" ]; then
   case "$*" in
+    *pulls/*/files*) [ -n "$FAKE_GH_NO_FILES" ] && exit 1; cat "$FAKE_GH_JSON.files"; exit 0;;
+    *commits/*/check-runs*) [ -n "$FAKE_GH_NO_CHECKS" ] && exit 1; cat "$FAKE_GH_JSON.checks"; exit 0;;
+    *commits/*/status*) [ -n "$FAKE_GH_NO_STATUS" ] && exit 1; cat "$FAKE_GH_JSON.status"; exit 0;;
+    *"api repos/"*/pulls/*) cat "$FAKE_GH_JSON"; exit 0;;
     *contents/docs/architecture/project-facts.md*)
       [ -n "$FAKE_GH_CONTENTS_FAIL" ] && exit 1
       [ -n "$FAKE_GH_CONTENTS_SLEEP" ] && exec sleep "$FAKE_GH_CONTENTS_SLEEP"
@@ -69,7 +74,7 @@ if [ "$1" = "api" ]; then
       cat "$FAKE_GH_DEFAULT"; exit 0;;
   esac
 fi
-echo "unexpected: $*" >&2
+echo "HTTP 403: GitHub GraphQL is not available from Claude Code sessions: $*" >&2
 exit 1
 """
 # The fake terraform and tofu only log their argv: no apply may ever run them.
@@ -86,6 +91,27 @@ def pr_view(**changes):
             "files": [{"path": "src/app.py"}], "changedFiles": 1}
     view.update(changes)
     return view
+
+
+def rest_views(view):
+    """The REST answers (pull, files, check runs, commit status) for a pr_view(), as GitHub's API words them."""
+    url = str(view.get("url"))
+    slug = "/".join(url.split("/")[3:5])
+    fork = view.get("isCrossRepository")
+    head_repo = None if fork is None else {"full_name": "someone/fork" if fork else slug}
+    pull = {"number": 12, "html_url": view.get("url"), "state": view.get("state", "open"), "draft": view.get("isDraft"),
+            "mergeable_state": view.get("mergeable_state", "clean"), "changed_files": view.get("changedFiles"),
+            "base": {"ref": view.get("baseRefName"), "repo": {"full_name": slug}},
+            "head": {"ref": view.get("headRefName"), "sha": view.get("headRefOid"), "repo": head_repo}}
+    files = view.get("files")
+    files = [{"filename": f.get("path"), **{k: v for k, v in f.items() if k != "path"}} for f in files] \
+        if isinstance(files, list) else files
+    rollup = view.get("statusCheckRollup") or []
+    runs = [{"name": c.get("name", "ci"), "status": str(c["status"]).lower(), "conclusion": str(c.get("conclusion") or "").lower() or None}
+            for c in rollup if "status" in c]
+    statuses = [{"context": c.get("context", "ci"), "state": str(c.get("state")).lower()} for c in rollup if "status" not in c]
+    return (pull, files, {"total_count": view.get("run_count", len(runs)), "check_runs": runs},
+            {"state": "pending", "total_count": view.get("status_count", len(statuses)), "statuses": statuses})
 
 
 def run_info(**changes):
@@ -270,7 +296,8 @@ class ProjectFixture(unittest.TestCase):
         return f"- Approvals: {approvals_value}\n- Prod targets: {prod}\n- Non-prod targets: {nonprod}\n"
 
     def set_view(self, view):
-        self.view_file.write_text(json.dumps(view))
+        for suffix, answer in zip(("", ".files", ".checks", ".status"), rest_views(view)):
+            Path(f"{self.view_file}{suffix}").write_text(json.dumps(answer))
 
     def worktree(self):
         """A new linked worktree inside the project folder, where Claude Code puts session worktrees."""
@@ -1671,7 +1698,7 @@ class GhTransportTests(GateAsksFixture):
                 gh_env, gh_calls = self.logged("gh")
                 with self.subTest(setting=setting, call=call):
                     self.assertIn("local socket", self.assert_prod(MERGE, env={setting: call, **gh_env}))
-                    self.assertFalse([line for line in gh_calls() if line.startswith(("pr view", "api "))])
+                    self.assertFalse([line for line in gh_calls() if line.startswith("api ")])
 
     def test_a_gh_config_dir_inside_the_project_is_prod_304(self):
         for name in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME"):
