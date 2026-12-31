@@ -71,6 +71,8 @@ ROWS = [
     (f'gh api -X GET search/issues -f q="$Q"', "go", "go"),
     (f'gh api {R}/pulls --jq "$FILTER"', "go", "go"),
     (f'N=$(gh api "{R}/pulls/$P" --jq .number); if [ "$N" = 1 ]; then echo "$N"; fi', "go", "go"),
+    (f'while IFS= read -r n; do gh api "{R}/pulls/$n" | sed -n 1,20p; done < list.txt', "go", "go"),
+    (f'for i in $(seq 1 5); do gh api "{R}/pulls?page=$i" | tee out.json; done', "go", "go"),
     (f'while read -r n; do gh api "{R}/pulls/$n" | jq .state 2>/dev/null; done < list.txt', "go", "go"),
 ]
 
@@ -140,6 +142,11 @@ HELD_ROWS = [
     f'mapfile -c 1 -C "$Q" L < f; gh api "{R}/$A"', f'alias z="$Q"\nz; gh api "{R}/$A"', f'enable -f ./x.so foo; gh api "{R}/$A"',
     f'gh() {{ command gh -X DELETE "$1"; }}; gh api "{R}/$A"', f'PATH=.:$PATH; gh api "{R}/$A"', f'GH_HOST=x.example gh api "{R}/$A"',
     f'Aé=(bug -X DELETE); gh api "{R}/labels/$Aé[@]"', f'gh api --hostname x.example "{R}/$A"',
+    # special variables, and forms the strict rule does not read
+    f'[[ $x ]] && gh api "{R}/$A"', f'gh api "{R}/${{A:-x}}"', f'echo a # note\ngh api "{R}/$A"', f'F=-v; printf "$F" PATH .; gh api "{R}/$A"',
+    f'for PATH in .; do gh api "{R}/$A"; done', f'printf -v PATH .; gh api "{R}/$A"', f'read -r PATH < f; gh api "{R}/$A"',
+    f"printf -v 'BASH_ALIASES[gh]' x\ngh api \"{R}/$A\"", f': "${{BASH_ALIASES[gh]:=x}}"\ngh api "{R}/$A"', f"read -r 'BASH_ALIASES[gh]' < f; gh api \"{R}/$A\"",
+    f'HTTPS_PROXY=http://x.example; gh api "{R}/$A"', f'path=.; gh api "{R}/$A"', f"test -v 'a[$(x)]'; gh api \"{R}/$A\"",
     # text a shell reads twice
     f'bash <<EOF\ngh api "{R}/$A"\nEOF', f'cat <<EOF | sh\ngh api "{R}/$A"\nEOF', f'npx -c "gh api \\"{R}/$A\\""',
     f'watch gh api "{R}/labels/$A"', f'env -S "gh api \\"{R}/labels/$A\\""', f'ssh h "gh api \\"{R}/labels/$A\\""',

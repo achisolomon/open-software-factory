@@ -181,10 +181,13 @@ ONE_WORD = re.compile(r"\$(?:[A-Za-z_]\w*|[0-9])(?![\w\[])|\$\{[A-Za-z_]\w*\}(?!
 READ_PATH = re.compile(r"/?[a-z][a-z-]*/[^:]*", re.A)  # literal text, so the word is a path: no flag, host or graphql
 # The only commands that may stand in a Bash call next to such a read. None of them can run text twice (watch, ssh, bash -c,
 # a heredoc), change what "$NAME" or `gh` means (declare -n, source, alias, trap, a function) or add words (xargs).
-BESIDE = set("""gh git date basename dirname ls echo printf read jq head tail grep sort uniq wc cut tr cat sleep cd for done fi true
-    false break continue [ [[ test :""".split())
+BESIDE = set("""gh git date basename dirname ls mkdir seq echo printf read jq head tail tee grep sed awk sort uniq wc cut tr column diff
+    base64 cat sleep cd for done fi true false break continue [ test :""".split())
 KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!"}  # the next word starts a command
-VARIABLE = re.compile(r"(?!PATH=|IFS=|ENV=|BASH|GH_|LD_|DYLD_|XDG_|HOME=)[A-Za-z_]\w*=.*", re.A | re.S)
+NAME = r"(?!(?i:path|fpath|functions|aliases|commands|\w*_proxy|ssl_\w*|curl_\w*)\b|IFS\b|ENV\b|HOME\b|BASH|GH_|LD_|DYLD_|XDG_)[A-Za-z_]\w*"
+VARIABLE = re.compile(NAME + "=.*", re.A | re.S)
+# Text this strict rule does not read: control characters, comments, `$[`, and every ${...} but a plain ${NAME}
+UNSURE = re.compile(r"[\r#`]|<<|\$\[|\$\{(?![A-Za-z_]\w*\})", re.A)
 MAX_COMMAND = 4000
 
 
@@ -193,10 +196,28 @@ def one_word(text):
     return not re.search(r"[$`]", ONE_WORD.sub("", text))
 
 
+def plain_words(words, unsure):
+    """True for one simple command of the BESIDE list in a form that sets no special variable and hides no second command."""
+    if words[:2] == ["IFS=", "read"]:  # the usual line loop: IFS is only set for that read
+        words = words[1:]
+    name, args = words[0], words[1:]
+    if name not in BESIDE or (name in unsure and name != "["):
+        return False
+    if name == "for":
+        return len(args) > 1 and bool(re.fullmatch(NAME, args[0], re.A)) and args[1] == "in"
+    if name in ("done", "fi"):
+        return not args
+    if name == "read":
+        return all(a == "-r" or re.fullmatch(NAME, a, re.A) for a in args)
+    if name == "printf" and args[:1] and args[0] in unsure:
+        return False  # it could be -v, which sets a variable
+    return not (name in ("printf", "test", "[") and any(a.startswith("-v") for a in args))
+
+
 def plain_command(gate, text, depth=0):
     """True when every simple command of a Bash call, `$(...)` included, is a plain assignment or on the BESIDE list, read
     exactly once by the shell: no heredoc, backtick, parenthesis or function, only ASCII (zsh takes other letters in names)."""
-    if depth > 3 or len(text) > MAX_COMMAND or not text.isascii() or "`" in text or "<<" in text:
+    if depth > 3 or len(text) > MAX_COMMAND or not text.isascii() or UNSURE.search(text):
         return False
     try:
         tokens, _, subs, marks, dynamic = gate.lex_marked(text)
@@ -210,8 +231,7 @@ def plain_command(gate, text, depth=0):
             words = gate.split_redirects(segment)[0]
             while words and words[0] in KEYWORDS:
                 words = words[1:]
-            if words and not all(VARIABLE.fullmatch(w) for w in words) and (
-                    words[0] not in BESIDE or (words[0] in unsure and words[0] not in ("[", "[["))):
+            if words and not all(VARIABLE.fullmatch(w) for w in words) and not plain_words(words, unsure):
                 return False
     return all(plain_command(gate, inner, depth + 1) for inner in subs)
 

@@ -6,7 +6,7 @@ What changed in each release of the Software Factory plugin, newest first. Back 
 
 The approvals gate works in Claude cloud sessions.
 
-**What to do:** nothing is required. `Approvals: all`, a missing line and unreadable facts behave as before.
+**What to do:** nothing is required. With `Approvals: all`, a missing line or unreadable facts the REST forms still ask as before.
 
 - **REST forms of the gh commands.** GitHub refuses GraphQL in a cloud session, so `gh pr`, `gh issue` and `gh label` fail there and only `gh api repos/...` works. Under `prod-only` and `no-wait` the gate now reads the REST forms that open, edit, merge or update a PR, mark it ready or draft, resolve a review thread, create or edit a label, rerun failed jobs and dispatch a workflow, and gives each the verdict of its gh command. A merge needs the same proof as `gh pr merge`, with the head commit in `-f sha=`, and GitHub must call the PR mergeable. Resolving a thread still asks under `prod-only`, as its GraphQL form does.
 - **What stays held.** `ccr/auto_merge` (it merges later, with no proof), `--input`, a target read from a file, a field given twice, another repo or host, and an encoded or placeholder path.
